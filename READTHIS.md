@@ -1,6 +1,6 @@
 - this is the original brainstorm document. You can read this to get a idea about that.
 
-化 (Huà) is a game like minecraft. The word literally means transformation
+化 (Huà) is inspired from minecraft. The word literally means transformation, Hua is the verb that governs the phase space of existence. It is the mechanism by which the Dao manifests, mutates, and dissolves.
 
 1. First, understand what Notch actually discovered
 

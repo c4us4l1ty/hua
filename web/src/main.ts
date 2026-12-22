@@ -186,12 +186,14 @@ async function main(): Promise<void> {
 
   const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
   // Quality levels, best first. Desktop starts at 0; touch devices start low
-  // (Q4: view distance 3, DPR 1.25) and may climb to Q2 only with real headroom.
+  // (Q5: view distance 3, DPR 1) and may climb to Q2 only with real headroom.
+  // Q6 is the potato floor (view distance 2) if even that is not enough.
   const Q_LEVELS = [
     { rd: 5, dpr: 2 }, { rd: 4, dpr: 2 }, { rd: 4, dpr: 1.5 },
     { rd: 3, dpr: 1.5 }, { rd: 3, dpr: 1.25 }, { rd: 3, dpr: 1 },
+    { rd: 2, dpr: 1 },
   ];
-  let qLevel = coarsePointer ? 4 : 0;
+  let qLevel = coarsePointer ? 5 : 0;
   const qBest = coarsePointer ? 2 : 0;
   let renderDist = Q_LEVELS[qLevel].rd;
   renderer.setDprCap(Q_LEVELS[qLevel].dpr);
@@ -354,7 +356,7 @@ async function main(): Promise<void> {
 
     try {
       const budget = coarsePointer
-        ? (rawDt > 0.05 ? 1 : 2)
+        ? (rawDt > 0.025 ? 1 : 2)
         : (rawDt > 0.05 ? 1 : rawDt > 0.033 ? 2 : 4);
       renderer.update(player.eye(), renderDist, budget);
       renderer.evict(player.eye(), renderDist);

@@ -482,17 +482,35 @@ impl World {
         let base_y = cy * CHUNK;
         let base_z = cz * CHUNK;
 
-        // Highest opaque block per column, scanning the whole world height.
+        // Highest opaque block per column. Scan resident chunks directly with
+        // local indexing instead of a world-space get_block per cell (the old
+        // scan cost dominated chunk generation on slow CPUs). Absent chunks
+        // read as air, exactly as get_block reports them, and an opaque top
+        // below this chunk only means "sky everywhere here" — the MIN case.
         let mut top = [[i32::MIN; 16]; 16];
         for lz in 0..16usize {
             for lx in 0..16usize {
-                let x = base_x + lx as i32;
-                let z = base_z + lz as i32;
                 let mut t = i32::MIN;
-                for y in (0..WORLD_H).rev() {
-                    if MATS[self.get_block(x, y, z) as usize].opaque {
-                        t = y;
-                        break;
+                'above: for cy2 in (cy + 1..WCY).rev() {
+                    if let Some(s2) = slot_of(cx, cy2, cz) {
+                        if let Some(c2) = &self.chunks[s2] {
+                            for ly in (0..16usize).rev() {
+                                if MATS[c2.blocks[lidx(lx, ly, lz)] as usize].opaque {
+                                    t = cy2 * CHUNK + ly as i32;
+                                    break 'above;
+                                }
+                            }
+                        }
+                    }
+                }
+                if t == i32::MIN {
+                    if let Some(c0) = &self.chunks[s] {
+                        for ly in (0..16usize).rev() {
+                            if MATS[c0.blocks[lidx(lx, ly, lz)] as usize].opaque {
+                                t = base_y + ly as i32;
+                                break;
+                            }
+                        }
                     }
                 }
                 top[lx][lz] = t;

@@ -287,8 +287,12 @@ export class Renderer {
     if (!tex) throw new Error('texture');
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.canvas);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    // Mipmaps matter on mobile GPUs: distant terrain otherwise samples full-res
+    // texels with huge footprints (cache thrash + shimmer). UVs are inset inside
+    // each tile, which keeps cross-tile bleed at far mips mostly invisible.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.atlasTex = tex;
@@ -482,6 +486,7 @@ export class Renderer {
     this.drawCalls++;
 
     // ---- transparent pass (water/glass/plants), distance-culled past the fog
+    gl.useProgram(this.terrainProg);
     const blendCull2 = (renderDist * 16 * 0.85) * (renderDist * 16 * 0.85);
     for (const cm of this.chunks.values()) {
       if (cm.blendCount === 0 || !cm.blendVao) continue;
@@ -490,7 +495,6 @@ export class Renderer {
       const dx = x0 + 8 - eye[0];
       const dz = z0 + 8 - eye[2];
       if (dx * dx + dz * dz > blendCull2) continue;
-      gl.useProgram(this.terrainProg);
       gl.uniform3f(tu('u_chunk'), x0, y0, z0);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);

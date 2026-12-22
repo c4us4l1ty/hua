@@ -231,3 +231,22 @@ Generative power and potato performance outrank feature accumulation.
   actual constants (293 K ambient, freeze/melt/boil/condense thresholds, 1500 K stone
   melt, 520 K ignition, plant light ≥ 8) presented as discoverable laws. Watch item: if
   Q5 still lags on the target Android device, greedy meshing is next.
+
+### 2026-12-22 (Android 8 at ~30 fps: second performance pass)
+
+Target device reported ~30 fps after the first pass. Remaining costs, attacked in order:
+
+- Chunk generation+lighting on a slow ARM core: `compute_light_chunk`’s sky scan did a
+  world-space `get_block` per cell from y=95 down for every column. It now scans resident
+  chunks by direct local indexing (absent = air, same semantics; smoke suite still
+  31/31). Touch mesh budget drops to 1 chunk/frame whenever frame time exceeds 25 ms.
+- Texture sampling: the atlas had no mipmaps, so distant terrain sampled full-resolution
+  texels with huge footprints (Mali cache thrash + shimmer). Mipmaps are generated at
+  upload (`LINEAR_MIPMAP_LINEAR`); the existing UV inset limits tile bleed.
+- View distance floor: the ladder gained Q6 (view distance 2, DPR 1×), and touch devices
+  now start at Q5 (rd 3, DPR 1×) instead of Q4 — the governor reaches the floor within
+  seconds if the device needs it, and still climbs back toward Q2 only on proven headroom.
+- Minor: blend pass sets the terrain program once instead of per chunk.
+
+If the device still cannot hold ~60 fps at Q6, the frame is vertex/CPU-bound in meshing
+and greedy meshing becomes the next build (recorded lever, not yet needed on desktop).

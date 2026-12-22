@@ -1,0 +1,83 @@
+// DOM-based HUD: hotbar, debug overlay, toasts, touch buttons. The browser's
+// compositor draws this, off the GPU frame budget.
+
+export const HOTBAR_BLOCKS = [3, 2, 1, 12, 11, 6, 7, 4, 14];
+
+export const BLOCK_NAMES = [
+  'air', 'stone', 'dirt', 'grass', 'sand', 'water', 'log', 'leaves', 'coal ore', 'iron ore',
+  'gold ore', 'planks', 'cobble', 'brick', 'glass', 'ice', 'lava', 'fire', 'steam', 'gravel',
+  'bedrock', 'tallgrass', 'seed', 'plant', 'plant', 'ash', 'snow',
+];
+
+export class UI {
+  private hotbarEl: HTMLElement;
+  private debugEl: HTMLElement;
+  private toastEl: HTMLElement;
+  private slots: HTMLElement[] = [];
+  selected = 0;
+
+  constructor(colors: Uint8Array, tiles: Uint8Array, blockCount: number) {
+    this.hotbarEl = document.getElementById('hotbar')!;
+    this.debugEl = document.getElementById('debug')!;
+    this.toastEl = document.getElementById('toast')!;
+    for (let i = 0; i < HOTBAR_BLOCKS.length; i++) {
+      const id = HOTBAR_BLOCKS[i];
+      const d = document.createElement('div');
+      d.className = 'slot';
+      const c = document.createElement('span');
+      c.className = 'swatch';
+      const r = colors[id * 3], g = colors[id * 3 + 1], b = colors[id * 3 + 2];
+      c.style.background = `rgb(${r},${g},${b})`;
+      const n = document.createElement('span');
+      n.className = 'label';
+      n.textContent = BLOCK_NAMES[id] ?? String(id);
+      d.appendChild(c);
+      d.appendChild(n);
+      d.addEventListener('click', () => this.setSelected(i));
+      this.hotbarEl.appendChild(d);
+      this.slots.push(d);
+    }
+    void tiles;
+    void blockCount;
+    this.setSelected(0);
+  }
+
+  setSelected(i: number): void {
+    this.selected = i;
+    this.slots.forEach((s, k) => s.classList.toggle('sel', k === i));
+  }
+
+  selectedBlock(): number {
+    return HOTBAR_BLOCKS[this.selected];
+  }
+
+  setDebug(text: string): void {
+    this.debugEl.textContent = text;
+  }
+
+  toast(msg: string): void {
+    this.toastEl.textContent = msg;
+    this.toastEl.classList.add('show');
+    window.clearTimeout((this.toastEl as unknown as { _t: number })._t);
+    (this.toastEl as unknown as { _t: number })._t = window.setTimeout(
+      () => this.toastEl.classList.remove('show'),
+      2600,
+    );
+  }
+
+  bindButtons(handlers: {
+    jump: () => void; break: () => void; place: () => void; fly: () => void; save: () => void;
+  }): void {
+    const bind = (id: string, down: () => void) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); down(); }, { passive: false });
+      el.addEventListener('mousedown', (e) => { e.stopPropagation(); down(); });
+    };
+    bind('btn-jump', handlers.jump);
+    bind('btn-break', handlers.break);
+    bind('btn-place', handlers.place);
+    bind('btn-fly', handlers.fly);
+    bind('btn-save', handlers.save);
+  }
+}

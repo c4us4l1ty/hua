@@ -1,0 +1,167 @@
+# Hua — build plan
+
+Status: **plan.** The process and schedule of record. Today is 2026-12-22; the target is a playable
+slice by 2026-12-25.
+
+## 0. The three facts that shape the plan
+
+1. **Three days.** The scope is a vertical slice, not the vision. The ladder in
+   [`GAME-DESIGN.md`](GAME-DESIGN.md) §2 is the scope.
+2. **The baseline hardware is weak.** Intel UHD 4 GB and Android 8+ at 60 fps. Every design decision
+   is checked against [`PERFORMANCE.md`](PERFORMANCE.md).
+3. **The toolchain is unusual but working.** Rust is supplied by npm (`@rustbin`), not by a system
+   install, and the project has **zero external crates**. See §2.
+
+## 1. The shape of the build
+
+One engine, two layers, and the boundary is the whole design:
+
+```
+hua-core (Rust → wasm32-unknown-unknown, std only, zero external crates)
+   world state · material table · worldgen · simulation · mesher · save/load
+web (TypeScript + WebGL2, no engine, no framework)
+   renderer · input · UI · audio · JS↔WASM boundary
+```
+
+A layer may only import from the side below it. The kernel never draws; the renderer never
+simulates. Every player-visible number is a reading of kernel state.
+
+## 2. The toolchain
+
+### 2.1 Local Rust via npm (verified 2026-12-22)
+
+`static.rust-lang.org` and `crates.io` are unreachable from this sandbox. The npm registry — which
+*is* reachable — carries the official toolchain as packages:
+
+| Package | Provides |
+| --- | --- |
+| `@rustbin/rustc-1.88.0-x86_64-unknown-linux-gnu` | `rustc` + `librustc_driver` |
+| `@rustbin/cargo-1.88.0-x86_64-unknown-linux-gnu` | `cargo` |
+| `@rustbin/rust-std-1.88.0-wasm32-unknown-unknown` | `core`/`std` rlibs for the wasm target |
+| `@rustbin/rust-std-1.88.0-x86_64-unknown-linux-gnu` | host std |
+| `@rustbin/clippy-…`, `@rustbin/rustfmt-…` | lints / formatter (optional) |
+
+**Verified:** assembled into one prefix and pointed at with `PATH`/`RUSTC`, this compiles, tests and
+builds a `cdylib` for `wasm32-unknown-unknown` with no network. The built module was instantiated
+in Node and its exports returned correct results. (This is exactly how odderon's
+[`BUILD-PLAN.md` §2.1](https://github.com/c4us4l1ty/odderon/blob/main/docs/BUILD-PLAN.md) describes
+doing it — the discovery is recorded there too.)
+
+Consequences:
+
+- **Zero external crates.** No `wasm-bindgen`, no `serde`, no `glam`, no `noise`. The JS boundary is
+  hand-written `#[no_mangle] pub extern "C"` functions over wasm linear memory. This is also
+  odderon's position, so it is a discipline we can copy rather than a limitation we suffer.
+- The wasm target's `std` is available; `Vec`/`String`/`Box` work. No threads, no filesystem.
+
+### 2.2 CI (unverified)
+
+The repo has **no GitHub Actions workflow**, and the available token cannot read the Actions
+settings. GitHub Actions is available on public repos, but a workflow has to be pushed to test it.
+The user reports a run can take **~30 min**; that is a large fraction of the remaining budget, so
+CI is treated as an **optional gate**, not the compiler of record. Local `@rustbin` is the compiler
+of record. **Open decision 4.**
+
+### 2.3 Repository layout (planned)
+
+```
+hua/
+  crates/hua-core/        Rust kernel → wasm
+  web/                    TypeScript + WebGL2 + Vite
+  tools/                  build + perf harness (JS)
+  docs/                   this folder
+  package.json            scripts: rust:install, build:wasm, dev, build
+  .gitignore              node_modules, dist, target, *.wasm
+```
+
+The wasm artifact is build output and is git-ignored; a fresh checkout runs `npm run rust:install`
+then `npm run build:wasm`.
+
+## 3. The increment loop (four steps, never skip step 4)
+
+| Step | Who | What | Artefact |
+| --- | --- | --- | --- |
+| 1. Build | agent | The smallest playable/measurable thing, on the branch. | Code |
+| 2. Instrument | agent | The read-out that makes the claim checkable (fps, tick, draw calls, mesh ms). | On-screen debug overlay |
+| 3. Measure | user | Run it on the target hardware, report the number, including when it is bad. | A number + screenshot |
+| 4. Correct | agent | If the number contradicts [`PERFORMANCE.md`](PERFORMANCE.md), fix the document and the code together; record what was learned. | [`DECISIONS.md`](DECISIONS.md) entry |
+
+## 4. The three days
+
+### Day 1 — 2026-12-22: foundation (H0–H4)
+
+- Scaffold: `package.json`, Vite, TS config, `.gitignore`, `rust:install` script.
+- `hua-core`: chunk storage (typed arrays), block ids, material table, deterministic RNG, worldgen
+  (heightmap + caves + ores + trees), mesher (face-culled, AO-baked), C-ABI.
+- `web`: WebGL2 bootstrap, shader, texture atlas generation, chunk renderer, camera.
+- Player: pointer lock, WASD, jump, gravity, AABB collision.
+- Hand: voxel raycast, break/place, hotbar.
+- **Gate:** a generated world renders and can be walked through and edited at ≥ 30 fps.
+
+### Day 2 — 2026-12-23: emergence (H5–H7)
+
+- Simulation: temperature field, heat diffusion, phase change, fire, water/lava flow, gravity.
+- Lighting: skylight + block light propagation, day/night cycle, sky + fog.
+- Life: growth rules.
+- Particles + procedural audio (if the core lands early).
+- **Gate:** the P1/P2/P3 tests in [`GAME-DESIGN.md`](GAME-DESIGN.md) §1 pass.
+
+### Day 3 — 2026-12-24: ship (H8–H9)
+
+- Save/load (seed + chunk deltas) to IndexedDB; player state.
+- Performance pass: greedy meshing if needed, render/sim radius tuning, zero per-frame allocation.
+- Mobile touch controls, responsive UI, menus, settings.
+- Build, deploy to the preview, measure, fix. **Buffer for integration.**
+- **Gate:** a first-time player can spawn, mine, place, burn, flood, save and reload on desktop and
+  a phone-sized viewport, at 60 fps on the baseline hardware.
+
+### 2026-12-25: release the slice.
+
+## 5. Risks specific to this plan
+
+| Risk | Severity | Mitigation |
+| --- | --- | --- |
+| Scope: the vision is 100+ person-years | **Fatal if unmanaged** | The ladder is the scope; each rung is demoable; never start a subsystem without a slice that consumes it. |
+| The Rust↔TS ABI is hand-written | High | One direction only (TS calls Rust); pointers + lengths; no callbacks; a smoke test at H0. |
+| Three days is not enough for H5–H7 | High | Cut ruthlessly: if a system is not needed for the P1–P3 tests, it is deferred. |
+| Potato frame rate | Medium | Budget first; render/sim radius are the levers; greedy meshing is the reserve. |
+| No vision for art (agent limitation) | Medium | Procedural atlas + warm/cool light ratios from [`ART-DIRECTION.md`](ART-DIRECTION.md); no binary assets. |
+| Toolchain fragility | Low | `@rustbin` verified; the wasm is committed-adjacent build output and can be rebuilt. |
+| CI latency (~30 min) | Medium | Local compile is the record; CI optional. |
+
+## 6. What "done" means for the slice
+
+Five measurable claims:
+
+1. The page renders a generated world and the wasm is the state source (no JS-side world copy).
+2. The player can walk, jump, mine and place, with collision.
+3. Fire spreads, water flows, heat diffuses and phase changes occur — with no script.
+4. Save and reload reproduces the world.
+5. Frame time is within the [`PERFORMANCE.md`](PERFORMANCE.md) budget on the baseline hardware.
+
+If claim 5 fails, the pre-decided lever is: **reduce render distance, then reduce resolution**, in
+that order. That is decided now so a bad measurement produces a design change, not a rationalisation.
+
+## 7. Status log
+
+### 2026-12-22 (Day 1, H0 vertical slice)
+
+- Rust kernel builds to `web/public/hua_core.wasm` (81 KB release) via
+  `node tools/build-wasm.mjs`; TypeScript typechecks and `vite build` succeeds.
+- `node tools/kernel-smoke.mjs`: **27/27 checks pass** — ABI shape, determinism (same seed → same
+  hash), material flags, spawn validity, mesh header/size consistency, set/sky-light, save/load
+  round trip, quiet-world tick stability, fire spread, water flow.
+- WebGL2 renderer + player + input + HUD + touch controls written; dev server serves the page
+  and kernel. Browser-side fps confirmation pending (no GPU in the build sandbox).
+- Bugs found and fixed while proving H0 (the slice earns its keep):
+  - Block-light flood expanded into ungenerated neighbours forever (queue overflow panic).
+    Now a bounded in-chunk relaxation; light entering from neighbours arrives via bleed passes.
+  - `compute_light_all` generated the whole 256×256×96 world at startup (~14 s). Now relights
+    resident chunks only; `ensure_chunk` lights each chunk as it generates.
+  - Placed blocks never woke the simulation unless within ±2 of the analytic terrain surface.
+    `set_block` now enqueues the cell + neighbours; the player-area scan band widened.
+  - Save header length check read past the buffer on truncated saves (panic = aborted wasm).
+- Known slice limitations (accepted, recorded): plants render as textured cubes not cross-quads;
+  the targeted-block outline is not yet drawn; a chunk's light is not refreshed when a later
+  neighbour generates above it; `hua_world_hash` covers resident chunks only, so it is a
+  same-residency determinism check, not a save-identity check.

@@ -1,0 +1,19 @@
+{
+  "name": "hua",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Hua — a browser voxel universe of emergent primitives. Rust core (WASM) + TypeScript/WebGL2.",
+  "scripts": {
+    "rust:install": "node tools/rust-toolchain.mjs --install",
+    "build:wasm": "node tools/build-wasm.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11"
+  }
+}

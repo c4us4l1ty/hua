@@ -1,0 +1,371 @@
+// WebGL2 renderer: chunk terrain, sky, and a transparent pass. No engine, no framework.
+//
+// Budget rules (docs/PERFORMANCE.md): one draw call per chunk, frustum culling, baked
+// AO + light in a vertex colour, one atlas texture, no shadow maps and no post chain.
+
+import { Atlas } from './atlas';
+import { HuaKernel, MeshData } from './wasm';
+import { Mat4, Vec3, mat4Perspective, mat4LookAt, mat4Mul, mat4Invert, frustumPlanes, aabbVisible } from './math';
+
+const TERRAIN_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_nrm;
+layout(location=2) in float a_tile;
+layout(location=3) in vec2 a_uv;
+layout(location=4) in vec4 a_col;
+uniform mat4 u_vp;
+uniform vec3 u_chunk;
+uniform vec3 u_cam;
+uniform float u_fog_near;
+uniform float u_fog_far;
+out vec2 v_uv;
+out vec4 v_col;
+out vec3 v_nrm;
+out float v_fog;
+void main() {
+  vec3 world = a_pos + u_chunk;
+  gl_Position = u_vp * vec4(world, 1.0);
+  float tx = mod(a_tile, 16.0);
+  float ty = floor(a_tile * 0.0625);
+  v_uv = (vec2(tx, ty) + vec2(0.03) + a_uv * 0.94) / 16.0;
+  v_col = a_col;
+  v_nrm = a_nrm;
+  float d = length(world - u_cam);
+  v_fog = clamp((d - u_fog_near) / (u_fog_far - u_fog_near), 0.0, 1.0);
+}`;
+
+const TERRAIN_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec4 v_col;
+in vec3 v_nrm;
+in float v_fog;
+uniform sampler2D u_atlas;
+uniform vec3 u_sun;
+uniform vec3 u_sun_color;
+uniform vec3 u_sky_ambient;
+uniform vec3 u_fog_color;
+out vec4 outColor;
+void main() {
+  vec4 tex = texture(u_atlas, v_uv);
+  if (tex.a < 0.4) discard;
+  vec3 n = normalize(v_nrm);
+  float ndl = max(dot(n, normalize(u_sun)), 0.0);
+  vec3 light = v_col.rgb * (u_sky_ambient + u_sun_color * ndl);
+  vec3 c = tex.rgb * light;
+  c = mix(c, u_fog_color, v_fog);
+  outColor = vec4(c, tex.a * v_col.a);
+}`;
+
+const SKY_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 a_ndc;
+out vec2 v_ndc;
+void main() {
+  v_ndc = a_ndc;
+  gl_Position = vec4(a_ndc, 0.9999, 1.0);
+}`;
+
+const SKY_FS = `#version 300 es
+precision highp float;
+in vec2 v_ndc;
+uniform mat4 u_inv_vp;
+uniform vec3 u_cam;
+uniform vec3 u_sun;
+uniform vec3 u_sun_color;
+uniform vec3 u_sky_top;
+uniform vec3 u_sky_horizon;
+uniform vec3 u_ground;
+out vec4 outColor;
+void main() {
+  vec4 far = u_inv_vp * vec4(v_ndc, 1.0, 1.0);
+  vec3 dir = normalize(far.xyz / far.w - u_cam);
+  float h = dir.y;
+  vec3 sky = mix(u_sky_horizon, u_sky_top, pow(max(h, 0.0), 0.55));
+  float s = max(dot(dir, normalize(u_sun)), 0.0);
+  sky += u_sun_color * (pow(s, 900.0) * 1.4 + pow(s, 20.0) * 0.10);
+  sky = mix(u_ground, sky, smoothstep(-0.12, 0.06, h));
+  outColor = vec4(sky, 1.0);
+}`;
+
+export interface DayState {
+  sunDir: Vec3;
+  sunColor: Vec3;
+  skyAmbient: Vec3;
+  skyTop: Vec3;
+  skyHorizon: Vec3;
+  ground: Vec3;
+  fogColor: Vec3;
+}
+
+interface ChunkMesh {
+  cx: number; cy: number; cz: number;
+  solidVao: WebGLVertexArrayObject;
+  solidCount: number;
+  blendVao: WebGLVertexArrayObject;
+  blendCount: number;
+}
+
+function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
+  const sh = gl.createShader(type);
+  if (!sh) throw new Error('createShader failed');
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(sh);
+    gl.deleteShader(sh);
+    throw new Error(`shader compile: ${log}`);
+  }
+  return sh;
+}
+
+function program(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgram {
+  const p = gl.createProgram();
+  if (!p) throw new Error('createProgram failed');
+  gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error(`program link: ${gl.getProgramInfoLog(p)}`);
+  }
+  return p;
+}
+
+export class Renderer {
+  gl: WebGL2RenderingContext;
+  kernel: HuaKernel;
+  atlas: Atlas;
+  private terrainProg: WebGLProgram;
+  private skyProg: WebGLProgram;
+  private skyVao: WebGLVertexArrayObject;
+  private atlasTex: WebGLTexture;
+  private chunks = new Map<string, ChunkMesh>();
+  private vp: Mat4 = new Float32Array(16);
+  private invVp: Mat4 = new Float32Array(16);
+  private planes: Float32Array = new Float32Array(24);
+  readonly chunkSize = 16;
+  drawCalls = 0;
+  drawnChunks = 0;
+
+  constructor(canvas: HTMLCanvasElement, kernel: HuaKernel, atlas: Atlas) {
+    const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+    if (!gl) throw new Error('WebGL2 unavailable');
+    this.gl = gl;
+    this.kernel = kernel;
+    this.atlas = atlas;
+
+    this.terrainProg = program(gl, TERRAIN_VS, TERRAIN_FS);
+    this.skyProg = program(gl, SKY_VS, SKY_FS);
+
+    // Full-screen quad.
+    const skyVao = gl.createVertexArray();
+    if (!skyVao) throw new Error('vao');
+    gl.bindVertexArray(skyVao);
+    const qb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, qb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    this.skyVao = skyVao;
+
+    const tex = gl.createTexture();
+    if (!tex) throw new Error('texture');
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas.canvas);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.atlasTex = tex;
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.clearColor(0.05, 0.07, 0.1, 1);
+  }
+
+  resize(canvas: HTMLCanvasElement): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(canvas.clientWidth * dpr);
+    const h = Math.floor(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    this.gl.viewport(0, 0, w, h);
+  }
+
+  private upload(data: MeshData, chunk: string): ChunkMesh {
+    const gl = this.gl;
+    let cm = this.chunks.get(chunk);
+    if (cm) {
+      gl.deleteVertexArray(cm.solidVao);
+      if (cm.blendVao) gl.deleteVertexArray(cm.blendVao);
+      this.chunks.delete(chunk);
+    }
+    const makeVao = (verts: Uint8Array, indices: Uint32Array): WebGLVertexArrayObject => {
+      const vao = gl.createVertexArray();
+      if (!vao) throw new Error('vao');
+      gl.bindVertexArray(vao);
+      const vb = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+      gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+      const S = 16;
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.UNSIGNED_BYTE, false, S, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.BYTE, true, S, 4);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 1, gl.UNSIGNED_BYTE, false, S, 8);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 2, gl.UNSIGNED_BYTE, false, S, 9);
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 4, gl.UNSIGNED_BYTE, true, S, 12);
+      const ib = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+      return vao;
+    };
+    const solidVao = makeVao(data.solidVerts, data.solidIndices);
+    const blendVao = data.blendIndices.length > 0 ? makeVao(data.blendVerts, data.blendIndices) : null;
+    const [cx, cy, cz] = chunk.split(',').map(Number);
+    cm = { cx, cy, cz, solidVao, solidCount: data.solidIndices.length, blendVao: blendVao!, blendCount: data.blendIndices.length };
+    this.chunks.set(chunk, cm);
+    return cm;
+  }
+
+  /** Ensure every visible chunk is generated and meshed, within a per-frame budget. */
+  update(camPos: Vec3, renderDist: number, budget = 6): void {
+    const pcx = Math.floor(camPos[0] / 16);
+    const pcy = Math.floor(camPos[1] / 16);
+    const pcz = Math.floor(camPos[2] / 16);
+    let done = 0;
+    // Nearest-first so the world fills in around the player.
+    for (let r = 0; r <= renderDist && done < budget; r++) {
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+          for (let cy = 0; cy < 6; cy++) {
+            const cx = pcx + dx;
+            const cz = pcz + dz;
+            const key = `${cx},${cy},${cz}`;
+            const dirty = this.kernel.isDirty(cx, cy, cz);
+            if (!this.chunks.has(key)) {
+              this.kernel.ensureChunk(cx, cy, cz);
+              const data = this.kernel.meshChunk(cx, cy, cz);
+              if (data) this.upload(data, key);
+              this.kernel.clearDirty(cx, cy, cz);
+              done++;
+              if (done >= budget) return;
+            } else if (dirty) {
+              this.kernel.relight(cx, cy, cz);
+              const data = this.kernel.meshChunk(cx, cy, cz);
+              if (data) this.upload(data, key);
+              this.kernel.clearDirty(cx, cy, cz);
+              done++;
+              if (done >= budget) return;
+            }
+          }
+        }
+      }
+    }
+    void pcy;
+  }
+
+  /** Drop meshes far from the camera (bounded memory). */
+  evict(camPos: Vec3, renderDist: number): void {
+    const lim = (renderDist + 3) * 16;
+    for (const [key, cm] of this.chunks) {
+      const dx = cm.cx * 16 + 8 - camPos[0];
+      const dz = cm.cz * 16 + 8 - camPos[2];
+      if (Math.abs(dx) > lim || Math.abs(dz) > lim) {
+        this.gl.deleteVertexArray(cm.solidVao);
+        if (cm.blendVao) this.gl.deleteVertexArray(cm.blendVao);
+        this.chunks.delete(key);
+      }
+    }
+  }
+
+  render(camPos: Vec3, yaw: number, pitch: number, day: DayState, renderDist: number): void {
+    const gl = this.gl;
+    const canvas = gl.canvas as HTMLCanvasElement;
+    this.resize(canvas);
+
+    const eye: Vec3 = [camPos[0], camPos[1], camPos[2]];
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const forward: Vec3 = [sy * cp, sp, -cy * cp];
+    const center: Vec3 = [eye[0] + forward[0], eye[1] + forward[1], eye[2] + forward[2]];
+    const view = mat4LookAt(new Float32Array(16), eye, center, [0, 1, 0]);
+    const proj = mat4Perspective(new Float32Array(16), (70 * Math.PI) / 180, canvas.width / Math.max(1, canvas.height), 0.1, 400);
+    mat4Mul(this.vp, proj, view);
+    mat4Invert(this.invVp, this.vp);
+    this.planes = frustumPlanes(this.vp);
+
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // ---- sky
+    gl.useProgram(this.skyProg);
+    gl.depthMask(false);
+    gl.bindVertexArray(this.skyVao);
+    const su = (n: string) => gl.getUniformLocation(this.skyProg, n);
+    gl.uniformMatrix4fv(su('u_inv_vp'), false, this.invVp);
+    gl.uniform3fv(su('u_cam'), eye);
+    gl.uniform3fv(su('u_sun'), day.sunDir);
+    gl.uniform3fv(su('u_sun_color'), day.sunColor);
+    gl.uniform3fv(su('u_sky_top'), day.skyTop);
+    gl.uniform3fv(su('u_sky_horizon'), day.skyHorizon);
+    gl.uniform3fv(su('u_ground'), day.ground);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.depthMask(true);
+
+    // ---- terrain
+    gl.useProgram(this.terrainProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+    gl.uniform1i(gl.getUniformLocation(this.terrainProg, 'u_atlas'), 0);
+    const tu = (n: string) => gl.getUniformLocation(this.terrainProg, n);
+    gl.uniformMatrix4fv(tu('u_vp'), false, this.vp);
+    gl.uniform3fv(tu('u_cam'), eye);
+    gl.uniform3fv(tu('u_sun'), day.sunDir);
+    gl.uniform3fv(tu('u_sun_color'), day.sunColor);
+    gl.uniform3fv(tu('u_sky_ambient'), day.skyAmbient);
+    gl.uniform3fv(tu('u_fog_color'), day.fogColor);
+    gl.uniform1f(tu('u_fog_near'), renderDist * 16 * 0.55);
+    gl.uniform1f(tu('u_fog_far'), renderDist * 16 * 1.05);
+
+    this.drawCalls = 0;
+    this.drawnChunks = 0;
+    const fogNear = renderDist * 16 * 0.55;
+    void fogNear;
+
+    for (const cm of this.chunks.values()) {
+      const x0 = cm.cx * 16, y0 = cm.cy * 16, z0 = cm.cz * 16;
+      if (!aabbVisible(this.planes, x0, y0, z0, x0 + 16, y0 + 16, z0 + 16)) continue;
+      gl.uniform3f(tu('u_chunk'), x0, y0, z0);
+      gl.bindVertexArray(cm.solidVao);
+      gl.drawElements(gl.TRIANGLES, cm.solidCount, gl.UNSIGNED_INT, 0);
+      this.drawCalls++;
+      this.drawnChunks++;
+      if (cm.blendCount > 0 && cm.blendVao) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.bindVertexArray(cm.blendVao);
+        gl.drawElements(gl.TRIANGLES, cm.blendCount, gl.UNSIGNED_INT, 0);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        this.drawCalls++;
+      }
+    }
+    gl.bindVertexArray(null);
+  }
+
+  /** Highlight box for the targeted block. */
+  drawHighlight(gl: WebGL2RenderingContext, x: number, y: number, z: number): void {
+    void gl; void x; void y; void z;
+  }
+}

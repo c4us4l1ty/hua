@@ -1,0 +1,92 @@
+# Hua — game design (the playable slice)
+
+Status: **plan.** This is the design of record for gameplay and build order. The full vision is in
+[`VISION.md`](VISION.md); this document is the 3-day slice that proves it.
+
+## 0. The slice, in one page
+
+A first-person voxel sandbox in the browser. The player spawns in a procedurally generated world,
+can mine and place blocks, and can start fires, divert water, and watch heat, phase change, gravity
+and plant growth propagate from the material rules. The world is saved and reloads exactly.
+
+The slice proves, at ~1 % of final scope:
+
+- **Compositionality** — blocks combine through the rules, not through recipes.
+- **Emergence** — fire, water, heat, phase change and growth are never scripted.
+- **Causality** — every change is a state transition the player can trace.
+- **Persistence** — the world remembers.
+- **Potato-first** — 60 fps on Intel UHD / Android 8.
+
+## 1. The loop, and the five pillars with falsifiable tests
+
+| Pillar | Falsifiable test (pass/fail) |
+| --- | --- |
+| **P1 Compositionality** | Place wood next to fire; it burns. Place water on lava; it becomes stone + steam. No recipe is involved. |
+| **P2 Emergence** | A fire started in a forest spreads, burns out, and leaves ash/char — with no script. |
+| **P3 Causality** | A flood fills a basin to the same level regardless of when it is observed; the state is a function of the tick. |
+| **P4 Extensibility** | The player can build a working contraption (e.g. a water channel, a furnace) from primitives alone. |
+| **P5 Persistence** | Save, reload the page, and the world is bit-identical (same seed + same deltas). |
+
+## 2. The block ladder (the build order)
+
+Adapted from odderon's discipline: **each rung is playable, on the branch, and judged by playing it.**
+No rung may be skipped; a rung is not "done" until its gate passes.
+
+| Rung | What it adds | Gate (falsifiable) |
+| --- | --- | --- |
+| **H0 — Boot** | Project scaffold; wasm loads; a flat test world renders; a debug overlay shows fps + tick. | Page renders a chunk at ≥ 30 fps in the preview; wasm is the state source. |
+| **H1 — Terrain** | Procedural worldgen: heightmap, stone/dirt/sand, water, caves, ores, trees. | A fresh seed produces a varied world; the same seed reproduces it exactly. |
+| **H2 — Body** | First-person controller: walk, jump, gravity, AABB collision, mouse look. | The player can walk, jump, and not fall through the floor. |
+| **H3 — Hand** | Raycast break/place, hotbar inventory, block highlight. | Mine a block → it enters the hotbar; place it → it appears in the world. |
+| **H4 — Meshing** | Chunked, face-culled, AO-baked meshing; one draw call per chunk; frustum culling. | Frame time within budget at the target render distance. |
+| **H5 — Elements** | Fire, water flow, lava, heat diffusion, phase change, gravity. | The P1/P2 tests above pass. |
+| **H6 — Light** | Sun + block light, day/night cycle, sky, fog. | Night is dark; lava and fire emit light; the sun moves. |
+| **H7 — Life** | Plant growth under light + water + soil; spread. | A seed planted in the right conditions grows; in the wrong ones it does not. |
+| **H8 — Persistence** | Save/load (seed + chunk deltas) to IndexedDB; player state. | P5 passes. |
+| **H9 — Polish** | Particles, procedural audio, mobile touch controls, menus, settings. | Playable on a phone-sized viewport; a first-time player can start without instructions. |
+
+**H0–H4 are Day 1. H5–H7 are Day 2. H8–H9 are Day 3.** See [`BUILD-PLAN.md`](BUILD-PLAN.md).
+
+## 3. The first five minutes (onboarding, no tutorial popup)
+
+1. Spawn at dawn in a valley. The sun is rising; the world is quiet.
+2. The player walks, jumps, breaks a block (it pops into the hotbar) and places it.
+3. The player finds wood and starts a fire; the fire spreads to dry grass and burns out.
+4. The player diverts a stream and watches it fill a hole.
+5. The player opens the save menu and sees the world seed and tick.
+
+No tooltip teaches any of this. The world teaches it. (Odderon's rule: *the game teaches its input
+model with physical objects.*)
+
+## 4. Interaction grammar
+
+| Gesture | Meaning |
+| --- | --- |
+| Left click / tap | Break targeted block. |
+| Right click / second tap | Place selected block. |
+| Scroll / pinch | Change hotbar selection. |
+| WASD / left stick | Move. |
+| Space / jump button | Jump (double-tap toggles fly in creative). |
+| Mouse / right half drag | Look. |
+| E / bag button | Inventory. |
+| Esc / pause | Pause menu. |
+
+## 5. Progression without XP
+
+There is no tech tree and no level. What gates the player is **knowledge of the rules**, which is
+exactly the fantasy. The slice's "progression" is the player learning that water flows, fire spreads,
+heat diffuses, and plants need light and water — and then using those facts to build.
+
+## 6. Content strategy: systems, not levels
+
+Every feature must be a **system** that combines with the others. A block is a row in the table; a
+tree is a consequence of growth; a furnace is the player's arrangement of fire + stone. Nothing is a
+level, a quest, or a scripted set-piece.
+
+## 7. Metrics we measure, and what we refuse to
+
+Measure: frame time (ms), draw calls, simulated cells per tick, mesh build time, wasm memory, and
+the tick rate. Refuse to measure: "fun", "immersion", or any adjective that has no instrument.
+
+See [`PERFORMANCE.md`](PERFORMANCE.md) for the budgets and [`DECISIONS.md`](DECISIONS.md) for what
+is authoritative.

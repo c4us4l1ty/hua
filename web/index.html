@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1016" />
+  <title>化 Hua — the world that answers</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #06090d;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: #dfe6ee; touch-action: none; }
+    #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+
+    #overlay { position: fixed; inset: 0; z-index: 5; }
+    #overlay.hidden { display: none; }
+    #overlay .inner {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 14px;
+      background: radial-gradient(120% 120% at 50% 30%, #1a2432 0%, #06090d 70%);
+      text-align: center; padding: 24px; cursor: pointer;
+    }
+    #overlay h1 { margin: 0; font-size: clamp(28px, 7vw, 64px); letter-spacing: .08em; font-weight: 600; }
+    #overlay h1 span { opacity: .45; font-weight: 300; }
+    #overlay p { margin: 0; opacity: .62; max-width: 44ch; line-height: 1.5; font-size: 14px; }
+    #overlay .cta { margin-top: 6px; padding: 11px 22px; border: 1px solid #44607e; border-radius: 8px;
+      background: #12202f; font-size: 14px; }
+    #overlay kbd { background: #0d1621; border: 1px solid #2b3b4d; border-radius: 4px;
+      padding: 1px 6px; font-size: 12px; font-family: inherit; }
+    #overlay .keys { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: center;
+      opacity: .5; font-size: 12px; margin-top: 8px; }
+
+    #hud { position: fixed; inset: 0; z-index: 10; pointer-events: none; }
+    #crosshair { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px;
+      transform: translate(-50%, -50%); opacity: .55; }
+    #crosshair:before, #crosshair:after { content: ""; position: absolute; background: #fff; }
+    #crosshair:before { left: 50%; top: 0; width: 1.5px; height: 100%; transform: translateX(-50%); }
+    #crosshair:after { top: 50%; left: 0; height: 1.5px; width: 100%; transform: translateY(-50%); }
+
+    #hotbar { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+      display: flex; gap: 5px; padding: 5px; background: rgba(6,10,15,.55);
+      border: 1px solid rgba(120,150,180,.16); border-radius: 10px; pointer-events: auto;
+      max-width: calc(100vw - 16px); overflow-x: auto; }
+    .slot { flex: 0 0 auto; width: 56px; height: 52px; border-radius: 7px; border: 1px solid transparent;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+      background: rgba(255,255,255,.03); cursor: pointer; }
+    .slot.sel { border-color: #8fb6d8; background: rgba(143,182,216,.14); }
+    .slot .swatch { width: 20px; height: 20px; border-radius: 4px; border: 1px solid rgba(0,0,0,.4); }
+    .slot .label { font-size: 9px; opacity: .6; text-transform: capitalize; }
+
+    #debug { position: absolute; top: 8px; left: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px; line-height: 1.45; opacity: .55; white-space: pre; }
+
+    #toast { position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+      background: rgba(10,16,24,.85); border: 1px solid rgba(120,150,180,.2); padding: 7px 14px;
+      border-radius: 8px; font-size: 12.5px; opacity: 0; transition: opacity .2s; }
+    #toast.show { opacity: 1; }
+
+    #touch { position: absolute; inset: 0; pointer-events: none; }
+    .tbtn { position: absolute; pointer-events: auto; width: 58px; height: 58px; border-radius: 50%;
+      background: rgba(12,20,30,.5); border: 1px solid rgba(140,175,205,.28); color: #dbe6f2;
+      display: flex; align-items: center; justify-content: center; font-size: 11px;
+      -webkit-user-select: none; user-select: none; }
+    #btn-jump { right: 20px; bottom: 96px; }
+    #btn-break { right: 92px; bottom: 34px; }
+    #btn-place { right: 20px; bottom: 22px; }
+    #btn-fly { right: 92px; bottom: 150px; }
+    #btn-save { left: 20px; top: 20px; width: 46px; height: 46px; font-size: 10px; }
+    @media (hover: hover) and (pointer: fine) { .tbtn { opacity: .5; } }
+
+    #fatal { position: fixed; inset: 0; z-index: 50; display: none; align-items: center;
+      justify-content: center; background: #06090d; color: #e6b4b4; font-size: 14px;
+      text-align: center; padding: 24px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+
+  <div id="overlay">
+    <div class="inner" id="overlay-inner">
+      <h1><span>化</span> Hua</h1>
+      <p>A finite set of physical laws, an unbounded world. The developer wrote the rules; you discover the consequences.</p>
+      <div class="cta">Click to enter</div>
+      <div class="keys">
+        <span><kbd>W A S D</kbd> move</span>
+        <span><kbd>Space</kbd> jump</span>
+        <span><kbd>Shift</kbd> sprint / fly down</span>
+        <span><kbd>F</kbd> fly</span>
+        <span><kbd>Click</kbd> break</span>
+        <span><kbd>Right-click</kbd> place</span>
+        <span><kbd>1–9</kbd> pick</span>
+        <span><kbd>E</kbd> save</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="hud">
+    <div id="crosshair"></div>
+    <div id="debug"></div>
+    <div id="toast"></div>
+    <div id="hotbar"></div>
+    <div id="touch">
+      <div class="tbtn" id="btn-jump">JUMP</div>
+      <div class="tbtn" id="btn-break">BREAK</div>
+      <div class="tbtn" id="btn-place">PLACE</div>
+      <div class="tbtn" id="btn-fly">FLY</div>
+      <div class="tbtn" id="btn-save">SAVE</div>
+    </div>
+  </div>
+
+  <div id="fatal"></div>
+
+  <script type="module" src="/src/main.ts"></script>
+  <script>
+    // Enter / exit overlay.
+    (function () {
+      var o = document.getElementById('overlay');
+      var inner = document.getElementById('overlay-inner');
+      inner.addEventListener('click', function () {
+        o.classList.add('hidden');
+        var c = document.getElementById('gl');
+        if (c.requestPointerLock) c.requestPointerLock();
+      });
+      document.addEventListener('pointerlockchange', function () {
+        if (!document.pointerLockElement) o.classList.remove('hidden');
+      });
+    })();
+  </script>
+</body>
+</html>

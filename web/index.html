@@ -40,7 +40,7 @@
     #crosshair:before { left: 50%; top: 0; width: 1.5px; height: 100%; transform: translateX(-50%); }
     #crosshair:after { top: 50%; left: 0; height: 1.5px; width: 100%; transform: translateY(-50%); }
 
-    #hotbar { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+    #hotbar { position: absolute; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%);
       display: flex; gap: 5px; padding: 5px; background: rgba(6,10,15,.55);
       border: 1px solid rgba(120,150,180,.16); border-radius: 10px; pointer-events: auto;
       max-width: calc(100vw - 16px); overflow-x: auto; }
@@ -61,7 +61,7 @@
 
     #touch { position: absolute; inset: 0; pointer-events: none; display: none; }
     @media (pointer: coarse) { #touch { display: block; } }
-    #stick { position: absolute; left: 22px; bottom: 88px; width: 112px; height: 112px; border-radius: 50%;
+    #stick { position: absolute; left: 22px; bottom: calc(88px + env(safe-area-inset-bottom, 0px)); width: 112px; height: 112px; border-radius: 50%;
       border: 1px solid rgba(140,175,205,.35); background: rgba(12,20,30,.35); }
     #stick-knob { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; border-radius: 50%;
       background: rgba(180,205,230,.35); border: 1px solid rgba(200,225,250,.5);
@@ -99,6 +99,7 @@
         <span><kbd>Right-click</kbd> place</span>
         <span><kbd>1–9</kbd> pick</span>
         <span><kbd>R</kbd> respawn</span>
+        <span><kbd>M</kbd> mute</span>
         <span><kbd>E</kbd> save</span>
       </div>
     </div>

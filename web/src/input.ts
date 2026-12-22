@@ -25,6 +25,7 @@ export class InputManager {
   onToggleFly: () => void = () => {};
   onSave: () => void = () => {};
   onRespawn: () => void = () => {};
+  onToggleMute: () => void = () => {};
   onLockChange: (locked: boolean, showOverlay: boolean) => void = () => {};
   onLockUnavailable: () => void = () => {};
 
@@ -152,6 +153,7 @@ export class InputManager {
     if (code === 'KeyF') this.onToggleFly();
     else if (code === 'KeyE') this.onSave();
     else if (code === 'KeyR') this.onRespawn();
+    else if (code === 'KeyM') this.onToggleMute();
     else {
       const slot = this.slotFor(code);
       if (slot >= 0) this.selectSlot(slot);

@@ -185,3 +185,25 @@ controller logic headlessly:
   2-high wall blocking, unstick, look yaw — all pass. Kernel smoke still 27/27.
 - Also completed from the limitation list: targeted-block outline is drawn, and plants/seeds render
   as diagonal cross-quads (both windings) in the blend pass instead of textured cubes.
+
+### 2026-12-22 (Day 1 close-out: H5–H7 proofs, H9 polish, performance measurement)
+
+- Kernel smoke now **31/31**, adding the ladder gates: heat diffusion (stone above lava
+  293 K → 449 K), phase change (ice beside lava melts), plant growth (seed on soil grows;
+  seed floating without soil/water does not). H5 (elements), H6 (light/day-night), H7 (life)
+  are implemented and proven headlessly.
+- H9 polish: CPU particle pool (break debris, place puffs, fire/lava embers, splashes,
+  landing dust) drawn as one GL POINTS pass; fully procedural WebAudio SFX (per-material
+  break/place/step recipes, splash, landing thud; `M` mutes); swimming (buoyant sink,
+  hold-jump stroke) — verified headlessly; night sky gets stars + moon; mobile gets a
+  lower default view distance/DPR and safe-area insets.
+- Adaptive quality governor (the pre-decided lever order): if the frame-time EMA stays
+  under ~43 fps, it steps down view distance 5→4→3, then pixel-ratio cap 2→1.5→1.25→1,
+  one notch per ~2 s, announced by toast and shown as `Q<n>` in the debug line.
+- Performance measured (`node tools/perf-smoke.mjs`, sandbox CPU): `world_new` 172 ms,
+  generate+mesh 150 chunks 327 ms (160k tris; ~2.2 ms/chunk → ~1.6 s to stream r=5 cold,
+  spread over frames by the streaming budget), 600 sim ticks 30 ms (0.05 ms/tick),
+  save <1 ms (40 B fresh: seed + empty deltas), load 174 ms, single edit
+  (set+relight+mesh) 0.33 ms. GPU fps on the baseline Intel UHD / Android hardware remains
+  the one number only the player's machine can give — the debug overlay + governor are the
+  instruments; if `Q` climbs past 2 on the potato, the next lever is greedy meshing.

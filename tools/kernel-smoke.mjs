@@ -152,5 +152,64 @@ ex.hua_world_free(w);
   ex.hua_world_free(ww);
 }
 
+// Heat diffusion: a stone block above lava gains temperature.
+{
+  const wh = newWorld(7);
+  const by = ex.hua_height(wh, 8, 8) + 1;
+  ex.hua_set_block(wh, 8, by - 1, 8, 1); // stone pedestal
+  ex.hua_set_block(wh, 8, by, 8, 16); // lava
+  ex.hua_set_block(wh, 8, by + 1, 8, 1); // stone above the lava
+  ex.hua_world_set_player(wh, 8, 8);
+  const t0 = ex.hua_get_temp(wh, 8, by + 1, 8);
+  for (let i = 0; i < 40; i++) ex.hua_tick(wh, 1);
+  const t1 = ex.hua_get_temp(wh, 8, by + 1, 8);
+  ok(`heat diffuses (stone ${t0}K -> ${t1}K)`, t1 > t0 + 80);
+  ex.hua_world_free(wh);
+}
+
+// Phase change: ice beside lava melts.
+{
+  const wp = newWorld(7);
+  const by = ex.hua_height(wp, 8, 8) + 1;
+  ex.hua_set_block(wp, 8, by - 1, 8, 1);
+  ex.hua_set_block(wp, 9, by - 1, 8, 1);
+  ex.hua_set_block(wp, 8, by, 8, 15); // ice
+  ex.hua_set_block(wp, 9, by, 8, 16); // lava
+  ex.hua_world_set_player(wp, 8, 8);
+  let melted = false;
+  for (let i = 0; i < 80 && !melted; i++) {
+    ex.hua_tick(wp, 1);
+    const b = ex.hua_get_block(wp, 8, by, 8);
+    if (b === 5 || b === 18) melted = true; // water or steam
+  }
+  ok(`ice melts next to lava (${melted ? 'melted' : 'stayed ice'})`, melted);
+  ex.hua_world_free(wp);
+}
+
+// Plant growth: a seed on soil in daylight grows; a floating seed never does.
+{
+  const wg = newWorld(7);
+  const fy = ex.hua_height(wg, 4, 4) + 1;
+  ex.hua_set_block(wg, 4, fy, 4, 2); // dirt soil
+  ex.hua_set_block(wg, 4, fy + 1, 4, 22); // seed
+  ex.hua_world_set_player(wg, 4, 4);
+  let grew = false;
+  for (let i = 0; i < 200 && !grew; i++) {
+    ex.hua_tick(wg, 1);
+    const b = ex.hua_get_block(wg, 4, fy + 1, 4);
+    if (b === 23 || b === 24 || b === 21) grew = true; // plant1/plant2/tallgrass
+  }
+  ok(`seed on soil grows (${grew ? 'grew' : 'stayed seed'})`, grew);
+  ex.hua_world_free(wg);
+
+  const wn = newWorld(7);
+  const ny = ex.hua_height(wn, 4, 4) + 1;
+  ex.hua_set_block(wn, 4, ny + 4, 4, 22); // seed floating in air, no soil/water adjacent
+  ex.hua_world_set_player(wn, 4, 4);
+  for (let i = 0; i < 120; i++) ex.hua_tick(wn, 1);
+  ok('seed without soil/water does not grow', ex.hua_get_block(wn, 4, ny + 4, 4) === 22);
+  ex.hua_world_free(wn);
+}
+
 console.log(fail === 0 ? '\nKERNEL OK' : `\n${fail} FAILURES`);
 process.exit(fail === 0 ? 0 : 1);

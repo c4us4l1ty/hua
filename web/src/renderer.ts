@@ -4,6 +4,7 @@
 // AO + light in a vertex colour, one atlas texture, no shadow maps and no post chain.
 
 import { Atlas } from './atlas';
+import { Particles } from './particles';
 import { HuaKernel, MeshData } from './wasm';
 import { Mat4, Vec3, mat4Perspective, mat4LookAt, mat4Mul, mat4Invert, frustumPlanes, aabbVisible } from './math';
 
@@ -77,15 +78,25 @@ uniform vec3 u_sun_color;
 uniform vec3 u_sky_top;
 uniform vec3 u_sky_horizon;
 uniform vec3 u_ground;
+uniform float u_night;
 out vec4 outColor;
 void main() {
   vec4 far = u_inv_vp * vec4(v_ndc, 1.0, 1.0);
   vec3 dir = normalize(far.xyz / far.w - u_cam);
   float h = dir.y;
   vec3 sky = mix(u_sky_horizon, u_sky_top, pow(max(h, 0.0), 0.55));
-  float s = max(dot(dir, normalize(u_sun)), 0.0);
+  vec3 sunDir = normalize(u_sun);
+  float s = max(dot(dir, sunDir), 0.0);
   sky += u_sun_color * (pow(s, 900.0) * 1.4 + pow(s, 20.0) * 0.10);
+  // Moon: a pale disc opposite the sun, visible only at night.
+  float m = max(dot(dir, -sunDir), 0.0);
+  sky += vec3(0.55, 0.60, 0.70) * (pow(m, 1600.0) * 0.9 + pow(m, 60.0) * 0.05) * u_night;
   sky = mix(u_ground, sky, smoothstep(-0.12, 0.06, h));
+  // Stars: hashed direction cells, stable in world space.
+  vec3 cell = floor(dir * 220.0);
+  float sh = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+  float star = step(0.9985, sh) * u_night * smoothstep(0.02, 0.30, h);
+  sky += vec3(0.80, 0.85, 1.0) * star * 0.85;
   outColor = vec4(sky, 1.0);
 }`;
 
@@ -106,7 +117,33 @@ void main() {
   outColor = vec4(u_color, 1.0);
 }`;
 
+const PARTICLE_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec4 a_col;
+layout(location=2) in float a_size;
+uniform mat4 u_vp;
+uniform float u_scale;
+out vec4 v_col;
+void main() {
+  vec4 clip = u_vp * vec4(a_pos, 1.0);
+  gl_Position = clip;
+  gl_PointSize = clamp(a_size * u_scale / max(1.0, clip.w), 1.0, 72.0);
+  v_col = a_col;
+}`;
+
+const PARTICLE_FS = `#version 300 es
+precision highp float;
+in vec4 v_col;
+out vec4 outColor;
+void main() {
+  vec2 c = gl_PointCoord - 0.5;
+  if (dot(c, c) > 0.25) discard;
+  outColor = v_col;
+}`;
+
 export interface DayState {
+  night: number;
   sunDir: Vec3;
   sunColor: Vec3;
   skyAmbient: Vec3;
@@ -156,8 +193,14 @@ export class Renderer {
   private terrainProg: WebGLProgram;
   private skyProg: WebGLProgram;
   private lineProg: WebGLProgram;
+  private particleProg: WebGLProgram;
   private skyVao: WebGLVertexArrayObject;
   private lineVao: WebGLVertexArrayObject;
+  private particleVao: WebGLVertexArrayObject;
+  private particlePosBuf: WebGLBuffer;
+  private particleColBuf: WebGLBuffer;
+  private particleSizeBuf: WebGLBuffer;
+  private dprCap = 2;
   private atlasTex: WebGLTexture;
   private chunks = new Map<string, ChunkMesh>();
   private vp: Mat4 = new Float32Array(16);
@@ -177,6 +220,7 @@ export class Renderer {
     this.terrainProg = program(gl, TERRAIN_VS, TERRAIN_FS);
     this.skyProg = program(gl, SKY_VS, SKY_FS);
     this.lineProg = program(gl, LINE_VS, LINE_FS);
+    this.particleProg = program(gl, PARTICLE_VS, PARTICLE_FS);
 
     // Full-screen quad.
     const skyVao = gl.createVertexArray();
@@ -213,6 +257,26 @@ export class Renderer {
     gl.bindVertexArray(null);
     this.lineVao = lineVao;
 
+    // Particle buffers (dynamic, refilled each frame from the CPU pool).
+    const particleVao = gl.createVertexArray();
+    if (!particleVao) throw new Error('vao');
+    gl.bindVertexArray(particleVao);
+    const mkDyn = (loc: number, n: number): WebGLBuffer => {
+      const b = gl.createBuffer();
+      if (!b) throw new Error('buffer');
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      // 2048 vertices, matching Particles.MAX in particles.ts.
+      gl.bufferData(gl.ARRAY_BUFFER, 2048 * n * 4, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 0, 0);
+      return b;
+    };
+    this.particlePosBuf = mkDyn(0, 3);
+    this.particleColBuf = mkDyn(1, 4);
+    this.particleSizeBuf = mkDyn(2, 1);
+    gl.bindVertexArray(null);
+    this.particleVao = particleVao;
+
     const tex = gl.createTexture();
     if (!tex) throw new Error('texture');
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -229,8 +293,12 @@ export class Renderer {
     gl.clearColor(0.05, 0.07, 0.1, 1);
   }
 
+  setDprCap(cap: number): void {
+    this.dprCap = cap;
+  }
+
   resize(canvas: HTMLCanvasElement): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.dprCap);
     const w = Math.floor(canvas.clientWidth * dpr);
     const h = Math.floor(canvas.clientHeight * dpr);
     if (canvas.width !== w || canvas.height !== h) {
@@ -335,6 +403,7 @@ export class Renderer {
   render(
     camPos: Vec3, yaw: number, pitch: number, day: DayState, renderDist: number,
     highlight: { x: number; y: number; z: number } | null = null,
+    particles?: Particles,
   ): void {
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement;
@@ -365,6 +434,7 @@ export class Renderer {
     gl.uniform3fv(su('u_sky_top'), day.skyTop);
     gl.uniform3fv(su('u_sky_horizon'), day.skyHorizon);
     gl.uniform3fv(su('u_ground'), day.ground);
+    gl.uniform1f(su('u_night'), day.night);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.depthMask(true);
 
@@ -415,6 +485,28 @@ export class Renderer {
       gl.uniform3f(lu('u_color'), 0.92, 0.95, 1.0);
       gl.bindVertexArray(this.lineVao);
       gl.drawArrays(gl.LINES, 0, 24);
+    }
+
+    if (particles && particles.count > 0) {
+      const gl2 = gl;
+      gl2.useProgram(this.particleProg);
+      const pu = (n: string) => gl2.getUniformLocation(this.particleProg, n);
+      gl2.uniformMatrix4fv(pu('u_vp'), false, this.vp);
+      // 70° vertical FOV: point scale = height / (2 tan(35°)).
+      gl2.uniform1f(pu('u_scale'), canvas.height * 0.7141);
+      gl2.bindVertexArray(this.particleVao);
+      gl2.bindBuffer(gl2.ARRAY_BUFFER, this.particlePosBuf);
+      gl2.bufferSubData(gl2.ARRAY_BUFFER, 0, particles.positions.subarray(0, particles.count * 3));
+      gl2.bindBuffer(gl2.ARRAY_BUFFER, this.particleColBuf);
+      gl2.bufferSubData(gl2.ARRAY_BUFFER, 0, particles.colors.subarray(0, particles.count * 4));
+      gl2.bindBuffer(gl2.ARRAY_BUFFER, this.particleSizeBuf);
+      gl2.bufferSubData(gl2.ARRAY_BUFFER, 0, particles.sizes.subarray(0, particles.count));
+      gl2.enable(gl2.BLEND);
+      gl2.blendFunc(gl2.SRC_ALPHA, gl2.ONE_MINUS_SRC_ALPHA);
+      gl2.depthMask(false);
+      gl2.drawArrays(gl2.POINTS, 0, particles.count);
+      gl2.depthMask(true);
+      gl2.disable(gl2.BLEND);
     }
     gl.bindVertexArray(null);
   }

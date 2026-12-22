@@ -57,7 +57,7 @@ export class Player {
     this.ensureFree(k, solid);
   }
 
-  update(k: HuaKernel, solid: Uint8Array, input: Input, dt: number): void {
+  update(k: HuaKernel, solid: Uint8Array, input: Input, dt: number, flags?: Uint8Array): void {
     dt = Math.min(Math.max(dt, 0), 1 / 30);
     if (dt === 0) return;
 
@@ -84,11 +84,31 @@ export class Player {
 
     this.onGround = this.probeGround(k, solid);
 
+    // Swimming: liquid (flag bit 8) at feet or waist slows gravity, caps the
+    // sink rate, and holding jump strokes upward anywhere in the water.
+    let inWater = false;
+    if (flags) {
+      const fx = Math.floor(this.pos[0]);
+      const fz = Math.floor(this.pos[2]);
+      const feetId = k.getBlock(fx, Math.floor(this.pos[1] + 0.25), fz);
+      const waistId = k.getBlock(fx, Math.floor(this.pos[1] + 0.9), fz);
+      inWater =
+        (feetId < flags.length && (flags[feetId] & 8) !== 0) ||
+        (waistId < flags.length && (flags[waistId] & 8) !== 0);
+    }
+
     if (this.fly) {
       const sp = input.sprint ? FLY_SPEED * 1.8 : FLY_SPEED;
       this.vel[0] = wx * sp;
       this.vel[2] = wz * sp;
       this.vel[1] = (input.jump ? sp : 0) + (input.down ? -sp : 0);
+    } else if (inWater) {
+      const sp = (input.sprint ? SPRINT : WALK) * 0.55;
+      this.vel[0] = wx * sp;
+      this.vel[2] = wz * sp;
+      this.vel[1] -= GRAVITY * 0.16 * dt;
+      if (this.vel[1] < -2.4) this.vel[1] = -2.4;
+      if (input.jump) this.vel[1] = 3.4;
     } else {
       const sp = input.sprint ? SPRINT : WALK;
       this.vel[0] = wx * sp;

@@ -6,6 +6,8 @@ import { Renderer, DayState } from './renderer';
 import { Player, raycast } from './player';
 import { InputManager } from './input';
 import { UI } from './ui';
+import { Particles } from './particles';
+import { Sfx } from './audio';
 import { Vec3, clamp, lerp } from './math';
 
 const WASM_URL = 'hua_core.wasm';
@@ -98,6 +100,7 @@ function dayState(tod: number): DayState {
   ];
   const horizon = mixv(DAY_HORIZON, NIGHT_HORIZON);
   return {
+    night: 1 - day,
     sunDir: sun,
     sunColor: mixv(DAY_SUN, NIGHT_SUN),
     skyAmbient: mixv(DAY_AMBIENT, NIGHT_AMBIENT),
@@ -136,6 +139,10 @@ async function main(): Promise<void> {
   const atlas = new Atlas(colors, tiles, count);
   const renderer = new Renderer(canvas, kernel, atlas);
   const ui = new UI(colors, tiles, count);
+  const particles = new Particles();
+  const sfx = new Sfx();
+  const colorOf = (id: number): [number, number, number] =>
+    id < count ? [colors[id * 3] / 255, colors[id * 3 + 1] / 255, colors[id * 3 + 2] / 255] : [0.7, 0.7, 0.7];
 
   const spawn = kernel.spawn();
   const player = new Player(spawn as unknown as Vec3);
@@ -153,6 +160,7 @@ async function main(): Promise<void> {
   const enterGame = (): void => {
     overlay.classList.add('hidden');
     canvas.focus({ preventScroll: true });
+    sfx.init();
     input.requestLock();
   };
   enterBtn.addEventListener('click', (e) => {
@@ -176,7 +184,12 @@ async function main(): Promise<void> {
   }
   player.ensureFree(kernel, solid);
 
-  const RENDER_DIST = 5;
+  const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  let renderDist = coarsePointer ? 4 : 5;
+  if (coarsePointer) renderer.setDprCap(1.5);
+  let qualityStage = 0;
+  let qualityCheckAt = 0;
+  let emaDt = 1 / 60;
   const SIM_DT = 1 / 12;
   let simAcc = 0;
   let tod = 0.32; // morning
@@ -189,11 +202,17 @@ async function main(): Promise<void> {
   let simBroken = false;
   let lastError = '';
   let debugAt = 0;
+  let prevGround = false;
+  let prevFeetBlock = 0;
+  let stepTimer = 0;
 
   const doBreak = () => {
     const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
     if (!hit) return;
+    const id = kernel.getBlock(hit.x, hit.y, hit.z);
     kernel.setBlock(hit.x, hit.y, hit.z, 0);
+    particles.breakBurst(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, colorOf(id));
+    sfx.breakBlock(id);
     kernel.relight(
       Math.floor(hit.x / 16), Math.floor(hit.y / 16), Math.floor(hit.z / 16),
     );
@@ -209,7 +228,10 @@ async function main(): Promise<void> {
       y + 1 > px[1] && y < px[1] + 1.8 &&
       z + 1 > px[2] - 0.3 && z < px[2] + 0.3;
     if (inPlayer) return;
-    kernel.setBlock(x, y, z, ui.selectedBlock());
+    const placed = ui.selectedBlock();
+    kernel.setBlock(x, y, z, placed);
+    particles.placePuff(x + 0.5, y + 0.5, z + 0.5, colorOf(placed));
+    sfx.placeBlock(placed);
     kernel.relight(Math.floor(x / 16), Math.floor(y / 16), Math.floor(z / 16));
   };
 
@@ -226,6 +248,11 @@ async function main(): Promise<void> {
     ui.toast('Back at spawn');
   };
   input.onSave = () => doSave();
+  input.onToggleMute = () => {
+    sfx.init();
+    sfx.setMuted(!sfx.muted);
+    ui.toast(sfx.muted ? 'Sound off' : 'Sound on');
+  };
   ui.bindButtons({
     jump: () => input.setTouchJump(true),
     jumpUp: () => input.setTouchJump(false),
@@ -252,13 +279,45 @@ async function main(): Promise<void> {
     const dt = Math.min(rawDt, 0.1);
     last = now;
 
+    const vyBefore = player.vel[1];
     try {
-      player.update(kernel, solid, input.input, dt);
+      player.update(kernel, solid, input.input, dt, flags);
+      // Landing dust + thud, footsteps, and splash on entering water.
+      const feetBlock = kernel.getBlock(
+        Math.floor(player.pos[0]), Math.floor(player.pos[1] + 0.3), Math.floor(player.pos[2]),
+      );
+      if (!prevGround && player.onGround && vyBefore < -7) {
+        const below = kernel.getBlock(
+          Math.floor(player.pos[0]), Math.floor(player.pos[1] - 0.6), Math.floor(player.pos[2]),
+        );
+        particles.landDust(player.pos[0], player.pos[1] + 0.1, player.pos[2], colorOf(below));
+        sfx.thud();
+      }
+      const hSpeed = Math.hypot(player.vel[0], player.vel[2]);
+      if (player.onGround && hSpeed > 1.2) {
+        stepTimer -= dt;
+        if (stepTimer <= 0) {
+          stepTimer = 0.38;
+          const below = kernel.getBlock(
+            Math.floor(player.pos[0]), Math.floor(player.pos[1] - 0.4), Math.floor(player.pos[2]),
+          );
+          sfx.step(below);
+        }
+      } else {
+        stepTimer = 0;
+      }
+      if (feetBlock === 5 && prevFeetBlock !== 5) {
+        particles.splash(player.pos[0], player.pos[1] + 0.4, player.pos[2]);
+        sfx.splash();
+      }
+      prevGround = player.onGround;
+      prevFeetBlock = feetBlock;
     } catch (err) {
       lastError = `move: ${err instanceof Error ? err.message : String(err)}`;
       console.error('[hua] player update failed', err);
     }
     input.consumeLook();
+    particles.update(dt);
 
     if (!simBroken) {
       try {
@@ -282,13 +341,21 @@ async function main(): Promise<void> {
 
     try {
       const budget = rawDt > 0.05 ? 1 : rawDt > 0.033 ? 2 : 4;
-      renderer.update(player.eye(), RENDER_DIST, budget);
-      renderer.evict(player.eye(), RENDER_DIST);
+      renderer.update(player.eye(), renderDist, budget);
+      renderer.evict(player.eye(), renderDist);
 
       const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
       highlight = hit ? { x: hit.x, y: hit.y, z: hit.z } : null;
+      if (highlight) {
+        const hid = kernel.getBlock(highlight.x, highlight.y, highlight.z);
+        if (hid === 17 && Math.random() < 0.55) {
+          particles.ember(highlight.x + 0.5, highlight.y + 0.9, highlight.z + 0.5);
+        } else if (hid === 16 && Math.random() < 0.07) {
+          particles.ember(highlight.x + 0.5, highlight.y + 0.9, highlight.z + 0.5);
+        }
+      }
 
-      renderer.render(player.eye(), player.yaw, player.pitch, dayState(tod), RENDER_DIST, highlight);
+      renderer.render(player.eye(), player.yaw, player.pitch, dayState(tod), renderDist, highlight, particles);
     } catch (err) {
       lastError = `render: ${err instanceof Error ? err.message : String(err)}`;
       console.error('[hua] render failed this frame', err);
@@ -300,6 +367,32 @@ async function main(): Promise<void> {
       frames = 0;
       fpsT = now;
     }
+
+    // Adaptive quality (pre-decided lever order: view distance, then resolution).
+    // Only ever steps down, one notch per ~2 s below ~43 fps, so it cannot oscillate.
+    emaDt = emaDt * 0.95 + rawDt * 0.05;
+    if (now >= qualityCheckAt) {
+      qualityCheckAt = now + 2000;
+      if (emaDt > 0.023 && qualityStage < 5) {
+        qualityStage++;
+        if (qualityStage === 1) {
+          renderDist = Math.max(3, renderDist - 1);
+          ui.toast(`Performance mode: view distance ${renderDist}`);
+        } else if (qualityStage === 2) {
+          renderDist = Math.max(3, renderDist - 1);
+          ui.toast(`Performance mode: view distance ${renderDist}`);
+        } else if (qualityStage === 3) {
+          renderer.setDprCap(1.5);
+          ui.toast('Performance mode: resolution 1.5×');
+        } else if (qualityStage === 4) {
+          renderer.setDprCap(1.25);
+          ui.toast('Performance mode: resolution 1.25×');
+        } else {
+          renderer.setDprCap(1);
+          ui.toast('Performance mode: resolution 1×');
+        }
+      }
+    }
     if (now >= debugAt) {
       debugAt = now + 250;
       ui.setDebug(
@@ -307,7 +400,7 @@ async function main(): Promise<void> {
         `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +
         `  |  tick ${simTicks}${simBroken ? ' (sim halted)' : ''}\n` +
         `${player.fly ? 'FLY' : player.onGround ? 'ground' : 'air'}  |  ` +
-        `${input.locked ? 'mouse-lock' : 'drag-look'}  |  ` +
+        `${input.locked ? 'mouse-lock' : 'drag-look'}  |  Q${qualityStage} rd${renderDist}  |  ` +
         `look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}${lastError ? `\n${lastError}` : ''}`,
       );
     }

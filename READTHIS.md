@@ -166,3 +166,5 @@ A perfectly realistic simulation that produces little interesting behavior is in
 The measure of success isn't how accurately you reproduce our universe.
 It is how much previously unanticipated possibility your rules generate.
 That, I think, is the game you would be most intellectually inclined to make.
+
+My other project you might find helpful: https://github.com/c4us4l1ty/odderon. And we don't have much time in building this game so use research and open sourced things/ other repos...and the most important thing is DLSS5 level graphics on intel UHD 4GB potato machine and Android 8+. That is the baseline for 60fps. And Hua should be able to run in a browser. Like https://github.com/c4us4l1ty/odderon use rust...etc and you may copy things you like from there as well...

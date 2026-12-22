@@ -69,6 +69,12 @@ async function loadWorld(): Promise<Uint8Array | null> {
   return null;
 }
 
+/** A blocked/slow IndexedDB must never hold the game loop hostage. */
+function loadWorldSoon(ms = 1200): Promise<Uint8Array | null> {
+  const timeout = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), ms));
+  return Promise.race([loadWorld().catch(() => null), timeout]);
+}
+
 // ---------------------------------------------------------------- day/night
 const DAY_SUN = [1.05, 0.98, 0.86] as Vec3;
 const DAY_AMBIENT = [0.36, 0.43, 0.56] as Vec3;
@@ -105,6 +111,8 @@ function dayState(tod: number): DayState {
 // ---------------------------------------------------------------- main
 async function main(): Promise<void> {
   const canvas = $('gl') as unknown as HTMLCanvasElement;
+  const overlay = $('overlay');
+  const enterBtn = $('enter-btn') as unknown as HTMLButtonElement;
 
   const seed = (Math.floor(Math.random() * 0xffffffff) >>> 0) || 1;
   let kernel: HuaKernel;
@@ -120,7 +128,6 @@ async function main(): Promise<void> {
 
   const colors = kernel.blockColors();
   const tiles = kernel.blockTiles();
-  const emissive = kernel.blockEmissive();
   const flags = kernel.blockFlags();
   const count = kernel.ex.hua_block_count();
   const solid = new Uint8Array(count);
@@ -132,12 +139,34 @@ async function main(): Promise<void> {
 
   const spawn = kernel.spawn();
   const player = new Player(spawn as unknown as Vec3);
-  // Touch look/stick listens on the canvas: the overlay hides after the first
-  // tap, and a display:none element would swallow no touches at all.
-  const input = new InputManager(canvas, canvas);
+  const input = new InputManager(canvas);
+  ui.onSelect = (i) => { input.currentSlot = i; };
 
-  // Restore a save if present.
-  const saved = await loadWorld();
+  input.onLockChange = (locked, showOverlay) => {
+    if (locked) overlay.classList.add('hidden');
+    else if (showOverlay) overlay.classList.remove('hidden');
+  };
+  input.onLockUnavailable = () => {
+    ui.toast('Pointer lock unavailable here — drag with the mouse to look; click to break/place.');
+  };
+
+  const enterGame = (): void => {
+    overlay.classList.add('hidden');
+    canvas.focus({ preventScroll: true });
+    input.requestLock();
+  };
+  enterBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    enterGame();
+  });
+  overlay.addEventListener('click', () => {
+    if (!overlay.classList.contains('hidden')) enterGame();
+  });
+  enterBtn.disabled = false;
+  enterBtn.textContent = 'Click to play';
+
+  // Restore a save if present, but never let storage stall startup.
+  const saved = await loadWorldSoon();
   if (saved) {
     if (kernel.load(saved)) {
       const s = kernel.spawn();
@@ -145,6 +174,7 @@ async function main(): Promise<void> {
       ui.toast('World restored');
     }
   }
+  player.ensureFree(kernel, solid);
 
   const RENDER_DIST = 5;
   const SIM_DT = 1 / 12;
@@ -155,6 +185,10 @@ async function main(): Promise<void> {
   let frames = 0;
   let fpsT = last;
   let highlight: { x: number; y: number; z: number } | null = null;
+  let simTicks = 0;
+  let simBroken = false;
+  let lastError = '';
+  let debugAt = 0;
 
   const doBreak = () => {
     const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
@@ -184,11 +218,17 @@ async function main(): Promise<void> {
   input.onSelectSlot = (i) => ui.setSelected(i);
   input.onToggleFly = () => {
     player.fly = !player.fly;
+    if (player.fly) player.vel[1] = 0;
     ui.toast(player.fly ? 'Fly on' : 'Fly off');
+  };
+  input.onRespawn = () => {
+    player.respawn(kernel, solid);
+    ui.toast('Back at spawn');
   };
   input.onSave = () => doSave();
   ui.bindButtons({
-    jump: () => { input.input.jump = true; window.setTimeout(() => (input.input.jump = false), 120); },
+    jump: () => input.setTouchJump(true),
+    jumpUp: () => input.setTouchJump(false),
     break: doBreak,
     place: doPlace,
     fly: () => input.onToggleFly(),
@@ -206,32 +246,53 @@ async function main(): Promise<void> {
   renderer.update(player.eye(), 1, 100000);
 
   const frame = (now: number) => {
-    const dt = Math.min((now - last) / 1000, 0.1);
+    // Schedule first: one bad frame must never kill input or the loop.
+    requestAnimationFrame(frame);
+    const rawDt = Math.max(0, (now - last) / 1000);
+    const dt = Math.min(rawDt, 0.1);
     last = now;
 
-    player.update(kernel, solid, input.input, dt);
+    try {
+      player.update(kernel, solid, input.input, dt);
+    } catch (err) {
+      lastError = `move: ${err instanceof Error ? err.message : String(err)}`;
+      console.error('[hua] player update failed', err);
+    }
     input.consumeLook();
-    kernel.setPlayer(player.pos[0] | 0, player.pos[2] | 0);
 
-    simAcc += dt;
-    let stepped = false;
-    while (simAcc >= SIM_DT) {
-      kernel.tick(1);
-      simAcc -= SIM_DT;
-      stepped = true;
+    if (!simBroken) {
+      try {
+        kernel.setPlayer(player.pos[0] | 0, player.pos[2] | 0);
+        simAcc += dt;
+        let stepped = false;
+        while (simAcc >= SIM_DT) {
+          kernel.tick(1);
+          simTicks++;
+          simAcc -= SIM_DT;
+          stepped = true;
+        }
+        if (stepped) tod = (tod + dt / 240) % 1;
+      } catch (err) {
+        simBroken = true;
+        lastError = `sim: ${err instanceof Error ? err.message : String(err)}`;
+        console.error('[hua] simulation tick failed; simulation paused, movement continues', err);
+        ui.toast('Simulation error — movement still works; details in the debug line.');
+      }
     }
-    if (stepped) {
-      tod = (tod + dt / 240) % 1;
+
+    try {
+      const budget = rawDt > 0.05 ? 1 : rawDt > 0.033 ? 2 : 4;
+      renderer.update(player.eye(), RENDER_DIST, budget);
+      renderer.evict(player.eye(), RENDER_DIST);
+
+      const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
+      highlight = hit ? { x: hit.x, y: hit.y, z: hit.z } : null;
+
+      renderer.render(player.eye(), player.yaw, player.pitch, dayState(tod), RENDER_DIST, highlight);
+    } catch (err) {
+      lastError = `render: ${err instanceof Error ? err.message : String(err)}`;
+      console.error('[hua] render failed this frame', err);
     }
-
-    kernel.setPlayer(player.pos[0] | 0, player.pos[2] | 0);
-    renderer.update(player.eye(), RENDER_DIST, 8);
-    renderer.evict(player.eye(), RENDER_DIST);
-
-    const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
-    highlight = hit ? { x: hit.x, y: hit.y, z: hit.z } : null;
-
-    renderer.render(player.eye(), player.yaw, player.pitch, dayState(tod), RENDER_DIST);
 
     frames++;
     if (now - fpsT > 500) {
@@ -239,15 +300,17 @@ async function main(): Promise<void> {
       frames = 0;
       fpsT = now;
     }
-    ui.setDebug(
-      `${fps.toFixed(0)} fps  |  ${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws\n` +
-      `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +
-      `  |  tick ${kernel.ex.hua_world_hash(kernel.w) % 100000}` +
-      `  |  look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}` +
-      `  |  ${emissive[0] === 0 ? '' : ''}`,
-    );
-
-    requestAnimationFrame(frame);
+    if (now >= debugAt) {
+      debugAt = now + 250;
+      ui.setDebug(
+        `${fps.toFixed(0)} fps  |  ${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws\n` +
+        `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +
+        `  |  tick ${simTicks}${simBroken ? ' (sim halted)' : ''}\n` +
+        `${player.fly ? 'FLY' : player.onGround ? 'ground' : 'air'}  |  ` +
+        `${input.locked ? 'mouse-lock' : 'drag-look'}  |  ` +
+        `look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}${lastError ? `\n${lastError}` : ''}`,
+      );
+    }
   };
   requestAnimationFrame(frame);
 

@@ -11,7 +11,8 @@
     html, body { margin: 0; height: 100%; overflow: hidden; background: #06090d;
       font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       color: #dfe6ee; touch-action: none; }
-    #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+    #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; }
+    #gl:focus { outline: none; }
 
     #overlay { position: fixed; inset: 0; z-index: 5; }
     #overlay.hidden { display: none; }
@@ -25,7 +26,8 @@
     #overlay h1 span { opacity: .45; font-weight: 300; }
     #overlay p { margin: 0; opacity: .62; max-width: 44ch; line-height: 1.5; font-size: 14px; }
     #overlay .cta { margin-top: 6px; padding: 11px 22px; border: 1px solid #44607e; border-radius: 8px;
-      background: #12202f; font-size: 14px; }
+      background: #12202f; font-size: 14px; color: #dfe6ee; font-family: inherit; cursor: pointer; }
+    #overlay .cta:disabled { opacity: .45; cursor: wait; }
     #overlay kbd { background: #0d1621; border: 1px solid #2b3b4d; border-radius: 4px;
       padding: 1px 6px; font-size: 12px; font-family: inherit; }
     #overlay .keys { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: center;
@@ -57,7 +59,13 @@
       border-radius: 8px; font-size: 12.5px; opacity: 0; transition: opacity .2s; }
     #toast.show { opacity: 1; }
 
-    #touch { position: absolute; inset: 0; pointer-events: none; }
+    #touch { position: absolute; inset: 0; pointer-events: none; display: none; }
+    @media (pointer: coarse) { #touch { display: block; } }
+    #stick { position: absolute; left: 22px; bottom: 88px; width: 112px; height: 112px; border-radius: 50%;
+      border: 1px solid rgba(140,175,205,.35); background: rgba(12,20,30,.35); }
+    #stick-knob { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; border-radius: 50%;
+      background: rgba(180,205,230,.35); border: 1px solid rgba(200,225,250,.5);
+      transform: translate(-50%, -50%); }
     .tbtn { position: absolute; pointer-events: auto; width: 58px; height: 58px; border-radius: 50%;
       background: rgba(12,20,30,.5); border: 1px solid rgba(140,175,205,.28); color: #dbe6f2;
       display: flex; align-items: center; justify-content: center; font-size: 11px;
@@ -67,7 +75,6 @@
     #btn-place { right: 20px; bottom: 22px; }
     #btn-fly { right: 92px; bottom: 150px; }
     #btn-save { left: 20px; top: 20px; width: 46px; height: 46px; font-size: 10px; }
-    @media (hover: hover) and (pointer: fine) { .tbtn { opacity: .5; } }
 
     #fatal { position: fixed; inset: 0; z-index: 50; display: none; align-items: center;
       justify-content: center; background: #06090d; color: #e6b4b4; font-size: 14px;
@@ -75,21 +82,23 @@
   </style>
 </head>
 <body>
-  <canvas id="gl"></canvas>
+  <canvas id="gl" tabindex="0" aria-label="Hua game canvas"></canvas>
 
   <div id="overlay">
     <div class="inner" id="overlay-inner">
       <h1><span>化</span> Hua</h1>
       <p>A finite set of physical laws, an unbounded world. The developer wrote the rules; you discover the consequences.</p>
-      <div class="cta">Click to enter</div>
+      <button id="enter-btn" class="cta" type="button" disabled>Loading world…</button>
       <div class="keys">
         <span><kbd>W A S D</kbd> move</span>
+        <span><kbd>Mouse</kbd> look (drag if lock is unavailable)</span>
         <span><kbd>Space</kbd> jump</span>
         <span><kbd>Shift</kbd> sprint / fly down</span>
         <span><kbd>F</kbd> fly</span>
         <span><kbd>Click</kbd> break</span>
         <span><kbd>Right-click</kbd> place</span>
         <span><kbd>1–9</kbd> pick</span>
+        <span><kbd>R</kbd> respawn</span>
         <span><kbd>E</kbd> save</span>
       </div>
     </div>
@@ -101,6 +110,7 @@
     <div id="toast"></div>
     <div id="hotbar"></div>
     <div id="touch">
+      <div id="stick"><div id="stick-knob"></div></div>
       <div class="tbtn" id="btn-jump">JUMP</div>
       <div class="tbtn" id="btn-break">BREAK</div>
       <div class="tbtn" id="btn-place">PLACE</div>
@@ -111,21 +121,5 @@
 
   <div id="fatal"></div>
 
-  <script type="module" src="/src/main.ts"></script>
-  <script>
-    // Enter / exit overlay.
-    (function () {
-      var o = document.getElementById('overlay');
-      var inner = document.getElementById('overlay-inner');
-      inner.addEventListener('click', function () {
-        o.classList.add('hidden');
-        var c = document.getElementById('gl');
-        if (c.requestPointerLock) c.requestPointerLock();
-      });
-      document.addEventListener('pointerlockchange', function () {
-        if (!document.pointerLockElement) o.classList.remove('hidden');
-      });
-    })();
-  </script>
-</body>
+  <script type="module" src="/src/main.ts"></script></body>
 </html>

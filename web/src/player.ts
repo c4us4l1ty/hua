@@ -1,5 +1,5 @@
-// First-person controller: AABB voxel collision, gravity, jump/fly, and a voxel
-// raycast (Amanatides–Woo DDA) for break/place.
+// First-person controller: AABB voxel collision with substeps, one-block step-up,
+// gravity/jump/fly, spawn unstick, and a voxel raycast (Amanatides–Woo DDA).
 
 import { HuaKernel } from './wasm';
 import { Vec3 } from './math';
@@ -12,6 +12,8 @@ const JUMP = 8.6;
 const WALK = 5.2;
 const SPRINT = 8.0;
 const FLY_SPEED = 11;
+const EPS = 0.0001;
+const SUBSTEP = 0.05;
 
 export interface Input {
   forward: boolean;
@@ -32,9 +34,11 @@ export class Player {
   pitch = 0;
   onGround = false;
   fly = false;
+  readonly spawnPoint: Vec3;
 
   constructor(spawn: Vec3) {
-    this.pos = [spawn[0] + 0.5, spawn[1], spawn[2] + 0.5];
+    this.spawnPoint = [spawn[0] + 0.5, spawn[1], spawn[2] + 0.5];
+    this.pos = [...this.spawnPoint] as Vec3;
   }
 
   eye(): Vec3 {
@@ -46,8 +50,21 @@ export class Player {
     return [Math.sin(this.yaw) * cp, Math.sin(this.pitch), -Math.cos(this.yaw) * cp];
   }
 
+  respawn(k: HuaKernel, solid: Uint8Array): void {
+    this.pos = [...this.spawnPoint] as Vec3;
+    this.vel = [0, 0, 0];
+    this.onGround = false;
+    this.ensureFree(k, solid);
+  }
+
   update(k: HuaKernel, solid: Uint8Array, input: Input, dt: number): void {
-    dt = Math.min(dt, 1 / 30);
+    dt = Math.min(Math.max(dt, 0), 1 / 30);
+    if (dt === 0) return;
+
+    // Never stay trapped inside a block (spawn in a tree, a block growing into
+    // the player, a restored save, ...). Lift to the nearest free space.
+    if (this.collidesAt(k, solid, this.pos)) this.ensureFree(k, solid);
+
     this.yaw += input.lookDX * 0.0025;
     this.pitch -= input.lookDY * 0.0025;
     const lim = Math.PI / 2 - 0.01;
@@ -65,6 +82,8 @@ export class Player {
     const wx = sy * fz + cy * fx;
     const wz = -cy * fz + sy * fx;
 
+    this.onGround = this.probeGround(k, solid);
+
     if (this.fly) {
       const sp = input.sprint ? FLY_SPEED * 1.8 : FLY_SPEED;
       this.vel[0] = wx * sp;
@@ -78,35 +97,71 @@ export class Player {
       if (this.vel[1] < -42) this.vel[1] = -42;
       if (input.jump && this.onGround) {
         this.vel[1] = JUMP;
-        this.onGround = false;
       }
     }
 
-    // Integrate one axis at a time so collision resolution is simple and stable.
-    this.moveAxis(k, solid, 0, this.vel[0] * dt);
-    this.moveAxis(k, solid, 2, this.vel[2] * dt);
+    this.moveHorizontal(k, solid, 0, this.vel[0] * dt);
+    this.moveHorizontal(k, solid, 2, this.vel[2] * dt);
+
     const dy = this.vel[1] * dt;
-    const oldY = this.pos[1];
-    this.moveAxis(k, solid, 1, dy);
-    if (this.pos[1] === oldY && dy !== 0) {
-      // Blocked vertically.
+    const movedY = this.moveAxis(k, solid, 1, dy);
+    if (!movedY && dy !== 0) {
       if (dy < 0) this.onGround = true;
       this.vel[1] = 0;
-    } else if (dy < 0) {
-      this.onGround = false;
+    } else {
+      this.onGround = dy < 0 ? this.probeGround(k, solid) : this.onGround && dy === 0;
     }
-    if (this.pos[1] < -10) {
-      // Safety net: respawn rather than fall out of the world.
-      this.pos = [0.5, k.height(0, 0) + 2, 0.5];
-      this.vel = [0, 0, 0];
+
+    if (this.pos[1] < -10 || this.pos[1] > 200) {
+      this.respawn(k, solid);
     }
-    void HALF;
   }
 
-  private collides(k: HuaKernel, solid: Uint8Array, p: Vec3): boolean {
-    const x0 = Math.floor(p[0] - HALF), x1 = Math.floor(p[0] + HALF);
-    const y0 = Math.floor(p[1]), y1 = Math.floor(p[1] + HEIGHT);
-    const z0 = Math.floor(p[2] - HALF), z1 = Math.floor(p[2] + HALF);
+  private probeGround(k: HuaKernel, solid: Uint8Array): boolean {
+    return this.collidesAt(k, solid, [this.pos[0], this.pos[1] - 0.02, this.pos[2]]);
+  }
+
+  /** Lift out of solid geometry; tries straight up, then a small spiral. */
+  ensureFree(k: HuaKernel, solid: Uint8Array): void {
+    if (!this.collidesAt(k, solid, this.pos)) return;
+    const base: Vec3 = [this.pos[0], this.pos[1], this.pos[2]];
+    for (let lift = 0.1; lift <= 4.0; lift += 0.1) {
+      const cand: Vec3 = [base[0], base[1] + lift, base[2]];
+      if (!this.collidesAt(k, solid, cand)) {
+        this.pos = cand;
+        this.vel[1] = Math.min(this.vel[1], 0);
+        return;
+      }
+    }
+    for (let r = 0.5; r <= 2.0; r += 0.5) {
+      for (const [dx, dz] of [[r, 0], [-r, 0], [0, r], [0, -r], [r, r], [-r, r], [r, -r], [-r, -r]] as const) {
+        const cand: Vec3 = [base[0] + dx, base[1] + 0.5, base[2] + dz];
+        if (!this.collidesAt(k, solid, cand)) {
+          this.pos = cand;
+          this.vel = [0, 0, 0];
+          return;
+        }
+      }
+    }
+    // Last resort: back to spawn, lifted until free.
+    this.pos = [...this.spawnPoint] as Vec3;
+    this.vel = [0, 0, 0];
+    for (let lift = 0; lift <= 20; lift += 0.5) {
+      const cand: Vec3 = [this.pos[0], this.spawnPoint[1] + lift, this.pos[2]];
+      if (!this.collidesAt(k, solid, cand)) {
+        this.pos = cand;
+        return;
+      }
+    }
+  }
+
+  private collidesAt(k: HuaKernel, solid: Uint8Array, p: Vec3): boolean {
+    const x0 = Math.floor(p[0] - HALF + EPS);
+    const x1 = Math.ceil(p[0] + HALF - EPS) - 1;
+    const y0 = Math.floor(p[1] + EPS);
+    const y1 = Math.ceil(p[1] + HEIGHT - EPS) - 1;
+    const z0 = Math.floor(p[2] - HALF + EPS);
+    const z1 = Math.ceil(p[2] + HALF - EPS) - 1;
     for (let y = y0; y <= y1; y++) {
       for (let z = z0; z <= z1; z++) {
         for (let x = x0; x <= x1; x++) {
@@ -118,14 +173,48 @@ export class Player {
     return false;
   }
 
-  private moveAxis(k: HuaKernel, solid: Uint8Array, axis: 0 | 1 | 2, amount: number): void {
-    if (amount === 0) return;
-    const p = this.pos;
-    const old = p[axis];
-    p[axis] = old + amount;
-    if (this.collides(k, solid, p)) {
-      p[axis] = old;
+  /** Axis-separated movement with substeps; returns true if it moved at all. */
+  private moveAxis(k: HuaKernel, solid: Uint8Array, axis: 0 | 1 | 2, amount: number): boolean {
+    if (amount === 0) return false;
+    const steps = Math.max(1, Math.ceil(Math.abs(amount) / SUBSTEP));
+    const step = amount / steps;
+    let moved = false;
+    for (let i = 0; i < steps; i++) {
+      const old = this.pos[axis];
+      this.pos[axis] = old + step;
+      if (this.collidesAt(k, solid, this.pos)) {
+        this.pos[axis] = old;
+        break;
+      }
+      moved = true;
     }
+    return moved;
+  }
+
+  /** Horizontal movement with a one-block step-up assist while grounded. */
+  private moveHorizontal(k: HuaKernel, solid: Uint8Array, axis: 0 | 2, amount: number): boolean {
+    if (amount === 0) return false;
+    if (this.moveAxis(k, solid, axis, amount)) return true;
+    if (!this.onGround) return false;
+
+    const raisedY = this.pos[1] + 1.0;
+    const save: Vec3 = [...this.pos] as Vec3;
+    this.pos[1] = raisedY;
+    if (this.collidesAt(k, solid, this.pos)) {
+      this.pos = save;
+      return false;
+    }
+    if (!this.moveAxis(k, solid, axis, amount)) {
+      this.pos = save;
+      return false;
+    }
+    // Settle back down onto the step when there is support beneath.
+    const landedY = this.pos[1] - 1.0;
+    const landed: Vec3 = [this.pos[0], landedY, this.pos[2]];
+    if (!this.collidesAt(k, solid, landed)) {
+      this.pos[1] = landedY;
+    }
+    return true;
   }
 }
 
@@ -163,7 +252,7 @@ export function raycast(k: HuaKernel, solid: Uint8Array, origin: Vec3, dir: Vec3
     } else if (tMaxY < tMaxZ) {
       y += stepY; t = tMaxY; tMaxY += tDeltaY; nx = 0; ny = -stepY; nz = 0;
     } else {
-      z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ; nx = 0; ny = 0; nz = -stepZ;
+      z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ; nx = 0; ny = -stepZ;
     }
     if (t > maxDist) return null;
   }

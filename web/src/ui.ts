@@ -15,6 +15,7 @@ export class UI {
   private toastEl: HTMLElement;
   private slots: HTMLElement[] = [];
   selected = 0;
+  onSelect: (i: number) => void = () => {};
 
   constructor(colors: Uint8Array, tiles: Uint8Array, blockCount: number) {
     this.hotbarEl = document.getElementById('hotbar')!;
@@ -45,6 +46,7 @@ export class UI {
   setSelected(i: number): void {
     this.selected = i;
     this.slots.forEach((s, k) => s.classList.toggle('sel', k === i));
+    this.onSelect(i);
   }
 
   selectedBlock(): number {
@@ -66,15 +68,21 @@ export class UI {
   }
 
   bindButtons(handlers: {
-    jump: () => void; break: () => void; place: () => void; fly: () => void; save: () => void;
+    jump: () => void; jumpUp?: () => void; break: () => void; place: () => void; fly: () => void; save: () => void;
   }): void {
-    const bind = (id: string, down: () => void) => {
+    const bind = (id: string, down: () => void, up?: () => void) => {
       const el = document.getElementById(id);
       if (!el) return;
       el.addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); down(); }, { passive: false });
       el.addEventListener('mousedown', (e) => { e.stopPropagation(); down(); });
+      if (up) {
+        el.addEventListener('touchend', (e) => { e.preventDefault(); up(); }, { passive: false });
+        el.addEventListener('touchcancel', () => up());
+        el.addEventListener('mouseup', () => up());
+        el.addEventListener('mouseleave', () => up());
+      }
     };
-    bind('btn-jump', handlers.jump);
+    bind('btn-jump', handlers.jump, handlers.jumpUp);
     bind('btn-break', handlers.break);
     bind('btn-place', handlers.place);
     bind('btn-fly', handlers.fly);

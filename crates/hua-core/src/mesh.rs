@@ -132,6 +132,47 @@ fn bright(light: u8, emissive: u8, ao: u8) -> u8 {
     (lf * aof * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
+/// Two intersecting diagonal quads for a plant cell, emitted in both windings
+/// so the cutout blade is visible from every side under backface culling.
+#[allow(clippy::too_many_arguments)]
+fn push_cross_quad(
+    out_v: &mut Vec<u8>,
+    out_i: &mut Vec<u8>,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    tile: u8,
+    bright: u8,
+) {
+    const PLANES: [[(u8, u8, u8); 4]; 2] = [
+        [(0, 0, 0), (1, 0, 1), (1, 1, 1), (0, 1, 0)],
+        [(1, 0, 0), (0, 0, 1), (0, 1, 1), (1, 1, 0)],
+    ];
+    for corners in PLANES {
+        let base = (out_v.len() / VERTEX_STRIDE) as u32;
+        for (k, c) in corners.iter().enumerate() {
+            let (u, v) = uv(k);
+            push_vertex(
+                out_v,
+                (lx as u8) + c.0,
+                (ly as u8) + c.1,
+                (lz as u8) + c.2,
+                0,
+                1,
+                0,
+                tile,
+                u,
+                v,
+                bright,
+                255,
+            );
+        }
+        for o in [0u32, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2] {
+            out_i.extend_from_slice(&(base + o).to_le_bytes());
+        }
+    }
+}
+
 /// Mesh one chunk into a byte buffer. Returns the buffer (empty if the chunk is absent).
 pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
     let mut solid_v: Vec<u8> = Vec::new();
@@ -168,6 +209,20 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                 let by = base_y + ly;
                 let bz = base_z + lz;
                 let blend = m.blend;
+
+                if m.plant {
+                    let light = w.get_light(bx, by, bz);
+                    push_cross_quad(
+                        &mut blend_v,
+                        &mut blend_i,
+                        lx,
+                        ly,
+                        lz,
+                        m.tile_top,
+                        bright(light, m.emissive, 3),
+                    );
+                    continue;
+                }
 
                 for f in FACES.iter() {
                     let nx = bx + f.n.0;

@@ -161,7 +161,27 @@ that order. That is decided now so a bad measurement produces a design change, n
   - Placed blocks never woke the simulation unless within ±2 of the analytic terrain surface.
     `set_block` now enqueues the cell + neighbours; the player-area scan band widened.
   - Save header length check read past the buffer on truncated saves (panic = aborted wasm).
-- Known slice limitations (accepted, recorded): plants render as textured cubes not cross-quads;
-  the targeted-block outline is not yet drawn; a chunk's light is not refreshed when a later
+- Known slice limitations (accepted, recorded): a chunk's light is not refreshed when a later
   neighbour generates above it; `hua_world_hash` covers resident chunks only, so it is a
   same-residency determinism check, not a save-identity check.
+
+### 2026-12-22 (Day 1, playability fix)
+
+The first browser playtest reported "cannot move". No browser/GPU exists in the build sandbox, so
+the fix hardens every failure mode that can make the embedded preview feel dead, and verifies the
+controller logic headlessly:
+
+- Pointer lock is now optional. If the browser/embedding page refuses it, drag-to-look engages
+  (a stationary click still breaks/places). Enter is handled in `main.ts` with a real button that
+  enables only once the kernel and renderer are ready; the canvas is focusable and focused on entry.
+- Save loading races a 1.2 s timeout — a blocked IndexedDB can no longer stall startup.
+- The frame loop schedules the next `requestAnimationFrame` first and isolates player/sim/render
+  errors, so one bad frame (or a halted sim tick) never freezes input. Chunk streaming budget is
+  adaptive (1–4/frame by frame time), and the per-frame whole-world hash in the debug line is gone.
+- Player: substepped axis collision, proper ground probe, one-block step-up assist, and an
+  `ensureFree` unstick (lift/spiral/respawn) so spawning inside foliage or a restored save can
+  never permanently trap the player. `R` respawns.
+- Verified with a fake-kernel harness (esbuild bundle + Node): walk, strafe, jump/land, step-up,
+  2-high wall blocking, unstick, look yaw — all pass. Kernel smoke still 27/27.
+- Also completed from the limitation list: targeted-block outline is drawn, and plants/seeds render
+  as diagonal cross-quads (both windings) in the blend pass instead of textured cubes.

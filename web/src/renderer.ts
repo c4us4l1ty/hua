@@ -89,6 +89,23 @@ void main() {
   outColor = vec4(sky, 1.0);
 }`;
 
+const LINE_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_vp;
+uniform vec3 u_origin;
+void main() {
+  gl_Position = u_vp * vec4(a_pos + u_origin, 1.0);
+}`;
+
+const LINE_FS = `#version 300 es
+precision highp float;
+uniform vec3 u_color;
+out vec4 outColor;
+void main() {
+  outColor = vec4(u_color, 1.0);
+}`;
+
 export interface DayState {
   sunDir: Vec3;
   sunColor: Vec3;
@@ -138,7 +155,9 @@ export class Renderer {
   atlas: Atlas;
   private terrainProg: WebGLProgram;
   private skyProg: WebGLProgram;
+  private lineProg: WebGLProgram;
   private skyVao: WebGLVertexArrayObject;
+  private lineVao: WebGLVertexArrayObject;
   private atlasTex: WebGLTexture;
   private chunks = new Map<string, ChunkMesh>();
   private vp: Mat4 = new Float32Array(16);
@@ -157,6 +176,7 @@ export class Renderer {
 
     this.terrainProg = program(gl, TERRAIN_VS, TERRAIN_FS);
     this.skyProg = program(gl, SKY_VS, SKY_FS);
+    this.lineProg = program(gl, LINE_VS, LINE_FS);
 
     // Full-screen quad.
     const skyVao = gl.createVertexArray();
@@ -169,6 +189,29 @@ export class Renderer {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
     this.skyVao = skyVao;
+
+    // Selection-box edges for the targeted block (unit cube, slightly inflated).
+    const lineVao = gl.createVertexArray();
+    if (!lineVao) throw new Error('vao');
+    gl.bindVertexArray(lineVao);
+    const e = 0.002;
+    const corners: number[][] = [
+      [-e, -e, -e], [1 + e, -e, -e], [1 + e, -e, 1 + e], [-e, -e, 1 + e],
+      [-e, 1 + e, -e], [1 + e, 1 + e, -e], [1 + e, 1 + e, 1 + e], [-e, 1 + e, 1 + e],
+    ];
+    const edges = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+    const linePos = new Float32Array(edges.length * 6);
+    edges.forEach(([a, b], i) => {
+      linePos.set(corners[a], i * 6);
+      linePos.set(corners[b], i * 6 + 3);
+    });
+    const lb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, lb);
+    gl.bufferData(gl.ARRAY_BUFFER, linePos, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    this.lineVao = lineVao;
 
     const tex = gl.createTexture();
     if (!tex) throw new Error('texture');
@@ -289,7 +332,10 @@ export class Renderer {
     }
   }
 
-  render(camPos: Vec3, yaw: number, pitch: number, day: DayState, renderDist: number): void {
+  render(
+    camPos: Vec3, yaw: number, pitch: number, day: DayState, renderDist: number,
+    highlight: { x: number; y: number; z: number } | null = null,
+  ): void {
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement;
     this.resize(canvas);
@@ -361,11 +407,15 @@ export class Renderer {
         this.drawCalls++;
       }
     }
+    if (highlight) {
+      gl.useProgram(this.lineProg);
+      const lu = (n: string) => gl.getUniformLocation(this.lineProg, n);
+      gl.uniformMatrix4fv(lu('u_vp'), false, this.vp);
+      gl.uniform3f(lu('u_origin'), highlight.x, highlight.y, highlight.z);
+      gl.uniform3f(lu('u_color'), 0.92, 0.95, 1.0);
+      gl.bindVertexArray(this.lineVao);
+      gl.drawArrays(gl.LINES, 0, 24);
+    }
     gl.bindVertexArray(null);
-  }
-
-  /** Highlight box for the targeted block. */
-  drawHighlight(gl: WebGL2RenderingContext, x: number, y: number, z: number): void {
-    void gl; void x; void y; void z;
   }
 }

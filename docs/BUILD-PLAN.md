@@ -250,3 +250,23 @@ Target device reported ~30 fps after the first pass. Remaining costs, attacked i
 
 If the device still cannot hold ~60 fps at Q6, the frame is vertex/CPU-bound in meshing
 and greedy meshing becomes the next build (recorded lever, not yet needed on desktop).
+
+### 2026-12-22 (identity pass + third performance pass)
+
+Distinct identity, per [`READTHIS.md`](../READTHIS.md) (“a discovery medium, not a
+construction medium”): the aimed-at material now has an **inspector** (bottom-right)
+showing its name, live temperature in kelvin, light level, and its governing law —
+the *Observe* step of Hua’s loop, which block-clone games don’t have. Verbs renamed
+to match: blocks are **unmade** and **formed**, the hotbar is labelled **MATTER**
+(a palette of substances, not an inventory). Together with the `L` laws panel this
+frames play as experimenting on a law-governed world rather than mining/building.
+
+Performance, round three:
+
+- Chunk streaming is now **time-sliced** (millisecond deadline, ≥1 chunk guaranteed)
+  instead of count-based, so expensive chunks on a slow CPU cannot spike a frame.
+- The mesher builds a 20³ neighbour cache once per chunk (interior copied from the
+  chunk, only the halo shell pays world lookups; all-air chunks early-out), replacing
+  up to ~25k `get_block` calls per solid chunk with array reads. Triangle output is
+  unchanged (160,572 tris on the perf fixture) — smoke suite still 31/31.
+- Quality ladder gains Q7 (rd 2, DPR 0.75×) as the floor below Q6.

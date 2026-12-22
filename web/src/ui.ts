@@ -9,10 +9,42 @@ export const BLOCK_NAMES = [
   'bedrock', 'tallgrass', 'seed', 'plant', 'plant', 'ash', 'snow',
 ];
 
+/** One line of law per material id — the inspector's observation text. */
+export const LAW_TEXT = [
+  'unformed space — matter can take its place here',
+  'earth at rest · melts at 1500 K',
+  'soft earth · plants root in it',
+  'living surface · plants root in it',
+  'falls under gravity',
+  'freezes ≤270 K · boils ≥373 K · carries heat',
+  'wood · burns',
+  'canopy · burns fast',
+  'stone veined with fuel · burns',
+  'stone veined with iron',
+  'stone veined with gold',
+  'worked wood · burns',
+  'broken stone · melts at 1500 K',
+  'fired clay',
+  'transparent — light passes, bodies don’t',
+  'frozen water · melts ≥274 K',
+  '1300 K · ignites the flammable · sets water to stone',
+  'a process, not a thing · dies to ash',
+  'risen vapor · condenses ≤368 K',
+  'falls under gravity',
+  'the floor of the world — unchanging',
+  'grown · needs light ≥8 with soil nearby',
+  'sleeps until light, soil and water agree',
+  'growing · light ≥8 with soil or water',
+  'growing · light ≥8 with soil or water',
+  'what fire leaves behind',
+  'melts ≥274 K',
+];
+
 export class UI {
   private hotbarEl: HTMLElement;
   private debugEl: HTMLElement;
   private toastEl: HTMLElement;
+  private inspectorEl: HTMLElement | null;
   private slots: HTMLElement[] = [];
   selected = 0;
   onSelect: (i: number) => void = () => {};
@@ -21,6 +53,7 @@ export class UI {
     this.hotbarEl = document.getElementById('hotbar')!;
     this.debugEl = document.getElementById('debug')!;
     this.toastEl = document.getElementById('toast')!;
+    this.inspectorEl = document.getElementById('inspector');
     for (let i = 0; i < HOTBAR_BLOCKS.length; i++) {
       const id = HOTBAR_BLOCKS[i];
       const d = document.createElement('div');
@@ -55,6 +88,17 @@ export class UI {
 
   setDebug(text: string): void {
     this.debugEl.textContent = text;
+  }
+
+  /** Show/hide the aimed-material inspector (null hides). */
+  setInspector(text: string | null): void {
+    if (!this.inspectorEl) return;
+    if (text) {
+      this.inspectorEl.textContent = text;
+      this.inspectorEl.style.display = 'block';
+    } else {
+      this.inspectorEl.style.display = 'none';
+    }
   }
 
   toast(msg: string): void {

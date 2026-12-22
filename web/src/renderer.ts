@@ -358,14 +358,19 @@ export class Renderer {
     return cm;
   }
 
-  /** Ensure every visible chunk is generated and meshed, within a per-frame budget. */
-  update(camPos: Vec3, renderDist: number, budget = 6): void {
+  /**
+   * Ensure visible chunks are generated and meshed, nearest-first, within a
+   * *time* budget (ms) rather than a chunk count — so a slow CPU streams the
+   * same wall-clock amount per frame instead of spiking on expensive chunks.
+   * At least one chunk always progresses.
+   */
+  update(camPos: Vec3, renderDist: number, budgetMs = 7): void {
     const pcx = Math.floor(camPos[0] / 16);
-    const pcy = Math.floor(camPos[1] / 16);
     const pcz = Math.floor(camPos[2] / 16);
+    const deadline = performance.now() + budgetMs;
     let done = 0;
-    // Nearest-first so the world fills in around the player.
-    for (let r = 0; r <= renderDist && done < budget; r++) {
+    const over = (): boolean => done >= 1 && performance.now() >= deadline;
+    for (let r = 0; r <= renderDist && !over(); r++) {
       for (let dz = -r; dz <= r; dz++) {
         for (let dx = -r; dx <= r; dx++) {
           if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
@@ -380,20 +385,19 @@ export class Renderer {
               if (data) this.upload(data, key);
               this.kernel.clearDirty(cx, cy, cz);
               done++;
-              if (done >= budget) return;
+              if (over()) return;
             } else if (dirty) {
               this.kernel.relight(cx, cy, cz);
               const data = this.kernel.meshChunk(cx, cy, cz);
               if (data) this.upload(data, key);
               this.kernel.clearDirty(cx, cy, cz);
               done++;
-              if (done >= budget) return;
+              if (over()) return;
             }
           }
         }
       }
     }
-    void pcy;
   }
 
   /** Drop meshes far from the camera (bounded memory). */

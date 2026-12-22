@@ -40,18 +40,22 @@ fn uv(i: usize) -> (u8, u8) {
     UV[i]
 }
 
+/// Neighbour cache spans local coords -2..=17 (20^3) so face neighbours and
+/// AO taps at chunk borders are plain array reads, not world lookups.
+const HALO: usize = 20;
+
 #[inline]
-fn opaque_at(w: &World, x: i32, y: i32, z: i32) -> bool {
-    MATS[w.get_block(x, y, z) as usize].opaque
+fn hidx(lx: i32, ly: i32, lz: i32) -> usize {
+    (((ly + 2) as usize) * HALO + ((lz + 2) as usize)) * HALO + ((lx + 2) as usize)
 }
 
-/// Ambient occlusion for one vertex of a face.
+/// Ambient occlusion for one vertex of a face, sampled from the opaque cache.
 #[inline]
-fn ao_for(w: &World, bx: i32, by: i32, bz: i32, f: &Face, corner: (i32, i32, i32)) -> u8 {
-    // The air cell whose neighbourhood we sample.
-    let ax = bx + f.n.0;
-    let ay = by + f.n.1;
-    let az = bz + f.n.2;
+fn ao_for(opaque: &[bool], lx: i32, ly: i32, lz: i32, f: &Face, corner: (i32, i32, i32)) -> u8 {
+    // The air cell whose neighbourhood we sample (local coords).
+    let ax = lx + f.n.0;
+    let ay = ly + f.n.1;
+    let az = lz + f.n.2;
     // The two tangent axes of this face.
     let (a1, a2) = match f.n.0.abs() {
         1 => (1usize, 2usize),
@@ -70,9 +74,9 @@ fn ao_for(w: &World, bx: i32, by: i32, bz: i32, f: &Face, corner: (i32, i32, i32
     d2[a2] = s2;
     dc[a1] = s1;
     dc[a2] = s2;
-    let o1 = opaque_at(w, ax + d1[0], ay + d1[1], az + d1[2]) as u8;
-    let o2 = opaque_at(w, ax + d2[0], ay + d2[1], az + d2[2]) as u8;
-    let oc = opaque_at(w, ax + dc[0], ay + dc[1], az + dc[2]) as u8;
+    let o1 = opaque[hidx(ax + d1[0], ay + d1[1], az + d1[2])] as u8;
+    let o2 = opaque[hidx(ax + d2[0], ay + d2[1], az + d2[2])] as u8;
+    let oc = opaque[hidx(ax + dc[0], ay + dc[1], az + dc[2])] as u8;
     if o1 != 0 && o2 != 0 {
         0
     } else {
@@ -196,6 +200,46 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
     let base_y = cy * CHUNK;
     let base_z = cz * CHUNK;
 
+    // Neighbour cache: interior copied from the chunk itself (free), only the
+    // two-cell halo shell pays world lookups. A wholly empty chunk returns
+    // before the halo fill — it has no faces of its own.
+    let mut ids = vec![AIR; HALO * HALO * HALO];
+    let mut opaque = vec![false; HALO * HALO * HALO];
+    let mut any = false;
+    for ly in 0..16i32 {
+        for lz in 0..16i32 {
+            for lx in 0..16i32 {
+                let id = chunk.blocks[lidx(lx as usize, ly as usize, lz as usize)];
+                if id != AIR {
+                    any = true;
+                }
+                let h = hidx(lx, ly, lz);
+                ids[h] = id;
+                opaque[h] = MATS[id as usize].opaque;
+            }
+        }
+    }
+    if !any {
+        let mut h = Vec::with_capacity(16);
+        for _ in 0..4 {
+            h.extend_from_slice(&0u32.to_le_bytes());
+        }
+        return h;
+    }
+    for hy in -2i32..18 {
+        for hz in -2i32..18 {
+            for hx in -2i32..18 {
+                if (0..16).contains(&hx) && (0..16).contains(&hy) && (0..16).contains(&hz) {
+                    continue;
+                }
+                let id = w.get_block(base_x + hx, base_y + hy, base_z + hz);
+                let h = hidx(hx, hy, hz);
+                ids[h] = id;
+                opaque[h] = MATS[id as usize].opaque;
+            }
+        }
+    }
+
     for ly in 0..16i32 {
         for lz in 0..16i32 {
             for lx in 0..16i32 {
@@ -228,7 +272,7 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                     let nx = bx + f.n.0;
                     let ny = by + f.n.1;
                     let nz = bz + f.n.2;
-                    let nid = w.get_block(nx, ny, nz);
+                    let nid = ids[hidx(lx + f.n.0, ly + f.n.1, lz + f.n.2)];
                     if !draw_face(id, nid) {
                         continue;
                     }
@@ -249,7 +293,7 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                     for k in 0..4 {
                         let c = f.c[k];
                         let (u, v) = uv(k);
-                        let ao = ao_for(w, bx, by, bz, f, c);
+                        let ao = ao_for(&opaque, lx, ly, lz, f, c);
                         let px = (lx + c.0) as u8;
                         let py = (ly + c.1) as u8;
                         let pz = (lz + c.2) as u8;

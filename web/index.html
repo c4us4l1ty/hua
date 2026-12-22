@@ -54,6 +54,14 @@
     #debug { position: absolute; top: 8px; left: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11.5px; line-height: 1.45; opacity: .55; white-space: pre; }
 
+    #inspector { position: absolute; right: 12px; bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+      max-width: min(280px, calc(100vw - 24px)); background: rgba(8,13,20,.78);
+      border: 1px solid rgba(140,175,205,.25); border-radius: 9px; padding: 9px 12px;
+      font-size: 12px; line-height: 1.5; white-space: pre-line; display: none; pointer-events: none; }
+    #inspector .nm { font-size: 13px; font-weight: 600; letter-spacing: .03em; }
+    #palette-label { position: absolute; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+      transform: translateX(-50%); font-size: 9.5px; letter-spacing: .28em; opacity: .4; pointer-events: none; }
+
     #toast { position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
       background: rgba(10,16,24,.85); border: 1px solid rgba(120,150,180,.2); padding: 7px 14px;
       border-radius: 8px; font-size: 12.5px; opacity: 0; transition: opacity .2s; }
@@ -105,8 +113,8 @@
         <span><kbd>Space</kbd> jump</span>
         <span><kbd>Shift</kbd> sprint / fly down</span>
         <span><kbd>F</kbd> fly</span>
-        <span><kbd>Click</kbd> break</span>
-        <span><kbd>Right-click</kbd> place</span>
+        <span><kbd>Click</kbd> unmake</span>
+        <span><kbd>Right-click</kbd> form</span>
         <span><kbd>1–9</kbd> pick</span>
         <span><kbd>R</kbd> respawn</span>
         <span><kbd>L</kbd> the laws</span>
@@ -119,6 +127,7 @@
   <div id="hud">
     <div id="crosshair"></div>
     <div id="debug"></div>
+    <div id="inspector"></div>
     <div id="laws" title="Close">
       <h2><span>化</span> Hua — the laws so far</h2>
       <p>The world rests at <b>293 K</b>. Heat spreads cell to cell, faster through conductive matter.</p>
@@ -129,6 +138,7 @@
       <p class="foot">Observe → hypothesize → experiment → discover. (L or tap to close)</p>
     </div>
     <div id="toast"></div>
+    <div id="palette-label">MATTER</div>
     <div id="hotbar"></div>
     <div id="touch">
       <div id="stick"><div id="stick-knob"></div></div>

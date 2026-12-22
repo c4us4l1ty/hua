@@ -5,7 +5,7 @@ import { Atlas } from './atlas';
 import { Renderer, DayState } from './renderer';
 import { Player, raycast } from './player';
 import { InputManager } from './input';
-import { UI } from './ui';
+import { UI, BLOCK_NAMES, LAW_TEXT } from './ui';
 import { Particles } from './particles';
 import { Sfx } from './audio';
 import { Vec3, clamp, lerp } from './math';
@@ -191,7 +191,7 @@ async function main(): Promise<void> {
   const Q_LEVELS = [
     { rd: 5, dpr: 2 }, { rd: 4, dpr: 2 }, { rd: 4, dpr: 1.5 },
     { rd: 3, dpr: 1.5 }, { rd: 3, dpr: 1.25 }, { rd: 3, dpr: 1 },
-    { rd: 2, dpr: 1 },
+    { rd: 2, dpr: 1 }, { rd: 2, dpr: 0.75 },
   ];
   let qLevel = coarsePointer ? 5 : 0;
   const qBest = coarsePointer ? 2 : 0;
@@ -355,10 +355,10 @@ async function main(): Promise<void> {
     }
 
     try {
-      const budget = coarsePointer
-        ? (rawDt > 0.025 ? 1 : 2)
-        : (rawDt > 0.05 ? 1 : rawDt > 0.033 ? 2 : 4);
-      renderer.update(player.eye(), renderDist, budget);
+      const budgetMs = coarsePointer
+        ? (rawDt > 0.04 ? 1.5 : 3)
+        : (rawDt > 0.05 ? 2 : 7);
+      renderer.update(player.eye(), renderDist, budgetMs);
       renderer.evict(player.eye(), renderDist);
 
       const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
@@ -412,6 +412,18 @@ async function main(): Promise<void> {
     }
     if (now >= debugAt) {
       debugAt = now + 250;
+      // Inspector: observe the aimed material's live state and its law.
+      if (highlight) {
+        const iid = kernel.getBlock(highlight.x, highlight.y, highlight.z);
+        const iname = BLOCK_NAMES[iid] ?? `material ${iid}`;
+        const itemp = kernel.getTemp(highlight.x, highlight.y, highlight.z);
+        const ilight = kernel.getLight(highlight.x, highlight.y, highlight.z);
+        ui.setInspector(
+          `化 ${iname}\n${itemp} K · light ${ilight}\n${LAW_TEXT[iid] ?? ''}`,
+        );
+      } else {
+        ui.setInspector(null);
+      }
       ui.setDebug(
         `${fps.toFixed(0)} fps  |  ${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws\n` +
         `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +

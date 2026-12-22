@@ -1,0 +1,81 @@
+// Assemble a Rust→WASM toolchain from npm's @rustbin packages.
+//
+// Why: this sandbox cannot reach static.rust-lang.org or crates.io, but it can reach
+// registry.npmjs.org, which carries the official toolchain as packages. See
+// docs/BUILD-PLAN.md §2.1 and docs/REFERENCE.md §4.
+//
+//   node tools/rust-toolchain.mjs --install   # install into .rustbin/ (idempotent)
+//   import { install } from './rust-toolchain.mjs'   # get paths for a child process
+
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const PREFIX = path.join(ROOT, '.rustbin');
+
+export const RUST_VERSION = '1.88.0';
+const RUSTC_PKG = `@rustbin/rustc-${RUST_VERSION}-x86_64-unknown-linux-gnu`;
+const CARGO_PKG = `@rustbin/cargo-${RUST_VERSION}-x86_64-unknown-linux-gnu`;
+const STD_WASM_PKG = `@rustbin/rust-std-${RUST_VERSION}-wasm32-unknown-unknown`;
+const PKGS = [RUSTC_PKG, CARGO_PKG, STD_WASM_PKG];
+
+function rustcPrefix() {
+  return path.join(PREFIX, 'node_modules', RUSTC_PKG, 'rustc');
+}
+
+export function isInstalled() {
+  return fs.existsSync(path.join(rustcPrefix(), 'bin', 'rustc'));
+}
+
+export function install() {
+  fs.mkdirSync(PREFIX, { recursive: true });
+  if (!isInstalled()) {
+    console.log('[rust] installing @rustbin toolchain into .rustbin/ (one-time, ~400 MB)…');
+    execSync(`npm install --prefix "${PREFIX}" ${PKGS.join(' ')} --no-audit --no-fund`, {
+      stdio: 'inherit',
+      env: { ...process.env },
+    });
+  }
+
+  // The rustc package ships only the host std. Copy the wasm32 std into its sysroot
+  // so `cargo build --target wasm32-unknown-unknown` resolves core/std.
+  const sysroot = path.join(rustcPrefix(), 'lib', 'rustlib');
+  const src = path.join(
+    PREFIX, 'node_modules', STD_WASM_PKG, `rust-std-wasm32-unknown-unknown`, 'lib', 'rustlib', 'wasm32-unknown-unknown',
+  );
+  const dst = path.join(sysroot, 'wasm32-unknown-unknown');
+  if (!fs.existsSync(dst)) {
+    if (!fs.existsSync(src)) throw new Error(`wasm32 std not found at ${src}`);
+    fs.cpSync(src, dst, { recursive: true });
+  }
+
+  const cargoBin = path.join(PREFIX, 'node_modules', CARGO_PKG, 'cargo', 'bin');
+  const rustcBin = path.join(rustcPrefix(), 'bin');
+  return {
+    rustc: path.join(rustcBin, 'rustc'),
+    cargo: path.join(cargoBin, 'cargo'),
+    cargoHome: path.join(PREFIX, 'cargo-home'),
+    sysroot: rustcPrefix(),
+    pathPrefix: `${rustcBin}:${cargoBin}`,
+    version: RUST_VERSION,
+  };
+}
+
+// Child-process environment for cargo.
+export function cargoEnv(tc) {
+  return {
+    ...process.env,
+    RUSTC: tc.rustc,
+    CARGO_HOME: tc.cargoHome,
+    PATH: `${tc.pathPrefix}:${process.env.PATH ?? ''}`,
+    CARGO_NET_OFFLINE: 'true',
+    CARGO_TARGET_DIR: path.join(ROOT, 'target'),
+  };
+}
+
+if (process.argv[1] && process.argv[1].endsWith('rust-toolchain.mjs')) {
+  const tc = install();
+  console.log(`[rust] rustc ${tc.version} ready: ${tc.rustc}`);
+}

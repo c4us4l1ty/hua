@@ -1,0 +1,105 @@
+# Genesis — the minimum kit
+
+Status: **plan.** The answer to *"what is the smallest set of primitives from which this universe
+emerges?"* This document says **what is allowed to be authored at all**. No code.
+
+## 0. The claim, in one line
+
+> **The world is about a table of material properties, one rule set, one initial condition (a
+> seed), and everything else is emergence.**
+
+Every number in the game that is not in that kit must be either **measured** (from the real world,
+with a source) or **computed** (from the rules). Otherwise it is a lie we wrote ourselves.
+
+## 1. The ontology (six primitives, as computational systems)
+
+From the brief, made concrete:
+
+| Primitive | Implemented as | Example consequence |
+| --- | --- | --- |
+| **Matter** | Blocks with composition, phase, structure, properties. | Stone, water, wood, ore, sand. |
+| **Energy** | Heat + light stored per block, transferred by conduction and radiation. | Lava heats stone; fire heats air. |
+| **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints. | Fire + wood → burn; water + lava → steam + stone. |
+| **Life** | Growth and replication under conditions (light, water, soil). | Seeds become plants; plants spread. |
+| **Information** | *Deferred.* Memory/computation/control are post-slice. | — |
+| **Time** | A fixed integer tick; causality is the tick order. | Deterministic replay. |
+
+## 2. The material table (the authored budget)
+
+A block type is **one row**, never a module. The slice's table (initial values are placeholders to
+be tuned, each with a unit):
+
+| Field | Meaning | Example (water) |
+| --- | --- | --- |
+| `id` | u16 index | 3 |
+| `phase` | Solid / Liquid / Gas | Liquid |
+| `density` | kg m⁻³ (buoyancy, gravity) | 1000 |
+| `flammable` | 0..1 fuel value | 0 |
+| `hardness` | seconds to mine | — |
+| `conductivity` | W m⁻¹ K⁻¹ (heat spread) | 0.6 |
+| `specific_heat` | J kg⁻¹ K⁻¹ | 4186 |
+| `melt_point` / `boil_point` | K (phase change) | 273 / 373 |
+| `emissive` | 0..15 light level | 0 |
+| `opacity` | 0..15 light attenuation | 0 (transparent) |
+| `colour` | base albedo for the procedural atlas | #3a6ea5 |
+
+The **authored budget** is roughly 20–40 block rows and a rule set of similar size. Everything the
+player can see, mine, burn, flood or grow is a *consequence* of that table.
+
+## 3. The rule set (the mechanisms)
+
+All rules are cellular-automaton-style transitions over the block grid, evaluated on a fixed tick.
+Each rule is a function of a block and its 6 (or 26) neighbours.
+
+| Rule | Trigger | Transition |
+| --- | --- | --- |
+| **Gravity** | Solid granular block with air/liquid below | Falls one cell per tick. |
+| **Liquid flow** | Liquid with space below, then beside | Flows down, then spreads (limited cells/tick). |
+| **Heat diffusion** | Temperature difference between neighbours | Heat flows proportional to conductivity. |
+| **Phase change** | Block temperature crosses melt/boil point | Water↔ice↔steam; stone↔lava. |
+| **Combustion** | Flammable block at temperature ≥ ignition, adjacent to fire | Ignites; burns to air/ash; emits heat + light. |
+| **Fire spread** | Fire adjacent to flammable | Propagates with probability ∝ fuel. |
+| **Fire death** | Fire with no fuel, or adjacent to water | Extinguishes; may leave smoke/ember. |
+| **Cooling** | Hot block adjacent to cold/space | Loses heat; lava → stone/obsidian. |
+| **Growth** | Seed on soil, with water and light, after N ticks | Grows a plant; may spread a seed. |
+
+**The design principle:** you do not create a forest. You create a condition under which forests
+grow. An outcome that fails to emerge is a bug in the kit, not a missing asset.
+
+## 4. What is refused (named, not faked)
+
+- **Per-recipe crafting trees.** No `if (wood && stone) → sword`. Consequences come from physics.
+- **Scripted events.** No "a tree grows here because we placed it".
+- **Decorative blocks.** Every block has properties and participates (Law 9).
+- **Full scientific realism.** Chemistry is an abstraction that preserves the *relationships* that
+  matter to gameplay, not the Schrödinger equation.
+- **Simulating everything.** Distant/inactive chunks are not simulated; only the active bubble is
+  (see [`PERFORMANCE.md`](PERFORMANCE.md)).
+
+## 5. The mechanism ladder (how complexity develops)
+
+```
+seed → terrain → resources exposed
+     → fire/heat → cooking, smelting, light
+     → water flow → irrigation, erosion, transport
+     → phase change → steam, ice, lava, stone
+     → growth → food, wood, ecosystem
+     → the player's constructions
+     → (later) information, automation, civilization
+```
+
+Each arrow is a **test site**: the rung's output must be observable in play, or the rung above it is
+built on nothing.
+
+## 6. The twenty questions, answered as commitments (condensed)
+
+| Question | Commitment |
+| --- | --- |
+| Smallest ingredient set? | Matter + energy + interactions + time, as one table and one rule set. |
+| What is a thing? | A block is a state, not an object; a material is a row, not a class. |
+| What are space and time? | A discrete 3-D grid and a fixed integer tick. Continuous physics is the *reading*, not the substrate. |
+| Why these laws? | **Refused.** Never explained in-world. |
+| Simple rules → complex structures? | Yes, and the ladder in §5 is the test order. |
+| Non-living → living? | **Conditions only.** Growth/replication is modelled; abiogenesis is not claimed. |
+| Consciousness? | **Refused.** The player is the intelligence. |
+| Can the universe understand itself? | The premise; the player is that event. |

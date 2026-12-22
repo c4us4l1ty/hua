@@ -68,7 +68,7 @@ export class UI {
   }
 
   bindButtons(handlers: {
-    jump: () => void; jumpUp?: () => void; break: () => void; place: () => void; fly: () => void; save: () => void;
+    jump: () => void; jumpUp?: () => void; break: () => void; place: () => void; fly: () => void; save: () => void; laws?: () => void;
   }): void {
     const bind = (id: string, down: () => void, up?: () => void) => {
       const el = document.getElementById(id);
@@ -87,5 +87,6 @@ export class UI {
     bind('btn-place', handlers.place);
     bind('btn-fly', handlers.fly);
     bind('btn-save', handlers.save);
+    if (handlers.laws) bind('btn-laws', handlers.laws);
   }
 }

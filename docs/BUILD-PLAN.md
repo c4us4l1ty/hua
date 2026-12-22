@@ -207,3 +207,27 @@ controller logic headlessly:
   (set+relight+mesh) 0.33 ms. GPU fps on the baseline Intel UHD / Android hardware remains
   the one number only the player's machine can give — the debug overlay + governor are the
   instruments; if `Q` climbs past 2 on the potato, the next lever is greedy meshing.
+
+### 2026-12-22 (Day 1 close-out, continued: Android 8 performance + identity guardrail)
+
+Playtest on an Android 8 potato: lag. Re-reading [`READTHIS.md`](../READTHIS.md) also
+sharpened a design guardrail: blocks are only the substrate — Hua's identity is primitives
+and laws ("the developer defines the laws, the player discovers the consequences"), so the
+roadmap must not drift into Minecraft feature-cloning (no hunger/health/mobs/recipes).
+Generative power and potato performance outrank feature accumulation.
+
+- Fill-rate cuts (the mobile bottleneck): opaque terrain renders first and the sky pass
+  runs afterwards with `LEQUAL` depth, so the sky fragment shader only executes on pixels
+  no terrain covered — previously it shaded the full screen and terrain painted over it.
+  Sky sun/moon `pow()` discs replaced with `smoothstep` + squared glow; stars/moon gated
+  behind a night branch with a cheaper hash; terrain fragment drops both `normalize()`s
+  (unit axis normals, pre-normalized sun). Empty chunks skip their draw calls entirely;
+  the transparent pass is distance-culled before the fog far plane.
+- Touch devices now start at Q4 (view distance 3, DPR 1.25×) instead of near-max, mesh
+  budget capped at 2/frame, sim at 10 Hz. The governor is bidirectional: it climbs back
+  toward Q2 only after two consecutive ~60 fps checks, so a strong phone still gets
+  quality, and a potato stays smooth instead of starting in a hole.
+- Identity in-game: `L` (or the LAWS touch button) opens “the laws so far” — the kernel’s
+  actual constants (293 K ambient, freeze/melt/boil/condense thresholds, 1500 K stone
+  melt, 520 K ignition, plant light ≥ 8) presented as discoverable laws. Watch item: if
+  Q5 still lags on the target Android device, greedy meshing is next.

@@ -59,6 +59,15 @@
       border-radius: 8px; font-size: 12.5px; opacity: 0; transition: opacity .2s; }
     #toast.show { opacity: 1; }
 
+    #laws { position: absolute; top: 44px; right: 12px; width: min(320px, calc(100vw - 24px));
+      background: rgba(8,13,20,.88); border: 1px solid rgba(140,175,205,.30); border-radius: 10px;
+      padding: 12px 14px; font-size: 12.5px; line-height: 1.55; display: none; cursor: pointer; }
+    #laws.show { display: block; }
+    #laws h2 { margin: 0 0 6px; font-size: 14px; font-weight: 600; letter-spacing: .04em; }
+    #laws h2 span { opacity: .45; }
+    #laws p { margin: 4px 0; opacity: .85; }
+    #laws .foot { margin-top: 8px; opacity: .55; font-style: italic; }
+
     #touch { position: absolute; inset: 0; pointer-events: none; display: none; }
     @media (pointer: coarse) { #touch { display: block; } }
     #stick { position: absolute; left: 22px; bottom: calc(88px + env(safe-area-inset-bottom, 0px)); width: 112px; height: 112px; border-radius: 50%;
@@ -75,6 +84,7 @@
     #btn-place { right: 20px; bottom: 22px; }
     #btn-fly { right: 92px; bottom: 150px; }
     #btn-save { left: 20px; top: 20px; width: 46px; height: 46px; font-size: 10px; }
+    #btn-laws { left: 20px; top: 76px; width: 46px; height: 46px; font-size: 10px; }
 
     #fatal { position: fixed; inset: 0; z-index: 50; display: none; align-items: center;
       justify-content: center; background: #06090d; color: #e6b4b4; font-size: 14px;
@@ -99,6 +109,7 @@
         <span><kbd>Right-click</kbd> place</span>
         <span><kbd>1–9</kbd> pick</span>
         <span><kbd>R</kbd> respawn</span>
+        <span><kbd>L</kbd> the laws</span>
         <span><kbd>M</kbd> mute</span>
         <span><kbd>E</kbd> save</span>
       </div>
@@ -108,6 +119,15 @@
   <div id="hud">
     <div id="crosshair"></div>
     <div id="debug"></div>
+    <div id="laws" title="Close">
+      <h2><span>化</span> Hua — the laws so far</h2>
+      <p>The world rests at <b>293 K</b>. Heat spreads cell to cell, faster through conductive matter.</p>
+      <p>Water freezes at <b>270 K</b> and melts at 274 K. It boils at <b>373 K</b>; steam condenses below 368 K.</p>
+      <p>Stone melts at <b>1500 K</b>. Lava resolidifies below 1150 K. Water meeting lava makes stone and steam.</p>
+      <p>Dry, flammable things catch fire at <b>520 K</b> beside flame or lava — then burn out to ash.</p>
+      <p>Plants grow only in light (≥ 8) with soil or water beside them. Sand and gravel fall. Everything else is these rules, compounding.</p>
+      <p class="foot">Observe → hypothesize → experiment → discover. (L or tap to close)</p>
+    </div>
     <div id="toast"></div>
     <div id="hotbar"></div>
     <div id="touch">
@@ -117,6 +137,7 @@
       <div class="tbtn" id="btn-place">PLACE</div>
       <div class="tbtn" id="btn-fly">FLY</div>
       <div class="tbtn" id="btn-save">SAVE</div>
+      <div class="tbtn" id="btn-laws">LAWS</div>
     </div>
   </div>
 

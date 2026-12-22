@@ -185,12 +185,20 @@ async function main(): Promise<void> {
   player.ensureFree(kernel, solid);
 
   const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-  let renderDist = coarsePointer ? 4 : 5;
-  if (coarsePointer) renderer.setDprCap(1.5);
-  let qualityStage = 0;
+  // Quality levels, best first. Desktop starts at 0; touch devices start low
+  // (Q4: view distance 3, DPR 1.25) and may climb to Q2 only with real headroom.
+  const Q_LEVELS = [
+    { rd: 5, dpr: 2 }, { rd: 4, dpr: 2 }, { rd: 4, dpr: 1.5 },
+    { rd: 3, dpr: 1.5 }, { rd: 3, dpr: 1.25 }, { rd: 3, dpr: 1 },
+  ];
+  let qLevel = coarsePointer ? 4 : 0;
+  const qBest = coarsePointer ? 2 : 0;
+  let renderDist = Q_LEVELS[qLevel].rd;
+  renderer.setDprCap(Q_LEVELS[qLevel].dpr);
   let qualityCheckAt = 0;
   let emaDt = 1 / 60;
-  const SIM_DT = 1 / 12;
+  let goodChecks = 0;
+  const SIM_DT = coarsePointer ? 1 / 10 : 1 / 12;
   let simAcc = 0;
   let tod = 0.32; // morning
   let last = performance.now();
@@ -253,6 +261,10 @@ async function main(): Promise<void> {
     sfx.setMuted(!sfx.muted);
     ui.toast(sfx.muted ? 'Sound off' : 'Sound on');
   };
+  const lawsEl = $('laws');
+  const toggleLaws = (): void => { lawsEl.classList.toggle('show'); };
+  lawsEl.addEventListener('click', () => lawsEl.classList.remove('show'));
+  input.onToggleLaws = toggleLaws;
   ui.bindButtons({
     jump: () => input.setTouchJump(true),
     jumpUp: () => input.setTouchJump(false),
@@ -260,6 +272,7 @@ async function main(): Promise<void> {
     place: doPlace,
     fly: () => input.onToggleFly(),
     save: () => doSave(),
+    laws: toggleLaws,
   });
 
   const doSave = () => {
@@ -340,7 +353,9 @@ async function main(): Promise<void> {
     }
 
     try {
-      const budget = rawDt > 0.05 ? 1 : rawDt > 0.033 ? 2 : 4;
+      const budget = coarsePointer
+        ? (rawDt > 0.05 ? 1 : 2)
+        : (rawDt > 0.05 ? 1 : rawDt > 0.033 ? 2 : 4);
       renderer.update(player.eye(), renderDist, budget);
       renderer.evict(player.eye(), renderDist);
 
@@ -369,28 +384,28 @@ async function main(): Promise<void> {
     }
 
     // Adaptive quality (pre-decided lever order: view distance, then resolution).
-    // Only ever steps down, one notch per ~2 s below ~43 fps, so it cannot oscillate.
+    // Steps down one level per ~2 s below ~43 fps; steps back up only after two
+    // consecutive checks above ~60 fps, and never above the device's starting
+    // ceiling (Q0 desktop, Q2 touch), so it settles instead of oscillating.
     emaDt = emaDt * 0.95 + rawDt * 0.05;
     if (now >= qualityCheckAt) {
       qualityCheckAt = now + 2000;
-      if (emaDt > 0.023 && qualityStage < 5) {
-        qualityStage++;
-        if (qualityStage === 1) {
-          renderDist = Math.max(3, renderDist - 1);
-          ui.toast(`Performance mode: view distance ${renderDist}`);
-        } else if (qualityStage === 2) {
-          renderDist = Math.max(3, renderDist - 1);
-          ui.toast(`Performance mode: view distance ${renderDist}`);
-        } else if (qualityStage === 3) {
-          renderer.setDprCap(1.5);
-          ui.toast('Performance mode: resolution 1.5×');
-        } else if (qualityStage === 4) {
-          renderer.setDprCap(1.25);
-          ui.toast('Performance mode: resolution 1.25×');
-        } else {
-          renderer.setDprCap(1);
-          ui.toast('Performance mode: resolution 1×');
+      if (emaDt > 0.023 && qLevel < Q_LEVELS.length - 1) {
+        qLevel++;
+        goodChecks = 0;
+        renderDist = Q_LEVELS[qLevel].rd;
+        renderer.setDprCap(Q_LEVELS[qLevel].dpr);
+        ui.toast(`Performance mode Q${qLevel}: view distance ${renderDist}, resolution ${Q_LEVELS[qLevel].dpr}×`);
+      } else if (emaDt < 0.0165 && qLevel > qBest) {
+        goodChecks++;
+        if (goodChecks >= 2) {
+          goodChecks = 0;
+          qLevel--;
+          renderDist = Q_LEVELS[qLevel].rd;
+          renderer.setDprCap(Q_LEVELS[qLevel].dpr);
         }
+      } else {
+        goodChecks = 0;
       }
     }
     if (now >= debugAt) {
@@ -400,7 +415,7 @@ async function main(): Promise<void> {
         `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +
         `  |  tick ${simTicks}${simBroken ? ' (sim halted)' : ''}\n` +
         `${player.fly ? 'FLY' : player.onGround ? 'ground' : 'air'}  |  ` +
-        `${input.locked ? 'mouse-lock' : 'drag-look'}  |  Q${qualityStage} rd${renderDist}  |  ` +
+        `${input.locked ? 'mouse-lock' : 'drag-look'}  |  Q${qLevel} rd${renderDist}  |  ` +
         `look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}${lastError ? `\n${lastError}` : ''}`,
       );
     }

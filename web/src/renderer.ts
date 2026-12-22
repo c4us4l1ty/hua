@@ -51,8 +51,8 @@ out vec4 outColor;
 void main() {
   vec4 tex = texture(u_atlas, v_uv);
   if (tex.a < 0.4) discard;
-  vec3 n = normalize(v_nrm);
-  float ndl = max(dot(n, normalize(u_sun)), 0.0);
+  // v_nrm is an exact axis unit vector and u_sun arrives normalized: no normalize() per pixel.
+  float ndl = max(dot(v_nrm, u_sun), 0.0);
   vec3 light = v_col.rgb * (u_sky_ambient + u_sun_color * ndl);
   vec3 c = tex.rgb * light;
   c = mix(c, u_fog_color, v_fog);
@@ -87,16 +87,22 @@ void main() {
   vec3 sky = mix(u_sky_horizon, u_sky_top, pow(max(h, 0.0), 0.55));
   vec3 sunDir = normalize(u_sun);
   float s = max(dot(dir, sunDir), 0.0);
-  sky += u_sun_color * (pow(s, 900.0) * 1.4 + pow(s, 20.0) * 0.10);
-  // Moon: a pale disc opposite the sun, visible only at night.
-  float m = max(dot(dir, -sunDir), 0.0);
-  sky += vec3(0.55, 0.60, 0.70) * (pow(m, 1600.0) * 0.9 + pow(m, 60.0) * 0.05) * u_night;
+  // Cheap glow: s^16 by squaring (pow() is expensive on mobile GPUs).
+  float s2 = s * s;
+  float glow = s2 * s2; glow *= glow; glow *= glow;
+  sky += u_sun_color * (smoothstep(0.9990, 0.9997, s) * 1.4 + glow * 0.10);
   sky = mix(u_ground, sky, smoothstep(-0.12, 0.06, h));
-  // Stars: hashed direction cells, stable in world space.
-  vec3 cell = floor(dir * 220.0);
-  float sh = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-  float star = step(0.9985, sh) * u_night * smoothstep(0.02, 0.30, h);
-  sky += vec3(0.80, 0.85, 1.0) * star * 0.85;
+  // Moon + stars, night only (uniform-coherent branch: skipped fragments on mobile).
+  if (u_night > 0.03) {
+    float m = max(dot(dir, -sunDir), 0.0);
+    float m2 = m * m;
+    float mglow = m2 * m2; mglow *= mglow; mglow *= mglow;
+    sky += vec3(0.55, 0.60, 0.70) * (smoothstep(0.9990, 0.9997, m) * 0.9 + mglow * 0.05) * u_night;
+    vec3 cell = floor(dir * 220.0);
+    float sh = fract(dot(cell, vec3(0.1031, 0.1137, 0.1375)) * 43758.5453);
+    float star = step(0.9985, sh) * u_night * smoothstep(0.02, 0.30, h);
+    sky += vec3(0.80, 0.85, 1.0) * star * 0.85;
+  }
   outColor = vec4(sky, 1.0);
 }`;
 
@@ -422,23 +428,8 @@ export class Renderer {
 
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // ---- sky
-    gl.useProgram(this.skyProg);
-    gl.depthMask(false);
-    gl.bindVertexArray(this.skyVao);
-    const su = (n: string) => gl.getUniformLocation(this.skyProg, n);
-    gl.uniformMatrix4fv(su('u_inv_vp'), false, this.invVp);
-    gl.uniform3fv(su('u_cam'), eye);
-    gl.uniform3fv(su('u_sun'), day.sunDir);
-    gl.uniform3fv(su('u_sun_color'), day.sunColor);
-    gl.uniform3fv(su('u_sky_top'), day.skyTop);
-    gl.uniform3fv(su('u_sky_horizon'), day.skyHorizon);
-    gl.uniform3fv(su('u_ground'), day.ground);
-    gl.uniform1f(su('u_night'), day.night);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.depthMask(true);
-
-    // ---- terrain
+    // ---- opaque terrain first; the sky pass below then only shades pixels
+    // no terrain covered (fill-rate matters most on potato mobile GPUs).
     gl.useProgram(this.terrainProg);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
@@ -459,23 +450,56 @@ export class Renderer {
     void fogNear;
 
     for (const cm of this.chunks.values()) {
+      if (cm.solidCount === 0 && cm.blendCount === 0) continue;
       const x0 = cm.cx * 16, y0 = cm.cy * 16, z0 = cm.cz * 16;
       if (!aabbVisible(this.planes, x0, y0, z0, x0 + 16, y0 + 16, z0 + 16)) continue;
-      gl.uniform3f(tu('u_chunk'), x0, y0, z0);
-      gl.bindVertexArray(cm.solidVao);
-      gl.drawElements(gl.TRIANGLES, cm.solidCount, gl.UNSIGNED_INT, 0);
-      this.drawCalls++;
-      this.drawnChunks++;
-      if (cm.blendCount > 0 && cm.blendVao) {
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-        gl.depthMask(false);
-        gl.bindVertexArray(cm.blendVao);
-        gl.drawElements(gl.TRIANGLES, cm.blendCount, gl.UNSIGNED_INT, 0);
-        gl.depthMask(true);
-        gl.disable(gl.BLEND);
+      if (cm.solidCount > 0) {
+        gl.uniform3f(tu('u_chunk'), x0, y0, z0);
+        gl.bindVertexArray(cm.solidVao);
+        gl.drawElements(gl.TRIANGLES, cm.solidCount, gl.UNSIGNED_INT, 0);
         this.drawCalls++;
+        this.drawnChunks++;
       }
+    }
+
+    // ---- sky into the holes the terrain left (depth test does the masking)
+    gl.useProgram(this.skyProg);
+    gl.depthMask(false);
+    gl.depthFunc(gl.LEQUAL);
+    gl.bindVertexArray(this.skyVao);
+    const su = (n: string) => gl.getUniformLocation(this.skyProg, n);
+    gl.uniformMatrix4fv(su('u_inv_vp'), false, this.invVp);
+    gl.uniform3fv(su('u_cam'), eye);
+    gl.uniform3fv(su('u_sun'), day.sunDir);
+    gl.uniform3fv(su('u_sun_color'), day.sunColor);
+    gl.uniform3fv(su('u_sky_top'), day.skyTop);
+    gl.uniform3fv(su('u_sky_horizon'), day.skyHorizon);
+    gl.uniform3fv(su('u_ground'), day.ground);
+    gl.uniform1f(su('u_night'), day.night);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+    this.drawCalls++;
+
+    // ---- transparent pass (water/glass/plants), distance-culled past the fog
+    const blendCull2 = (renderDist * 16 * 0.85) * (renderDist * 16 * 0.85);
+    for (const cm of this.chunks.values()) {
+      if (cm.blendCount === 0 || !cm.blendVao) continue;
+      const x0 = cm.cx * 16, y0 = cm.cy * 16, z0 = cm.cz * 16;
+      if (!aabbVisible(this.planes, x0, y0, z0, x0 + 16, y0 + 16, z0 + 16)) continue;
+      const dx = x0 + 8 - eye[0];
+      const dz = z0 + 8 - eye[2];
+      if (dx * dx + dz * dz > blendCull2) continue;
+      gl.useProgram(this.terrainProg);
+      gl.uniform3f(tu('u_chunk'), x0, y0, z0);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.bindVertexArray(cm.blendVao);
+      gl.drawElements(gl.TRIANGLES, cm.blendCount, gl.UNSIGNED_INT, 0);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      this.drawCalls++;
     }
     if (highlight) {
       gl.useProgram(this.lineProg);

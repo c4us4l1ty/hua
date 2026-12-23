@@ -5,6 +5,7 @@
 // break/place in that fallback mode.
 
 import { Input } from './player';
+import { PALETTE } from './matter';
 
 type Action = 'forward' | 'back' | 'left' | 'right' | 'jump' | 'sprint';
 
@@ -27,6 +28,8 @@ export class InputManager {
   onRespawn: () => void = () => {};
   onToggleMute: () => void = () => {};
   onToggleLaws: () => void = () => {};
+  onToggleBook: () => void = () => {};
+  onToggleDebug: () => void = () => {};
   onLockChange: (locked: boolean, showOverlay: boolean) => void = () => {};
   onLockUnavailable: () => void = () => {};
 
@@ -45,6 +48,7 @@ export class InputManager {
   private lookMoved = 0;
   private lookButton = -1;
   private lookDownAt = 0;
+  private lockedAt = 0;
   private mouseWasDown = false;
   private moveStartX = 0;
   private moveStartY = 0;
@@ -65,6 +69,7 @@ export class InputManager {
       this.locked = document.pointerLockElement === canvas;
       if (this.locked) {
         this.hadLock = true;
+        this.lockedAt = performance.now();
         this.fallbackLook = false;
       } else {
         this.hadLock = false;
@@ -84,9 +89,9 @@ export class InputManager {
     });
 
     window.addEventListener('wheel', (e) => {
-      if (this.isEditable(e.target)) return;
+      if (this.isEditable(e.target) || (e.target as HTMLElement).closest?.('.panel')) return;
       const d = e.deltaY > 0 ? 1 : -1;
-      this.selectSlot((this.currentSlot + d + 9) % 9);
+      this.selectSlot(this.currentSlot + d);
     }, { passive: true });
   }
 
@@ -156,6 +161,8 @@ export class InputManager {
     else if (code === 'KeyR') this.onRespawn();
     else if (code === 'KeyM') this.onToggleMute();
     else if (code === 'KeyL') this.onToggleLaws();
+    else if (code === 'KeyB') this.onToggleBook();
+    else if (code === 'Backquote') this.onToggleDebug();
     else {
       const slot = this.slotFor(code);
       if (slot >= 0) this.selectSlot(slot);
@@ -163,12 +170,15 @@ export class InputManager {
   }
 
   private slotFor(code: string): number {
-    const m = /^(?:Digit|Numpad)([1-9])$/.exec(code);
-    return m ? Number(m[1]) - 1 : -1;
+    if (code === 'Minus') return 10;
+    if (code === 'Equal') return 11;
+    const m = /^(?:Digit|Numpad)([0-9])$/.exec(code);
+    return m ? (Number(m[1]) + 9) % 10 : -1;
   }
 
   selectSlot(i: number): void {
-    this.currentSlot = ((i % 9) + 9) % 9;
+    const n = PALETTE.length;
+    this.currentSlot = ((i % n) + n) % n;
     this.onSelectSlot(this.currentSlot);
   }
 
@@ -272,8 +282,12 @@ export class InputManager {
     }
 
     if (this.locked) {
-      this.input.lookDX += e.movementX || 0;
-      this.input.lookDY += e.movementY || 0;
+      const mx = e.movementX || 0;
+      const my = e.movementY || 0;
+      // The cursor's jump to the lock point can arrive as one huge first move.
+      if (performance.now() - this.lockedAt < 500 && Math.hypot(mx, my) > 150) return;
+      this.input.lookDX += mx;
+      this.input.lookDY += my;
       return;
     }
     if (e.pointerId !== this.lookPointerId) return;

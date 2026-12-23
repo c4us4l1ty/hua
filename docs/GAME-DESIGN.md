@@ -64,18 +64,25 @@ model with physical objects.*)
 | --- | --- |
 | Left click / tap | Break targeted block. |
 | Right click / second tap | Place selected block. |
-| Scroll / pinch | Change hotbar selection. |
+| Scroll, or 1–9 0 - = | Choose matter. |
 | WASD / left stick | Move. |
 | Space / jump button | Jump (double-tap toggles fly in creative). |
 | Mouse / right half drag | Look. |
-| E / bag button | Inventory. |
-| Esc / pause | Pause menu. |
+| B | The Book of Transformations (化书). |
+| L | The laws so far. |
+| F / fly button | Fly. |
+| E / save button | Save. |
+| Esc | Release the mouse; the title returns. |
 
 ## 5. Progression without XP
 
 There is no tech tree and no level. What gates the player is **knowledge of the rules**, which is
 exactly the fantasy. The slice's "progression" is the player learning that water flows, fire spreads,
 heat diffuses, and plants need light and water — and then using those facts to build.
+
+The **Book of Transformations (化书)** records that knowledge: the first time each kind of change
+happens near the player, a line is written (what became what, and why). It lists only what was seen,
+never what remains to be found.
 
 ## 6. Content strategy: systems, not levels
 

@@ -2,7 +2,7 @@
 // beyond the seed. The same (seed, x, y, z) always gives the same bits.
 
 #[inline]
-fn mix64(mut h: u64) -> u64 {
+pub fn mix64(mut h: u64) -> u64 {
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51afd7ed558ccd);
     h ^= h >> 33;
@@ -139,6 +139,21 @@ pub fn fbm3(seed: u64, x: f32, y: f32, z: f32, octaves: u32, lacunarity: f32, ga
         norm += amp;
         amp *= gain;
         freq *= lacunarity;
+    }
+    sum / norm
+}
+
+/// Ridged noise in roughly `[0, 1]`: the folds of each octave make sharp crests.
+pub fn ridged(seed: u64, x: f32, z: f32, octaves: u32) -> f32 {
+    let (mut amp, mut freq, mut sum, mut norm, mut carry) = (1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32);
+    for i in 0..octaves {
+        let v = 1.0 - (vnoise2(seed.wrapping_add(i as u64 * 0x100000001b3), x * freq, z * freq) * 2.0 - 1.0).abs();
+        let v = v * v * carry;
+        sum += amp * v;
+        norm += amp;
+        carry = (v * 1.6).min(1.0);
+        amp *= 0.5;
+        freq *= 2.03;
     }
     sum / norm
 }

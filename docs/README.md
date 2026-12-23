@@ -18,35 +18,18 @@ and when two documents disagree, [`DECISIONS.md`](DECISIONS.md) decides.
 | 3 | [`GAME-DESIGN.md`](GAME-DESIGN.md) | The playable slice, the loop, the pillars, and the 3-day block ladder. | Gameplay & build order. |
 | 4 | [`ENGINE.md`](ENGINE.md) | The renderer, the mesher, the simulation systems, and the Rust↔TS boundary. | How the world computes and draws. |
 | 5 | [`PERFORMANCE.md`](PERFORMANCE.md) | The potato/Android baseline, the frame budget, and the techniques that buy it. | All performance claims. |
-| 6 | [`ART-DIRECTION.md`](ART-DIRECTION.md) | The look: the ArdaCraft reference, palette, light ratios, and the zero-asset rule. | The visual target. |
+| 6 | [`ART-DIRECTION.md`](ART-DIRECTION.md) | The look as built: the reference image, light, air and the zero-asset rule. | The look. |
 | 7 | [`BUILD-PLAN.md`](BUILD-PLAN.md) | The toolchain, the Day 1–3 milestones, the increment loop, and the risks. | Process & schedule. |
 | 8 | [`DECISIONS.md`](DECISIONS.md) | The authority table and the register of closed/open contradictions. | Resolves disagreements. |
-| 9 | [`REFERENCE.md`](REFERENCE.md) | Odderon's lessons, the ArdaCraft reference, and other sources. | Provenance of ideas. |
+| 9 | [`REFERENCE.md`](REFERENCE.md) | Odderon's lessons and other sources. | Provenance of ideas. |
 
 ## Status
 
-**Planning. No game code exists yet.** The branch is `arena/ec93b648-hua`, base `main` at
-`18485f2`. Today is 2026-12-22; the target is a playable slice by 2026-12-25.
+**The slice is playable**: the Rust kernel in `crates/hua-core`, the TypeScript/WebGL2 client in
+`web/`. The target date is 2026-12-25.
 
-**Verified this session (2026-12-22):**
-
-- A local Rust→WASM toolchain **is** installable from npm (`@rustbin/*`), and it compiles, tests and
-  builds for `wasm32-unknown-unknown` with **no network access to crates.io**. A built module was
-  executed in Node. See [`BUILD-PLAN.md`](BUILD-PLAN.md) §2.
-- `crates.io` and `static.rust-lang.org` are **unreachable** from this sandbox. Consequence:
-  **zero external crates** in the Rust core (this is also odderon's position).
-- GitHub Actions: no workflow exists in this repo yet, and the available token cannot read the
-  Actions settings. CI is therefore **unverified** — see [`BUILD-PLAN.md`](BUILD-PLAN.md) §2.2.
-
-## Open decisions (blocking the first commit)
-
-Recorded in [`DECISIONS.md`](DECISIONS.md) §3. The short list:
-
-1. **Stack** — Rust core (WASM) + TypeScript/WebGL2 renderer, zero external crates (recommended),
-   versus a pure-TypeScript build.
-2. **Scope** — the "full slice" (world + FPS + mining/building + fire/water/heat/phase + day/night +
-   saving) versus a minimal world-builder.
-3. **Art** — warm painterly (ArdaCraft-like) via a runtime-generated texture atlas, versus flat
-   vertex colours.
-4. **CI** — whether to add a GitHub Actions compile/lint gate (the user's experience is that a run
-   can take ~30 min).
+- Build: `npm ci`, `npm run rust:install`, `npm run build:wasm`, then `npm run dev` or `npm run build`.
+- Gates: `npm run typecheck`, `node tools/kernel-smoke.mjs`, `node tools/perf-smoke.mjs`. There is no
+  CI ([`DECISIONS.md`](DECISIONS.md) Q4).
+- **Not verified:** frame rate on the baseline hardware. Frames cost several times the first
+  build's on the software rasterizer ([`PERFORMANCE.md`](PERFORMANCE.md) §7).

@@ -11,6 +11,35 @@ use crate::world::{neighbors6, World, AMBIENT_K};
 
 const IGNITION_K: i16 = 520;
 const MAX_QUEUE: usize = 200_000;
+const MAX_EVENTS: usize = 256;
+/// How near (in blocks) a change must be to count as witnessed.
+const WITNESS: i32 = 24;
+
+/// Why something became something else.
+pub mod cause {
+    pub const HEAT: u8 = 1;
+    pub const COLD: u8 = 2;
+    /// Water met lava.
+    pub const MEET: u8 = 3;
+    pub const KINDLE: u8 = 4;
+    /// Fire used up its fuel.
+    pub const SPENT: u8 = 5;
+    pub const QUENCH: u8 = 6;
+    pub const GROW: u8 = 7;
+    pub const DISPERSE: u8 = 8;
+}
+
+/// One transformation the laws performed. Nothing scripts these: the journal
+/// only ever hears about changes the simulation actually made.
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub from: u8,
+    pub to: u8,
+    pub cause: u8,
+}
 
 impl World {
     // ------------------------------------------------------------ small helpers
@@ -107,6 +136,18 @@ impl World {
         false
     }
 
+    /// Change a cell as a consequence of a law, and remember that it happened.
+    fn transform(&mut self, x: i32, y: i32, z: i32, to: u16, cause: u8) {
+        let from = self.set_block(x, y, z, to);
+        if from != to
+            && self.events.len() < MAX_EVENTS
+            && (x - self.px).abs() <= WITNESS
+            && (z - self.pz).abs() <= WITNESS
+        {
+            self.events.push(Event { x, y, z, from: from as u8, to: to as u8, cause });
+        }
+    }
+
     // ------------------------------------------------------------ the tick
     pub fn step(&mut self) {
         self.tick = self.tick.wrapping_add(1);
@@ -149,8 +190,16 @@ impl World {
             _ => {}
         }
 
+        // A cell that moved or changed above is no longer `id`: applying `id`'s
+        // laws to what is left behind would make matter out of nothing.
+        if self.get_block(x, y, z) != id {
+            return;
+        }
         if m.gravity {
             self.process_gravity(x, y, z, id);
+            if self.get_block(x, y, z) != id {
+                return;
+            }
         }
         if m.plant {
             self.process_plant(x, y, z, id);
@@ -191,7 +240,7 @@ impl World {
                 self.set_block(x, y, z, AIR);
                 self.enqueue(x, y + 1, z);
             } else if hash01(self.seed ^ 0xcccd, x, y, z) < 0.02 {
-                self.set_block(x, y, z, AIR);
+                self.transform(x, y, z, AIR, cause::DISPERSE);
             }
             return;
         }
@@ -199,8 +248,8 @@ impl World {
         // Water meeting lava makes stone and steam.
         for (nx, ny, nz) in neighbors6(x, y, z) {
             if self.get_block(nx, ny, nz) == LAVA {
-                self.set_block(nx, ny, nz, STONE);
-                self.set_block(x, y, z, STEAM);
+                self.transform(nx, ny, nz, STONE, cause::MEET);
+                self.transform(x, y, z, STEAM, cause::MEET);
                 self.enqueue(nx, ny, nz);
                 return;
             }
@@ -249,8 +298,8 @@ impl World {
                 self.ignite(nx, ny, nz);
             }
             if nid == WATER {
-                self.set_block(nx, ny, nz, STEAM);
-                self.set_block(x, y, z, STONE);
+                self.transform(nx, ny, nz, STEAM, cause::MEET);
+                self.transform(x, y, z, STONE, cause::MEET);
                 self.enqueue(nx, ny, nz);
                 return;
             }
@@ -265,7 +314,7 @@ impl World {
 
     // ------------------------------------------------------------ fire
     fn ignite(&mut self, x: i32, y: i32, z: i32) {
-        self.set_block(x, y, z, FIRE);
+        self.transform(x, y, z, FIRE, cause::KINDLE);
         self.set_data(x, y, z, 0);
         self.set_temp(x, y, z, 900);
         self.enqueue(x, y, z);
@@ -274,16 +323,19 @@ impl World {
     fn process_fire(&mut self, x: i32, y: i32, z: i32) {
         self.set_temp(x, y, z, 900);
         for (nx, ny, nz) in neighbors6(x, y, z) {
-            let nt = self.get_temp(nx, ny, nz).saturating_add(250);
-            self.set_temp(nx, ny, nz, nt);
+            // A flame cannot make anything hotter than itself.
+            let t = self.get_temp(nx, ny, nz);
+            if t < 900 {
+                self.set_temp(nx, ny, nz, (t + 250).min(900));
+            }
             let nid = self.get_block(nx, ny, nz);
             if MATS[nid as usize].flammable > 0 && nid != FIRE {
                 self.ignite(nx, ny, nz);
             }
             if nid == WATER {
                 // Extinguish.
-                self.set_block(x, y, z, AIR);
-                self.set_block(nx, ny, nz, STEAM);
+                self.transform(x, y, z, AIR, cause::QUENCH);
+                self.transform(nx, ny, nz, STEAM, cause::HEAT);
                 self.enqueue(x, y, z);
                 self.enqueue(nx, ny, nz);
                 return;
@@ -293,7 +345,7 @@ impl World {
         if age > 24 {
             let r = hash01(self.seed ^ 0xdddd, x, y, z);
             let remain = if r < 0.25 { ASH } else { AIR };
-            self.set_block(x, y, z, remain);
+            self.transform(x, y, z, remain, cause::SPENT);
             self.hot.remove(&(x, y, z));
         } else {
             self.set_data(x, y, z, age);
@@ -337,20 +389,18 @@ impl World {
     // ------------------------------------------------------------ phase change
     fn process_phase(&mut self, x: i32, y: i32, z: i32, id: u16) {
         let t = self.get_temp(x, y, z);
-        let to = match id {
-            WATER if t >= 373 => Some(STEAM),
-            WATER if t <= 270 => Some(ICE),
-            ICE if t >= 274 => Some(WATER),
-            SNOW if t >= 274 => Some(WATER),
-            STEAM if t <= 368 => Some(WATER),
-            STONE | COBBLE if t >= 1500 => Some(LAVA),
-            LAVA if t <= 1150 => Some(STONE),
-            _ => None,
+        let (to, why) = match id {
+            WATER if t >= 373 => (STEAM, cause::HEAT),
+            WATER if t <= 270 => (ICE, cause::COLD),
+            ICE if t >= 274 => (WATER, cause::HEAT),
+            SNOW if t >= 274 => (WATER, cause::HEAT),
+            STEAM if t <= 368 => (WATER, cause::COLD),
+            STONE | COBBLE if t >= 1500 => (LAVA, cause::HEAT),
+            LAVA if t <= 1150 => (STONE, cause::COLD),
+            _ => return,
         };
-        if let Some(nid) = to {
-            self.set_block(x, y, z, nid);
-            self.enqueue(x, y, z);
-        }
+        self.transform(x, y, z, to, why);
+        self.enqueue(x, y, z);
     }
 
     // ------------------------------------------------------------ growth
@@ -386,7 +436,7 @@ impl World {
             PLANT2 => TALLGRASS,
             _ => return,
         };
-        self.set_block(x, y, z, next);
+        self.transform(x, y, z, next, cause::GROW);
         self.set_data(x, y, z, 0);
         self.enqueue(x, y, z);
         // Spread.

@@ -93,7 +93,7 @@ then `npm run build:wasm`.
 - Scaffold: `package.json`, Vite, TS config, `.gitignore`, `rust:install` script.
 - `hua-core`: chunk storage (typed arrays), block ids, material table, deterministic RNG, worldgen
   (heightmap + caves + ores + trees), mesher (face-culled, AO-baked), C-ABI.
-- `web`: WebGL2 bootstrap, shader, texture atlas generation, chunk renderer, camera.
+- `web`: WebGL2 bootstrap, shader, generated textures, chunk renderer, camera.
 - Player: pointer lock, WASD, jump, gravity, AABB collision.
 - Hand: voxel raycast, break/place, hotbar.
 - **Gate:** a generated world renders and can be walked through and edited at ≥ 30 fps.
@@ -125,7 +125,7 @@ then `npm run build:wasm`.
 | The Rust↔TS ABI is hand-written | High | One direction only (TS calls Rust); pointers + lengths; no callbacks; a smoke test at H0. |
 | Three days is not enough for H5–H7 | High | Cut ruthlessly: if a system is not needed for the P1–P3 tests, it is deferred. |
 | Potato frame rate | Medium | Budget first; render/sim radius are the levers; greedy meshing is the reserve. |
-| No vision for art (agent limitation) | Medium | Procedural atlas + warm/cool light ratios from [`ART-DIRECTION.md`](ART-DIRECTION.md); no binary assets. |
+| Look judged only from software-rendered screenshots | Medium | Compare the same views before and after ([`ART-DIRECTION.md`](ART-DIRECTION.md) §6); play it on real hardware. |
 | Toolchain fragility | Low | `@rustbin` verified; the wasm is committed-adjacent build output and can be rebuilt. |
 | CI latency (~30 min) | Medium | Local compile is the record; CI optional. |
 
@@ -270,3 +270,14 @@ Performance, round three:
   up to ~25k `get_block` calls per solid chunk with array reads. Triangle output is
   unchanged (160,572 tris on the perf fixture) — smoke suite still 31/31.
 - Quality ladder gains Q7 (rd 2, DPR 0.75×) as the floor below Q6.
+
+### 2026-12-22 (the reference look, and a fix batch)
+
+- The look now follows the user's reference image ([`DECISIONS.md`](DECISIONS.md) D9): new
+  landforms, a composed first view (D15), a far field with a snow range (D14), baked sun shadows,
+  brush characters for matter and the 化书, a record of the changes the player has witnessed.
+- Fixed: matter appearing from vacated cells, flame melting stone, dug holes barely showing under
+  the new rounding, and a slow save store letting a new world overwrite the old one.
+- Saves are format HUA3; saves from the first build are not read.
+- Frame time rose severalfold on the software rasterizer ([`PERFORMANCE.md`](PERFORMANCE.md) §7).
+  The open risk is frame rate on the Intel UHD and Android 8 baseline: **measure there next.**

@@ -3,7 +3,8 @@
 
 use crate::world::{Chunk, World, CHUNK_VOL};
 
-const MAGIC: &[u8; 4] = b"HUA1";
+// HUA3: the landforms changed, so deltas saved against older worldgen are void.
+const MAGIC: &[u8; 4] = b"HUA3";
 
 impl World {
     pub fn save(&self) -> Vec<u8> {
@@ -29,8 +30,10 @@ impl World {
             out.extend_from_slice(&cy.to_le_bytes());
             out.extend_from_slice(&cz.to_le_bytes());
             let c = self.chunk(cx, cy, cz).unwrap();
+            // The top bit of a saved cell marks matter shaped by hand.
             for i in 0..CHUNK_VOL {
-                out.extend_from_slice(&c.blocks[i].to_le_bytes());
+                let hand = (c.shaped[i / 64] >> (i % 64) & 1) as u16;
+                out.extend_from_slice(&(c.blocks[i] | hand << 15).to_le_bytes());
             }
         }
         out
@@ -76,6 +79,7 @@ impl World {
         }
         self.queued.clear();
         self.hot.clear();
+        self.shape_land();
 
         let mut off = 40;
         for _ in 0..count {
@@ -91,7 +95,10 @@ impl World {
                 return false;
             }
             for i in 0..CHUNK_VOL {
-                c.blocks[i] = u16::from_le_bytes([bytes[off + i * 2], bytes[off + i * 2 + 1]]);
+                let cell = u16::from_le_bytes([bytes[off + i * 2], bytes[off + i * 2 + 1]]);
+                c.blocks[i] = cell & 0x7fff;
+                c.shaped[i / 64] |= ((cell >> 15) as u64) << (i % 64);
+                c.temp[i] = crate::world::block_default_temp(c.blocks[i]);
             }
             off += CHUNK_VOL * 2;
             self.ensure_chunk(cx, cy, cz);
@@ -102,6 +109,13 @@ impl World {
             }
         }
         self.compute_light_all();
+        for cz in -(crate::world::WCZ / 2)..crate::world::WCZ / 2 {
+            for cx in -(crate::world::WCX / 2)..crate::world::WCX / 2 {
+                if (0..crate::world::WCY).any(|cy| slot_index(cx, cy, cz).is_some_and(|s| self.modified[s])) {
+                    self.shade_column(cx, cz);
+                }
+            }
+        }
         true
     }
 }

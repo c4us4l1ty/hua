@@ -23,7 +23,7 @@ an expression in a register.
 | Sim tick (10–20 Hz, amortised) | ≤ 2 ms/tick | Only the active bubble; not per frame. |
 | Mesh build (dirty chunks) | ≤ 1 ms/chunk | Off the frame path if possible; one chunk per frame max. |
 | Draw (terrain) | ≤ 8 ms | One draw call per visible chunk. |
-| Sky + fog | ≤ 1 ms | Full-screen pass. |
+| Sky + haze | ≤ 1 ms | Haze per vertex; sky where nothing covered it. |
 | Water/transparent | ≤ 2 ms | One extra pass. |
 | UI (DOM/Canvas2D) | off the GPU budget | The browser compositor draws it. |
 | **Total** | **≤ 16.6 ms** | |
@@ -44,22 +44,28 @@ an expression in a register.
 6. **Throttled sim tick.** The simulation runs at 10–20 Hz, not per frame; rendering interpolates or
    simply presents the last state.
 7. **Zero allocation in the frame path.** Typed arrays, pooled buffers, no per-frame `new`.
-8. **Procedural texture atlas, one texture.** No texture fetches beyond one small atlas; no binary
-   assets (see [`ART-DIRECTION.md`](ART-DIRECTION.md)).
-9. **Greedy meshing (reserve).** If per-face meshing misses the budget, merge coplanar same-material
-   faces. This is the pre-decided lever.
-10. **Resolution governor (last resort).** Reduce internal resolution and upscale; the UI stays
-    crisp. Pre-decided in [`BUILD-PLAN.md`](BUILD-PLAN.md) §6.
+8. **Small generated textures, few fetches.** Textures are generated at boot (see
+   [`ART-DIRECTION.md`](ART-DIRECTION.md)). A pixel of land reads the grain once or twice, mip
+   mapped; ore and moss read it once more.
+9. **Shade per vertex.** Light, baked shadow and haze are settled per vertex; colours are
+   `mediump`.
+10. **Greedy meshing (reserve).** If per-face meshing misses the budget, merge coplanar same-material
+    faces. This is the pre-decided lever.
+11. **Quality governor.** Q0–Q7: view distance, resolution and grass fall together, and the two
+    lowest levels drop the far forests. Touch devices start at Q5.
+12. **Pixel budget.** Each level caps the drawing buffer (2.1 MP at Q0 down to 0.6 MP at Q7, and
+    DPR 1.5 → 0.75); the browser scales the image up. Taken from
+    [`odderon`](REFERENCE.md), which found frame cost nearly linear in pixels.
 
 ## 3. Memory budget
 
 | Subsystem | Allocation | How it stays small |
 | --- | --- | --- |
 | WASM binary | ≤ 2 MB | Pure Rust, no framework. |
-| World chunks (resident) | ≤ 64 MB | Only the active radius is resident; LRU eviction. |
-| Mesh buffers | ≤ 32 MB | One buffer per resident chunk, pooled. |
-| Texture atlas | ≤ 1 MB | One 1024² RGBA atlas, procedural. |
-| Framebuffers | ≤ 24 MB | Colour + depth at internal resolution. |
+| World chunks (resident) | ≤ 64 MB | No eviction yet. The wasm heap is 28 MB at view distance 5. |
+| Mesh buffers | ≤ 32 MB | 22 MB at view distance 5. No eviction yet: the whole world would hold about 40 MB (estimate). |
+| Generated textures | ≤ 3 MB | 2.1 MB: two 256² and one 512² RGBA, with mips. |
+| Framebuffers | ≤ 24 MB | **Over on large screens:** with 4× multisampling about 75 MB at Q0 (2.1 MP) and 22 MB at Q7 (0.6 MP) (computed). |
 | **Total** | **≤ 120 MB mobile / ≤ 180 MB desktop** | |
 
 ## 4. Falsifiable tests
@@ -75,7 +81,8 @@ an expression in a register.
 
 ## 5. What we refuse
 
-- Shadow maps, SSAO, bloom, TAA, deferred shading, and any post chain beyond fog + a grade.
+- Shadow maps, SSAO, bloom, TAA, deferred shading and screen passes
+  ([`DECISIONS.md`](DECISIONS.md) D13).
 - Simulating chunks the player cannot see.
 - Per-block entities (a block is a cell in a typed array, never an object).
 - Per-frame allocation in the hot path.
@@ -86,3 +93,45 @@ Any budget not expressed in the units the hardware charges in is decoration. Mea
 milliseconds, draw calls by counting them at runtime, bandwidth in bytes per pixel, and memory in
 megabytes. A number that has not been measured is a hypothesis, and a hypothesis does not carry
 weight. The instrument is the on-screen debug overlay (H0).
+
+## 7. Measured (software rasterizer only)
+
+To measure on a device, open the game with `?fps` added to the URL (or press the backquote key).
+The overlay shows frames per second, GPU time per frame where the browser allows it, and the
+drawing size.
+
+SwiftShader WebGL2 on a 2-core sandbox, 2026-12-22, the same seed, the lowest of 7 frames. These
+compare builds on one machine; they say nothing about frames per second on any GPU. **No run on
+Intel UHD or an Android device has been made.** Milliseconds per frame, standing at the start /
+overlooking from 14 blocks up:
+
+| Test | First build (`9f9e406`) | This build |
+| --- | --- | --- |
+| Desktop, 960 × 540, view distance 5 | 165 / 187 | 914 / 885 |
+| Phone emulation, 844 × 390, starting quality (Q5) | 68 / 70 | 497 / 539 |
+| Phone emulation, lowest quality (Q7, 633 × 292) | 29 / 24 | 247 / 234 |
+| Triangles drawn, desktop | 241 k / 287 k | 225 k / 246 k |
+
+So this build is about **5× slower on desktop, 7.5× on a phone at the starting level and 9× at the
+lowest**, with a similar triangle count.
+
+Parts switched off one at a time at the lowest level (230 ms): without the far field's land,
+148 ms; without multisampling, 161 ms; without solid surfaces, 191 ms; without cut-outs, 195 ms;
+without far trees, 211 ms. Grass and sky are a few milliseconds.
+
+The pixel budget (§2 item 12) does not touch the sizes above. On large screens it does:
+
+| Test | Without | With |
+| --- | --- | --- |
+| 1920 × 1080, Q7 | 1.17 MP, 629 ms | 0.60 MP, 395 ms |
+| 1920 × 1080, Q3 | 2.07 MP, 1243 ms | 1.30 MP, 978 ms |
+| 1536 × 730 at 125 % scaling, Q3 | 1.75 MP, 1184 ms | 1.30 MP, 1026 ms |
+
+Moving the computing from TypeScript into Rust left the draw calls identical at 8 viewpoints, so
+the frame times above stand. It cut the painting of textures at boot from 109 ms to 37 ms. The
+game's own code costs about 1 ms of CPU a frame with the draws stubbed, before and after.
+
+A software rasterizer charges far more for small triangles and multisampling than a GPU does,
+tile-based mobile GPUs especially, so the gap may be smaller on hardware. **Only a device run
+settles it.** If it misses, the levers are multisampling off, a coarser far field and fewer far
+trees.

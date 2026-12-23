@@ -16,10 +16,29 @@ ok(`chunk_size = 16`, ex.hua_chunk_size() === 16);
 ok(`version = ${ex.hua_version()}`, ex.hua_version() === 1);
 ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 27);
 
+// Fixtures build around the origin, which need not be near where the player
+// arrives, so its columns are made resident. Platforms stand at SKY, above any
+// hill or tree there.
+const SKY = 80;
 function newWorld(seed) {
   const w = ex.hua_world_new(seed);
   if (!w) throw new Error('hua_world_new null');
+  for (let cz = -1; cz <= 1; cz++) for (let cx = -1; cx <= 1; cx++) ex.hua_ensure_chunk(w, cx, 0, cz);
   return w;
+}
+function platform(w, x, z, y, id = 1, r = 3) {
+  for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) ex.hua_set_block(w, x + dx, y, z + dz, id);
+}
+// Mesh layout (mesh.rs): 24-byte header, 20-byte vertices, 12-byte grass tufts.
+function meshOf(w, cx, cy, cz) {
+  const cap = ex.hua_mesh_chunk(w, cx, cy, cz, 0, 0);
+  const p = ex.hua_alloc(cap);
+  ex.hua_mesh_chunk(w, cx, cy, cz, p, cap);
+  const bytes = new Uint8Array(mem(), p, cap).slice();
+  ex.hua_free(p, cap);
+  const dv = new DataView(bytes.buffer);
+  const [sv, si, bv, bi, surfaces, tufts] = [0, 4, 8, 12, 16, 20].map((o) => dv.getUint32(o, true));
+  return { dv, sv, si, bv, bi, surfaces, tufts, length: cap };
 }
 
 // Material flags: 1 solid, 2 opaque, 4 blend, 8 liquid, 16 gravity, 32 plant.
@@ -61,28 +80,21 @@ ex.hua_world_free(w3);
 ok('bedrock at y=0', ex.hua_get_block(w, 0, 0, 0) === 20);
 ok('air at y=90', ex.hua_get_block(w, 0, 90, 0) === 0);
 
-// Ensure + mesh a chunk: header sv,si,bv,bi then packed data.
+// Mesh the chunk holding the ground at the origin.
 {
-  ex.hua_ensure_chunk(w, 0, 2, 0);
-  const cap = 1 << 20;
-  const p = ex.hua_alloc(cap);
-  const need = ex.hua_mesh_chunk(w, 0, 2, 0, p, cap);
-  const dv = new DataView(mem(), p, Math.min(need, cap));
-  const sv = dv.getUint32(0, true), si = dv.getUint32(4, true);
-  const bv = dv.getUint32(8, true), bi = dv.getUint32(12, true);
-  ok(`mesh solid verts > 0 (${sv})`, sv > 0);
-  ok('mesh solid indices multiple of 3', si % 3 === 0 && si > 0);
-  ok(`mesh total size fits cap (${need} <= ${cap})`, need <= cap);
-  ok('mesh blend indices multiple of 3', bi % 3 === 0);
-  ok('mesh length consistent', need === 16 + sv * 16 + si * 4 + bv * 16 + bi * 4);
-  ex.hua_free(p, cap);
+  const m = meshOf(w, 0, ex.hua_height(w, 0, 0) >> 4, 0);
+  ok(`mesh solid verts > 0 (${m.sv})`, m.sv > 0);
+  ok('mesh solid indices multiple of 3', m.si % 3 === 0 && m.si > 0);
+  ok('mesh blend indices multiple of 3', m.bi % 3 === 0);
+  ok('mesh length consistent', m.length === 24 + m.sv * 20 + m.si * 4 + m.bv * 20 + m.bi * 4 + m.tufts * 12);
+  ok('mesh surface indices are a whole prefix', m.surfaces % 3 === 0 && m.surfaces <= m.si);
 }
 
 // Set block + sky light.
-ex.hua_set_block(w, 0, 60, 0, 1);
-ok('set stone', ex.hua_get_block(w, 0, 60, 0) === 1);
-ok(`sky light above terrain = ${ex.hua_get_light(w, 0, 60, 0)}`, ex.hua_get_light(w, 0, 60, 0) === 15);
-ex.hua_set_block(w, 0, 60, 0, 0);
+ex.hua_set_block(w, 0, SKY, 0, 1);
+ok('set stone', ex.hua_get_block(w, 0, SKY, 0) === 1);
+ok(`sky light above terrain = ${ex.hua_get_light(w, 0, SKY, 0)}`, ex.hua_get_light(w, 0, SKY, 0) === 15);
+ex.hua_set_block(w, 0, SKY, 0, 0);
 
 // Save/load round trip (seed + deltas into a fresh world).
 {
@@ -92,7 +104,7 @@ ex.hua_set_block(w, 0, 60, 0, 0);
   ex.hua_save(w, p, need);
   const bytes = new Uint8Array(mem(), p, need).slice();
   ex.hua_free(p, need);
-  ok('save magic HUA1', bytes[0] === 0x48 && bytes[1] === 0x55 && bytes[2] === 0x41 && bytes[3] === 0x31);
+  ok('save magic HUA3', String.fromCharCode(...bytes.slice(0, 4)) === 'HUA3');
 
   const wl = newWorld(12345);
   const lp = ex.hua_alloc(bytes.length);
@@ -136,9 +148,7 @@ ex.hua_world_free(w);
 {
   const ww = newWorld(7);
   const by = 60;
-  for (let dx = -3; dx <= 3; dx++)
-    for (let dz = -3; dz <= 3; dz++)
-      ex.hua_set_block(ww, 8 + dx, by, 8 + dz, 1); // stone platform
+  platform(ww, 8, 8, by);
   ex.hua_world_set_player(ww, 8, 8);
   ex.hua_set_block(ww, 8, by + 1, 8, 5); // water on the platform
   let spread = false;
@@ -155,7 +165,9 @@ ex.hua_world_free(w);
 // Heat diffusion: a stone block above lava gains temperature.
 {
   const wh = newWorld(7);
-  const by = ex.hua_height(wh, 8, 8) + 1;
+  const by = ex.hua_height(wh, 8, 8) + 8; // open air, so the ground plays no part
+  for (let x = 5; x <= 11; x++)
+    for (let z = 5; z <= 11; z++) for (let y = by - 2; y <= by + 2; y++) ex.hua_set_block(wh, x, y, z, 0);
   ex.hua_set_block(wh, 8, by - 1, 8, 1); // stone pedestal
   ex.hua_set_block(wh, 8, by, 8, 16); // lava
   ex.hua_set_block(wh, 8, by + 1, 8, 1); // stone above the lava
@@ -209,6 +221,272 @@ ex.hua_world_free(w);
   for (let i = 0; i < 120; i++) ex.hua_tick(wn, 1);
   ok('seed without soil/water does not grow', ex.hua_get_block(wn, 4, ny + 4, 4) === 22);
   ex.hua_world_free(wn);
+}
+
+// Nothing from nothing: a cell that moved must not undergo its old contents' laws,
+// and a flame cannot heat anything past its own temperature.
+{
+  const floor = () => {
+    const wf = newWorld(12345);
+    ex.hua_world_set_player(wf, 0, 0);
+    for (let z = -8; z <= 8; z++) for (let x = -8; x <= 8; x++) ex.hua_set_block(wf, x, 70, z, 14);
+    return wf;
+  };
+  const count = (wf, id) => {
+    let n = 0;
+    for (let y = 60; y < 96; y++) for (let z = -16; z <= 16; z++) for (let x = -16; x <= 16; x++) if (ex.hua_get_block(wf, x, y, z) === id) n++;
+    return n;
+  };
+  const ws = floor();
+  for (let z = -5; z < 5; z++) for (let x = -5; x < 5; x++) ex.hua_set_block(ws, x, 72, z, 18);
+  for (let i = 0; i < 60; i++) ex.hua_tick(ws, 1);
+  const water = count(ws, 5) + count(ws, 18);
+  ok(`100 steam never becomes more than 100 water (${water})`, water <= 100);
+  ex.hua_world_free(ws);
+
+  const wf = floor();
+  ex.hua_set_block(wf, 0, 71, 0, 1);
+  ex.hua_set_block(wf, 0, 72, 0, 17);
+  for (let i = 0; i < 30; i++) ex.hua_tick(wf, 1);
+  ok('a flame cannot melt stone', ex.hua_get_block(wf, 0, 71, 0) === 1);
+  ex.hua_world_free(wf);
+}
+
+// Land is drawn smooth, but a block set by hand keeps its shape, and a save remembers.
+{
+  // Width along x of each of the two dirt blocks in chunk (0, 4, 0).
+  const widths = (wm) => {
+    const { dv, sv } = meshOf(wm, 0, 4, 0);
+    const xs = [[], []];
+    for (let i = 0; i < sv; i++) {
+      const o = 24 + i * 20;
+      if (dv.getUint8(o + 11) !== 2) continue;
+      const x = dv.getInt16(o, true) / 1024;
+      xs[x < 7 ? 0 : 1].push(x);
+    }
+    return xs.map((v) => (v.length ? Math.max(...v) - Math.min(...v) : 0));
+  };
+  const wm = newWorld(12345);
+  ex.hua_place_block(wm, 3, 70, 3, 2);
+  ex.hua_set_block(wm, 11, 70, 3, 2);
+  const [hand, land] = widths(wm);
+  ok(`a placed block keeps its width (${hand.toFixed(2)}), land is rounded (${land.toFixed(2)})`, hand > 0.8 && land < 0.5);
+
+  const need = ex.hua_save(wm, 0, 0);
+  const p = ex.hua_alloc(need);
+  ex.hua_save(wm, p, need);
+  const wl = newWorld(12345);
+  ex.hua_load(wl, p, need);
+  ex.hua_free(p, need);
+  ok('loaded blocks keep their ids', ex.hua_get_block(wl, 3, 70, 3) === 2 && ex.hua_get_block(wl, 11, 70, 3) === 2);
+  ok('a save remembers which were placed', Math.abs(widths(wl)[0] - hand) < 0.01);
+  ex.hua_world_free(wm);
+  ex.hua_world_free(wl);
+}
+
+// Digging by hand must leave a hole that can be seen: full depth, soil walls.
+{
+  console.log('digging');
+  // A turf-topped slab in open air; the cell at (5,70,5) is emptied.
+  const slab = () => {
+    const w = newWorld(12345);
+    for (let x = 1; x <= 9; x++) for (let z = 1; z <= 9; z++) {
+      ex.hua_set_block(w, x, 69, z, 2);
+      ex.hua_set_block(w, x, 70, z, 3);
+    }
+    return w;
+  };
+  const hole = (w) => {
+    const { dv, sv } = meshOf(w, 0, 4, 0);
+    let rim = -1e9, floor = 1e9;
+    const walls = new Set();
+    for (let i = 0; i < sv; i++) {
+      const o = 24 + i * 20;
+      const [x, y, z] = [0, 2, 4].map((k) => dv.getInt16(o + k, true) / 1024);
+      if (Math.max(Math.abs(x - 5.5), Math.abs(z - 5.5)) > 0.55 || y < 5.9 || y > 7.1) continue;
+      rim = Math.max(rim, y);
+      floor = Math.min(floor, y);
+      if (dv.getInt8(o + 9) === 0) walls.add(dv.getUint8(o + 11));
+    }
+    return { depth: rim - floor, walls: [...walls] };
+  };
+  const dug = slab();
+  ex.hua_place_block(dug, 5, 70, 5, 0);
+  const raw = slab();
+  ex.hua_set_block(raw, 5, 70, 5, 0);
+  const [a, b] = [hole(dug), hole(raw)];
+  ok(`a dug block leaves a deep hole (${a.depth.toFixed(2)}), unshaped land only dimples (${b.depth.toFixed(2)})`, a.depth > 0.8 && b.depth < 0.6);
+  ok('sod cut by digging shows soil on every wall', a.walls.length === 1 && a.walls[0] === 2);
+
+  const need = ex.hua_save(dug, 0, 0);
+  const p = ex.hua_alloc(need);
+  ex.hua_save(dug, p, need);
+  const back = newWorld(12345);
+  ex.hua_load(back, p, need);
+  ex.hua_free(p, need);
+  ok('a save remembers the hole', Math.abs(hole(back).depth - a.depth) < 0.01);
+  for (const w of [dug, raw, back]) ex.hua_world_free(w);
+}
+
+// Sun shadows: a wall towards sunrise (-x) raises only that horizon, and taking
+// it down puts it back. Every chunk that could see the change is remeshed.
+{
+  const ws = newWorld(12345);
+  platform(ws, 8, 8, SKY, 11, 4);
+  const horizons = () => {
+    const { dv, sv } = meshOf(ws, 0, 5, 0);
+    for (let i = 0; i < sv; i++) {
+      const o = 24 + i * 20;
+      const [x, y, z] = [0, 2, 4].map((k) => dv.getInt16(o + k, true) / 1024);
+      if (x === 8 && y === 1 && z === 8 && dv.getInt8(o + 9) > 0) return [dv.getUint8(o + 16), dv.getUint8(o + 17)];
+    }
+    return null;
+  };
+  const open = horizons();
+  for (let y = 1; y <= 6; y++) for (let z = 7; z <= 12; z++) ex.hua_set_block(ws, 4, SKY + y, z, 11);
+  const walled = horizons();
+  ok(`a wall to the west shades the morning, not the evening (${open} -> ${walled})`,
+    !!open && !!walled && walled[0] > open[0] + 60 && walled[1] === open[1]);
+  ex.hua_clear_dirty(ws, 0, 5, 0);
+  for (let y = 1; y <= 6; y++) for (let z = 7; z <= 12; z++) ex.hua_set_block(ws, 4, SKY + y, z, 0);
+  ok('unshading marks the chunk for remeshing', ex.hua_chunk_dirty(ws, 0, 5, 0) === 1);
+  ok('and the morning returns', String(horizons()) === String(open));
+  ex.hua_world_free(ws);
+}
+
+// The far land: built from the seed alone, self-consistent.
+{
+  const far = (seed) => {
+    const w = newWorld(seed);
+    const n = ex.hua_far_mesh(w, 0, 0);
+    const p = ex.hua_alloc(n);
+    ex.hua_far_mesh(w, p, n);
+    const bytes = new Uint8Array(mem(), p, n).slice();
+    ex.hua_free(p, n);
+    ex.hua_world_free(w);
+    return bytes;
+  };
+  const a = far(12345);
+  const dv = new DataView(a.buffer);
+  const [tiles, verts, indices, trees] = [0, 4, 8, 12].map((o) => dv.getUint32(o, true));
+  ok(`far land: ${tiles} tiles, ${indices / 3} tris, ${trees} trees`, tiles > 256 && trees > 1000);
+  ok('far land length consistent', a.length === 16 + tiles * 44 + verts * 16 + indices * 4 + trees * 12);
+  let inside = true;
+  const at = 16 + tiles * 44 + verts * 16;
+  for (let i = 0; i < indices; i++) if (dv.getUint32(at + i * 4, true) >= verts) inside = false;
+  ok('far land indices in range', inside);
+  ok('far land is deterministic', Buffer.compare(Buffer.from(a), Buffer.from(far(12345))) === 0);
+}
+
+// The player (player.rs): walking, falling, stepping up, the hand.
+{
+  const wp = newWorld(12345);
+  for (let dz = -12; dz <= 12; dz++) for (let dx = -3; dx <= 3; dx++) ex.hua_set_block(wp, dx, SKY, dz, 1);
+  const p = ex.hua_player_new(wp);
+  const state = () => [...new Float64Array(mem(), ex.hua_player_state(p), 10)];
+  const step = (keys) => [...new Int32Array(mem(), ex.hua_player_step(p, wp, keys, 0, 0, 1 / 60), 3)];
+  ex.hua_player_set(p, 0.5, SKY + 4, 8.5, 0, 0, 0);
+  let landings = 0;
+  for (let i = 0; i < 90; i++) landings += step(0)[0] & 1;
+  ok(`falls and lands once (${landings}) on the ground`, landings === 1 && state()[1] < SKY + 1.01 && state()[8] === 1);
+  ex.hua_set_block(wp, 0, SKY + 1, 4, 1);
+  let footsteps = 0, top = 0;
+  for (let i = 0; i < 90; i++) { footsteps += (step(1)[0] >> 1) & 1; top = Math.max(top, state()[1]); }
+  const z = state()[2];
+  ok(`walks ${(8.5 - z).toFixed(1)} m north in 1.5 s, up a one-block step, heard ${footsteps} times`,
+    Math.abs(8.5 - z - 7.8) < 0.3 && top > SKY + 1.9 && footsteps >= 3);
+  ex.hua_player_set(p, 0.5, SKY + 1, 8.5, 0, -1.2, 0);
+  const aim = () => { const at = ex.hua_player_aim(p, wp); return at ? [...new Int32Array(mem(), at, 6)] : null; };
+  const hit = aim();
+  const dug = [...new Int32Array(mem(), ex.hua_player_dig(p, wp), 4)];
+  ok(`digs what it aims at (${dug})`, hit && dug[3] === 1 && ex.hua_get_block(wp, dug[0], dug[1], dug[2]) === 0 && hit[4] === 1);
+  ex.hua_player_set(p, 0.5, SKY + 1, 8.5, 0, -0.8, 0); // past the hole, at sound ground
+  const set = [...new Int32Array(mem(), ex.hua_player_place(p, wp, 8), 4)];
+  ok('sets matter against the face aimed at', set[3] === 8 && ex.hua_get_block(wp, set[0], set[1], set[2]) === 8);
+  ex.hua_player_set(p, 0.5, SKY + 1, 8.5, 0, -1.5, 0);
+  ok('never sets matter inside itself', ex.hua_player_place(p, wp, 8) === 0);
+  ex.hua_world_free(wp);
+}
+
+// What the camera sees (view.rs): streaming, the frame, eviction.
+{
+  const wv = newWorld(12345);
+  const v = ex.hua_view_new();
+  const p = ex.hua_player_new(wv);
+  const [x, , z] = new Float64Array(mem(), ex.hua_player_state(p), 3);
+  let meshed = 0, sound = true;
+  for (let at; (at = ex.hua_view_stream(v, wv, x, z, 2)); meshed++) {
+    const [, , , , mesh, len] = new Uint32Array(mem(), at, 6);
+    const dv = new DataView(mem(), mesh, len);
+    const [sv, si, bv, bi, , nt] = [0, 4, 8, 12, 16, 20].map((o) => dv.getUint32(o, true));
+    sound &&= len === 24 + (sv + bv) * 20 + (si + bi) * 4 + nt * 12;
+  }
+  ok(`streams ${meshed} chunks in reach, each a sound mesh`, meshed === 5 * 5 * 6 && sound);
+  ok('then has nothing left to do', ex.hua_view_stream(v, wv, x, z, 2) === 0);
+  ok('the far land builds', ex.hua_view_far(v, wv) !== 0 && ex.hua_view_len(v) > 1000);
+  ex.hua_view_release(v);
+  const frame = (tod) => {
+    const at = ex.hua_view_frame(v, p, 960, 540, tod, 2, 48, 1);
+    const u = new Uint32Array(mem(), at), f = new Float32Array(mem(), at);
+    return { u, f };
+  };
+  const { u, f } = frame(0.32);
+  const [n, land, trees] = [u[73], u[74], u[75]];
+  const eye = [f[32], f[33], f[34]];
+  let product = 0;
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += f[k * 4 + r] * f[16 + c * 4 + k];
+    product = Math.max(product, Math.abs(s - (r === c ? 1 : 0)));
+  }
+  ok(`the camera's matrix has its inverse (${product.toExponential(0)})`, product < 1e-3);
+  const distance = (slot) => {
+    const column = Math.floor(slot / 6), at = [column % 16 - 8, slot % 6, Math.floor(column / 16) - 8];
+    return at.reduce((s, c, i) => s + (c * 16 + 8 - eye[i]) ** 2, 0);
+  };
+  const order = Array.from({ length: n }, (_, i) => distance(u[76 + i * 6]));
+  ok(`draws ${n} chunks nearest first, ${land} runs of far land, ${trees} of trees`,
+    n > 20 && land > 0 && trees > 0 && order.every((d, i) => i === 0 || d >= order[i - 1]));
+  const lit = [0.02, 0.26, 0.5, 0.74].map((t) => { const g = frame(t).f; return [g[41], Math.hypot(g[42], g[43], g[44])]; });
+  ok('night at midnight, day at noon, the light always a direction',
+    lit[0][0] > 0.99 && lit[2][0] < 0.01 && lit.every(([, len]) => Math.abs(len - 1) < 1e-5));
+  const gone = new Uint32Array(mem(), ex.hua_view_evict(v, x + 200, z, 2));
+  ok(`leaving the valley drops every chunk (${gone[0]})`, gone[0] === meshed);
+  ex.hua_world_free(wv);
+}
+
+// Particles, paintings and sounds.
+{
+  const ps = ex.hua_particles_new(1);
+  ex.hua_particles_burst(ps, 0, 0, 0, 0, 1, 1, 1);
+  ok('a break throws 20 motes', ex.hua_particles_count(ps) === 20);
+  for (let i = 0; i < 200; i++) ex.hua_particles_burst(ps, 0, 0, 0, 0, 1, 1, 1);
+  ok('the pool is bounded', ex.hua_particles_count(ps) === 2048);
+  for (let i = 0; i < 90; i++) ex.hua_particles_update(ps, 1 / 60);
+  ok('and they die', ex.hua_particles_count(ps) === 0);
+
+  const v = ex.hua_view_new();
+  const paint = (seed, which) => {
+    const at = ex.hua_view_texture(v, seed, which);
+    return Buffer.from(new Uint8Array(mem(), at, ex.hua_view_len(v))); // a copy
+  };
+  const [grain, sprites, cloud] = [0, 1, 2].map((w) => paint(12345, w));
+  const size = (t) => [t.readUInt32LE(0), t.readUInt32LE(4)];
+  ok(`paints grain ${size(grain)}, sprites ${size(sprites)}, cloud ${size(cloud)}`,
+    String([size(grain), size(sprites), size(cloud)]) === '256,1,512,6,256,1' &&
+    sprites.length === 8 + [512, 256, 128, 64, 32, 16].reduce((n, s) => n + s * s * 4, 0));
+  ok('paintings follow the seed', paint(12345, 1).equals(sprites) && !paint(999, 1).equals(sprites));
+
+  const n = 48000, ptr = ex.hua_alloc(n * 4);
+  ex.hua_synth_noise(1, ptr, n);
+  const noise = new Float32Array(mem(), ptr, n).slice();
+  ok('noise fills [-1, 1]', Math.max(...noise) > 0.99 && Math.min(...noise) < -0.99 && noise.every((s) => Math.abs(s) <= 1));
+  ex.hua_synth_pluck(1, n, 440, ptr, n);
+  const string = new Float32Array(mem(), ptr, n);
+  const loud = (from) => Math.sqrt(string.slice(from, from + 4800).reduce((s, x) => s + x * x, 0) / 4800);
+  ok(`a plucked string rings and fades (${loud(0).toFixed(2)} -> ${loud(n - 4800).toFixed(4)})`,
+    loud(0) > 0.05 && loud(n - 4800) < loud(0) / 4);
+  ex.hua_free(ptr, n * 4);
 }
 
 console.log(fail === 0 ? '\nKERNEL OK' : `\n${fail} FAILURES`);

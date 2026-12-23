@@ -59,6 +59,11 @@ impl World {
         (0..WORLD_H).rev().find(|&y| casts(self.get_block(x, y, z))).map_or(0, |y| (y + 1) as u8)
     }
 
+    /// One past the highest cell of a column that casts shade: all above is open.
+    pub fn shade_top(&self, x: i32, z: i32) -> i32 {
+        column(x, z).map_or(0, |c| self.shade[c] as i32)
+    }
+
     /// Take the shade of a generated (or restored) chunk column from its blocks.
     pub fn shade_column(&mut self, cx: i32, cz: i32) {
         for z in cz * CHUNK..(cz + 1) * CHUNK {

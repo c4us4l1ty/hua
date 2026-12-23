@@ -115,7 +115,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
     m("ice", true, false, true, false, 0, 0, 30, 60, 273, 0, false, false),
     m("lava", false, false, true, true, 0, 15, 0, 70, 0, 0, false, false),
     m("fire", false, false, true, false, 0, 12, 0, 20, 0, 0, false, false),
-    m("steam", false, false, true, false, 0, 0, 0, 20, 0, 0, false, false),
+    m("steam", false, false, true, false, 0, 0, 0, 0, 0, 0, false, false),
     m("gravel", true, true, false, false, 0, 0, 50, 45, 0, 0, true, false),
     m("bedrock", true, true, false, false, 0, 0, 255, 10, 0, 0, false, false),
     m("tallgrass", false, false, false, false, 30, 0, 5, 10, 0, 0, false, true),

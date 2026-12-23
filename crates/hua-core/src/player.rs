@@ -311,6 +311,9 @@ impl Player {
     pub fn dig(&mut self, w: &mut World) -> Option<([i32; 3], u16)> {
         let (at, _) = self.aim(w)?;
         let was = block_at(w, at);
+        if mat(was).hardness == u8::MAX {
+            return None; // bedrock
+        }
         Self::edit(w, at, AIR);
         Some((at, was))
     }
@@ -330,7 +333,8 @@ impl Player {
             return None;
         }
         Self::edit(w, at, id);
-        Some((at, id))
+        // Nothing takes beyond the edge of the world.
+        (block_at(w, at) == id).then_some((at, id))
     }
 }
 

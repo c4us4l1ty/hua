@@ -286,6 +286,7 @@ pub extern "C" fn hua_mesh_chunk(w: *mut World, cx: i32, cy: i32, cz: i32, out: 
         None => return 0,
     };
     w.ensure_chunk(cx, cy, cz);
+    w.settle_light(cx, cy, cz);
     let data = mesh::mesh_chunk(w, cx, cy, cz);
     let n = data.len();
     if !out.is_null() {

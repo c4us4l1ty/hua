@@ -101,6 +101,11 @@ impl View {
     /// Mesh the next missing or changed chunk within `reach` of (x, z), nearest
     /// columns first. False when everything in reach is up to date.
     pub fn stream(&mut self, w: &mut World, x: f64, z: f64, reach: i32) -> bool {
+        // Chunks on which only the light changed wait for everything else.
+        self.stream_one(w, x, z, reach, false) || self.stream_one(w, x, z, reach, true)
+    }
+
+    fn stream_one(&mut self, w: &mut World, x: f64, z: f64, reach: i32, relit: bool) -> bool {
         let (pcx, pcz) = ((x / CHUNK as f64).floor() as i32, (z / CHUNK as f64).floor() as i32);
         for r in 0..=reach {
             for dz in -r..=r {
@@ -111,7 +116,7 @@ impl View {
                     let (cx, cz) = (pcx + dx, pcz + dz);
                     for cy in 0..WCY {
                         let Some(s) = slot_of(cx, cy, cz) else { continue };
-                        if self.chunks[s].meshed && !w.dirty[s] {
+                        if self.chunks[s].meshed && !w.dirty[s] && !(relit && w.relit[s]) {
                             continue;
                         }
                         // A mesh reads its neighbours, so all nine columns come first.
@@ -120,11 +125,10 @@ impl View {
                                 w.ensure_chunk(cx + nx, 0, cz + nz);
                             }
                         }
-                        if w.dirty[s] {
-                            w.relight(cx, cy, cz);
-                        }
+                        w.settle_light(cx, cy, cz);
                         self.mesh = mesh::mesh_chunk(w, cx, cy, cz);
                         w.dirty[s] = false;
+                        w.relit[s] = false;
                         let m = &self.mesh;
                         self.chunks[s] = Chunk {
                             meshed: true,

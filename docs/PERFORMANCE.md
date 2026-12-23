@@ -20,7 +20,7 @@ an expression in a register.
 
 | Stage | Budget | Notes |
 | --- | --- | --- |
-| Sim tick (10–20 Hz, amortised) | ≤ 2 ms/tick | Only the active bubble; not per frame. |
+| Sim tick (10–20 Hz, amortised) | ≤ 2 ms/tick | Only listed cells (§2); not per frame. |
 | Mesh build (dirty chunks) | ≤ 1 ms/chunk | Off the frame path if possible; one chunk per frame max. |
 | Draw (terrain) | ≤ 8 ms | One draw call per visible chunk. |
 | Sky + haze | ≤ 1 ms | Haze per vertex; sky where nothing covered it. |
@@ -37,10 +37,9 @@ an expression in a register.
 3. **Frustum culling per chunk.** Cheap AABB test; skip the rest.
 4. **Baked ambient occlusion + light into vertex colours.** No shadow maps, no SSAO, no per-pixel
    global illumination.
-5. **Capped active-simulation radius.** Only chunks within N of the player tick the CA rules; the
-   rest are frozen. This is the hierarchical-simulation principle from the brief: *local
-   interactions get high resolution; distant systems get reduced resolution; inactive systems are
-   event-driven.*
+5. **Simulate only what may change.** A tick works through a list: changed cells, warm cells, and
+   the few blocks round the player. Nothing is swept. This is the brief's *inactive systems are
+   event-driven*.
 6. **Throttled sim tick.** The simulation runs at 10–20 Hz, not per frame; rendering interpolates or
    simply presents the last state.
 7. **Zero allocation in the frame path.** Typed arrays, pooled buffers, no per-frame `new`.
@@ -75,7 +74,7 @@ an expression in a register.
 | **Idle** | No simulation tick and no mesh rebuild when nothing changed for 250 ms. |
 | **Static camera** | Frame cost < 1.5 ms after settling. |
 | **Moving** | 60 fps at the target render distance on the baseline hardware. |
-| **Sim cost** | A tick over the active bubble ≤ 2 ms. |
+| **Sim cost** | A tick ≤ 2 ms. |
 | **Memory** | Resident set under the budget above. |
 | **Zero allocation** | No growth in wasm heap across 1000 frames of movement. |
 
@@ -83,7 +82,7 @@ an expression in a register.
 
 - Shadow maps, SSAO, bloom, TAA, deferred shading and screen passes
   ([`DECISIONS.md`](DECISIONS.md) D13).
-- Simulating chunks the player cannot see.
+- Sweeping chunks the player cannot see. (What is already in motion there goes on.)
 - Per-block entities (a block is a cell in a typed array, never an object).
 - Per-frame allocation in the hot path.
 

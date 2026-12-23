@@ -13,6 +13,10 @@ const WASM_URL = 'hua_core.wasm';
 const DB_NAME = 'hua';
 const STORE = 'world';
 const SAVE_KEY = 'save2';
+/** Where a save the kernel would not open is set aside, not written over. */
+const UNOPENED_KEY = 'save2-unopened';
+/** Holds the latest save only while IndexedDB is refusing it. */
+const FALLBACK_KEY = 'hua-unsynced';
 const DAY_SECONDS = 240;
 
 function $(id: string): HTMLElement {
@@ -28,56 +32,80 @@ function showFatal(msg: string): void {
 }
 
 // ---------------------------------------------------------------- storage
+// Kept open: a save made as the page closes must start its write at once, with
+// no time to wait for a database to open.
+let database: IDBDatabase | undefined;
+
 async function idbOpen(): Promise<IDBDatabase> {
+  if (database) return database;
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 1);
     req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      database = req.result;
+      database.onclose = () => { database = undefined; };
+      resolve(database);
+    };
     req.onerror = () => reject(req.error);
   });
 }
 
-async function saveWorld(data: Uint8Array): Promise<void> {
+function idbPut(key: string, data: Uint8Array): Promise<void> {
+  const write = (db: IDBDatabase) => new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).put(data, key);
+    // Do not wait for the next turn of the event loop: a closing page has none.
+    tx.commit?.();
+    tx.oncomplete = () => resolve();
+    // A full disk aborts the transaction without firing `onerror`.
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  return database ? write(database) : idbOpen().then(write);
+}
+
+/** False if the browser would not keep it anywhere. */
+async function saveWorld(data: Uint8Array): Promise<boolean> {
   try {
-    const db = await idbOpen();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(data, SAVE_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    await idbPut(SAVE_KEY, data);
+    try { localStorage.removeItem(FALLBACK_KEY); } catch { /* storage is off */ }
+    return true;
   } catch {
-    try { localStorage.setItem('hua-save2', Array.from(data).join(',')); } catch { /* ignore */ }
+    try {
+      localStorage.setItem(FALLBACK_KEY, Array.from(data).join(','));
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
+/** The saved world, or null if there is none. Rejects if it cannot tell. */
 async function loadWorld(): Promise<Uint8Array | null> {
+  // Present only if it is newer than what IndexedDB holds.
+  let ls: string | null = null;
+  try { ls = localStorage.getItem(FALLBACK_KEY); } catch { /* storage is off */ }
+  if (ls) return new Uint8Array(ls.split(',').map(Number));
+  let db: IDBDatabase;
   try {
-    const db = await idbOpen();
-    const out = await new Promise<Uint8Array | null>((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readonly');
-      const req = tx.objectStore(STORE).get(SAVE_KEY);
-      req.onsuccess = () => resolve((req.result as Uint8Array) ?? null);
-      req.onerror = () => reject(req.error);
-    });
-    db.close();
-    if (out) return out;
-  } catch { /* fall through */ }
-  const ls = localStorage.getItem('hua-save2');
-  if (ls) {
-    try { return new Uint8Array(ls.split(',').map(Number)); } catch { /* ignore */ }
+    db = await idbOpen();
+  } catch {
+    return null; // no database here, so nothing in it to write over
   }
-  return null;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readonly');
+    const req = tx.objectStore(STORE).get(SAVE_KEY);
+    req.onsuccess = () => resolve((req.result as Uint8Array) ?? null);
+    req.onerror = () => reject(req.error);
+  });
 }
 
 /**
- * The saved world, null if there is none, or undefined if storage has not
- * answered in time: a blocked IndexedDB must not hold the game hostage.
+ * The saved world, null if there is none, or undefined if storage failed or has
+ * not answered in time: a blocked IndexedDB must not hold the game hostage.
  */
 function loadWorldSoon(ms = 8000): Promise<Uint8Array | null | undefined> {
   const late = new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), ms));
-  return Promise.race([loadWorld().catch(() => null), late]);
+  return Promise.race([loadWorld().catch(() => undefined), late]);
 }
 
 // ---------------------------------------------------------------- main
@@ -104,8 +132,12 @@ async function main(): Promise<void> {
   // seed (which paints the far ranges) and spawn.
   const saved = await loadWorldSoon();
   const restored = !!saved && kernel.load(saved);
-  // Storage that never answered may still hold a world: never save over it.
-  const canSave = saved !== undefined;
+  // Never write over a world that was not read. Storage that never answered may
+  // hold one; one the kernel will not open is first set aside.
+  let canSave = saved !== undefined;
+  if (saved && !restored) {
+    canSave = await idbPut(UNOPENED_KEY, saved).then(() => true, () => false);
+  }
 
   const renderer = new Renderer(canvas, kernel);
   const ui = new UI();
@@ -148,6 +180,7 @@ async function main(): Promise<void> {
   $('enter-label').textContent = 'Enter the valley';
 
   if (restored) ui.toast('World restored');
+  else if (saved && canSave) ui.toast('Your saved world could not be opened. A copy is set aside.');
   player.unstick();
 
   const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
@@ -250,7 +283,8 @@ async function main(): Promise<void> {
       return;
     }
     const data = kernel.save();
-    saveWorld(data).then(() => ui.toast(`Saved ${(data.length / 1024).toFixed(0)} KB`));
+    saveWorld(data).then((kept) =>
+      ui.toast(kept ? `Saved ${(data.length / 1024).toFixed(0)} KB` : 'Could not save: the browser refused it.'));
   };
 
   const gpuText = (): string => {
@@ -351,7 +385,8 @@ async function main(): Promise<void> {
     // consecutive checks that hold 60 Hz, never above the device's starting
     // ceiling (Q0 desktop, Q2 touch), and a climb that fails lowers the ceiling,
     // so it settles instead of oscillating.
-    emaDt = emaDt * 0.95 + rawDt * 0.05;
+    // `dt`, not `rawDt`: one long gap (a hidden tab) is not a slow device.
+    emaDt = emaDt * 0.95 + dt * 0.05;
     if (now >= qualityCheckAt) {
       qualityCheckAt = now + 2000;
       if (emaDt > 0.023 && qLevel < Q_LEVELS.length - 1) {
@@ -396,6 +431,10 @@ async function main(): Promise<void> {
   requestAnimationFrame(frame);
 
   window.addEventListener('beforeunload', () => doSave());
+  // Phones often drop a hidden tab without ever firing `beforeunload`.
+  document.addEventListener('visibilitychange', () => {
+    if (canSave && document.visibilityState === 'hidden') void saveWorld(kernel.save());
+  });
 }
 
 main().catch((err) => showFatal(String(err?.message ?? err)));

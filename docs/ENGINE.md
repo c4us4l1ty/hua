@@ -77,6 +77,9 @@ As built; the layouts are documented at the top of `mesh.rs` (vertex 20 B, grass
 
 - Per chunk, from a 20³ neighbour cache: exposed faces, with baked skylight, ambient occlusion,
   fire and lava glow, and the sun's horizons (`shade.rs`) per vertex.
+- Light is two values a cell. Daylight is full above each column's highest opaque block and
+  spreads two cells into covered space; fire and lava light loses a level with each block. Both
+  cross chunk borders, and are worked out when a mesh first needs them.
 - Natural matter is rounded (surface nets); collision and picking keep the plain grid. Crafted
   matter, matter set down by hand and holes dug by hand keep their edges.
 - Foliage, plants, flame and vapour are cards that face the camera; turf grows tufts.
@@ -97,12 +100,14 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | --- | --- | --- |
 | **Gravity** | granular solids (sand, gravel) | If the cell below is air or liquid, move down. |
 | **Flow** | water, lava | Move down; else spread sideways up to N cells. Lava is slower and hotter. |
-| **Heat** | `temp[]` | Double-buffered diffusion: `T' = T + k·Σ(Tn − T)`; sources add, space/sky removes. |
-| **Phase** | block id + temp | Cross `boil_point` → steam; cross `melt_point` → liquid; cool → solid. |
+| **Heat** | `temp[]` | Each pair of neighbours trades a share of their difference and every cell takes the sum, so no side is favoured. Trades under 0.5 K are dropped. Fire and lava hold their heat. |
+| **Phase** | block id + temp | Water boils at 373 K; steam condenses at 368; ice and snow melt at 274; stone melts at 1500 and lava sets at 1150. |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage | Given light + water + soil, advance a stage; at the last stage, spread a seed. |
 
-The active bubble is the set of chunks within `SIM_RADIUS` of the player; everything else is frozen.
+A tick works through a list, not the world: cells that changed and their neighbours, warm cells,
+and the few blocks round the player. Whatever runs on a clock (lava, fire, steam, young plants)
+puts itself back on the list, so it carries on wherever the player goes. The rest is at rest.
 This is the hierarchical-simulation principle: *compute the right things at the right resolution.*
 
 ## 8. The JS↔WASM boundary
@@ -158,6 +163,10 @@ As built; all GLSL is in `web/src/shaders.ts`.
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
 - Format `HUA3`, stored in IndexedDB (localStorage if that fails); the world is reconstructed by
   regenerating from the seed and applying deltas, which keeps saves small and exact.
+- A cell is 16 bits: its id, its age or pressure, whether the laws were still at work on it (so
+  falling and burning resume), and whether hands shaped it.
+- A save that does not read whole is refused and the world left as it was. The page sets such a
+  save aside before writing a new one.
 - A save is a reading of the state, not a dump of it — the same principle as odderon's kilobyte saves.
 
 ## 12. Tests (what proves the engine)

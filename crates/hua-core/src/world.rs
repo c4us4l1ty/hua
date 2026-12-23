@@ -36,6 +36,8 @@ pub struct Chunk {
     pub data: Vec<u8>,
     /// One bit per cell: matter set down by hand, which keeps a true edge.
     pub shaped: [u64; CHUNK_VOL / 64],
+    /// The cells that give light (fire and lava), so none need searching for.
+    pub emitters: Vec<u16>,
 }
 
 impl Chunk {
@@ -47,7 +49,14 @@ impl Chunk {
             temp: vec![AMBIENT_K; CHUNK_VOL],
             data: vec![0; CHUNK_VOL],
             shaped: [0; CHUNK_VOL / 64],
+            emitters: Vec::new(),
         }
+    }
+
+    /// Call after writing `blocks` directly.
+    pub fn find_emitters(&mut self) {
+        let lit = |&(_, &id): &(usize, &u16)| MATS[id as usize].emissive > 0;
+        self.emitters = self.blocks.iter().enumerate().filter(lit).map(|(i, _)| i as u16).collect();
     }
 }
 
@@ -64,6 +73,10 @@ pub struct World {
     pub tick: u64,
     pub chunks: Vec<Option<Chunk>>,
     pub dirty: Vec<bool>,
+    /// Chunks whose light must be recomputed before it is drawn.
+    pub stale: Vec<bool>,
+    /// Chunks of which only the light has changed: redrawn when there is time.
+    pub relit: Vec<bool>,
     pub modified: Vec<bool>,
     pub moved: Vec<u32>,
     pub px: i32,
@@ -103,6 +116,8 @@ impl World {
             tick: 0,
             chunks: (0..n).map(|_| None).collect(),
             dirty: vec![false; n],
+            stale: vec![false; n],
+            relit: vec![false; n],
             modified: vec![false; n],
             moved: vec![0; n],
             px: 0,
@@ -170,19 +185,33 @@ impl World {
             .generate_column(cx, cz)
             .into_iter()
             .enumerate()
-            .filter_map(|(y, c)| {
+            .filter_map(|(y, mut c)| {
                 let s = slot_of(cx, y as i32, cz)?;
                 if self.chunks[s].is_some() {
                     return None;
                 }
+                c.find_emitters();
                 self.chunks[s] = Some(c);
                 Some(y)
             })
             .collect();
-        for &y in fresh.iter().rev() {
-            self.compute_light_chunk(cx, y as i32, cz);
-        }
         self.shade_column(cx, cz);
+        // Daylight now; the rest once the neighbours are here (`settle_light`).
+        for &y in fresh.iter().rev() {
+            self.daybreak(cx, y as i32, cz);
+        }
+        // Columns lit before this one arrived have not seen its light.
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if (dx, dz) != (0, 0) {
+                    for cy in 0..WCY {
+                        if let Some(s) = slot_of(cx + dx, cy, cz + dz) {
+                            self.stale[s] = self.chunks[s].is_some();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Recompute one chunk's light and mark it for remeshing.
@@ -285,9 +314,17 @@ impl World {
             };
             let old = chunk.blocks[idx];
             chunk.blocks[idx] = id;
+            let (lit, lights) = (MATS[old as usize].emissive > 0, MATS[id as usize].emissive > 0);
+            if lit && !lights {
+                chunk.emitters.retain(|&i| i != idx as u16);
+            } else if lights && !lit {
+                chunk.emitters.push(idx as u16);
+            }
             // Whatever a law moves or remakes takes nature's shape again.
             chunk.shaped[idx / 64] &= !(1 << (idx % 64));
-            // Temperature initialisation for the new block.
+            // What was there does not carry over: neither age, nor the pressure
+            // of a flow, nor its temperature.
+            chunk.data[idx] = 0;
             chunk.temp[idx] = block_default_temp(id);
             old
         };
@@ -314,9 +351,28 @@ impl World {
             }
         }
         if MATS[old as usize].opaque != MATS[id as usize].opaque {
+            // daylight below, and what spreads sideways from it
             for below in 0..cy {
                 self.mark_dirty(cx, below, cz);
+                for dz in [-2, 0, 2] {
+                    for dx in [-2, 0, 2] {
+                        self.mark_relit((x + dx).div_euclid(CHUNK), below, (z + dz).div_euclid(CHUNK));
+                    }
+                }
             }
+        }
+        // Firelight carries further than a mesh reads.
+        let fire = MATS[old as usize].emissive.max(MATS[id as usize].emissive);
+        let reach = if fire > 0 {
+            fire
+        } else if light_transmits(old) != light_transmits(id) {
+            let near = neighbors6(x, y, z).into_iter().chain([(x, y, z)]);
+            near.map(|(x, y, z)| self.sky_glow(x, y, z).1).max().unwrap_or(0)
+        } else {
+            0
+        };
+        if reach > 2 {
+            self.mark_within(x, y, z, reach as i32);
         }
         // Wake the simulation: the changed cell and its neighbours may react
         // (flow, fall, ignite, grow) wherever they are — not only near the
@@ -360,6 +416,34 @@ impl World {
     fn mark_dirty(&mut self, cx: i32, cy: i32, cz: i32) {
         if let Some(s) = slot_of(cx, cy, cz) {
             self.dirty[s] = true;
+            self.stale[s] = true;
+        }
+    }
+
+    fn mark_relit(&mut self, cx: i32, cy: i32, cz: i32) {
+        if let Some(s) = slot_of(cx, cy, cz) {
+            self.relit[s] = true;
+            self.stale[s] = true;
+        }
+    }
+
+    /// Mark as relit every chunk within `d` steps of a cell (d < CHUNK).
+    fn mark_within(&mut self, x: i32, y: i32, z: i32, d: i32) {
+        let (cx, cy, cz) = (x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK));
+        // steps from the cell to the chunk `o` along one axis
+        let away = |v: i32, o: i32| match o {
+            -1 => v.rem_euclid(CHUNK) + 1,
+            0 => 0,
+            _ => CHUNK - v.rem_euclid(CHUNK),
+        };
+        for oy in -1..=1 {
+            for oz in -1..=1 {
+                for ox in -1..=1 {
+                    if away(x, ox) + away(y, oy) + away(z, oz) <= d {
+                        self.mark_relit(cx + ox, cy + oy, cz + oz);
+                    }
+                }
+            }
         }
     }
 
@@ -682,8 +766,8 @@ impl World {
             }
         }
         let mut roots = Vec::new();
-        for z in base_z - 4..base_z + CHUNK + 4 {
-            for x in base_x - 4..base_x + CHUNK + 4 {
+        for z in base_z - 5..base_z + CHUNK + 5 {
+            for x in base_x - 5..base_x + CHUNK + 5 {
                 if let Some(t) = self.tree_at(x, z) {
                     roots.push((x, z, t));
                 }
@@ -728,6 +812,7 @@ impl World {
     }
 
     // ------------------------------------------------------------ lighting
+    /// Daylight every resident chunk, leaving firelight to `settle_light`.
     pub fn compute_light_all(&mut self) {
         // Relight only resident chunks. Generating the whole world here would cost
         // seconds at startup/load; chunks light themselves when they generate.
@@ -735,160 +820,219 @@ impl World {
             for cz in -HALF_Z..HALF_Z {
                 for cx in -HALF_X..HALF_X {
                     if slot_of(cx, cy, cz).map_or(false, |s| self.chunks[s].is_some()) {
-                        self.compute_light_chunk(cx, cy, cz);
+                        self.daybreak(cx, cy, cz);
                     }
                 }
             }
         }
     }
 
-    /// Recompute the light for one chunk. Expensive; call only for dirty chunks.
+    /// Give a chunk its daylight and leave it to be settled.
+    fn daybreak(&mut self, cx: i32, cy: i32, cz: i32) {
+        let Some(s) = slot_of(cx, cy, cz) else { return };
+        let light = self.daylight(cx, cy, cz);
+        if let Some(c) = self.chunks[s].as_mut() {
+            c.light = light;
+            self.stale[s] = true;
+        }
+    }
+
+    /// Bring up to date all the light a mesh of this chunk reads.
+    pub fn settle_light(&mut self, cx: i32, cy: i32, cz: i32) {
+        for ny in cy - 1..=cy + 1 {
+            for nz in cz - 1..=cz + 1 {
+                for nx in cx - 1..=cx + 1 {
+                    if slot_of(nx, ny, nz).is_some_and(|s| self.stale[s]) {
+                        self.compute_light_chunk(nx, ny, nz);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recompute the light for one chunk: daylight, and the glow of fire and
+    /// lava. Both cross chunk edges, so the neighbouring columns should be here.
     pub fn compute_light_chunk(&mut self, cx: i32, cy: i32, cz: i32) {
         let s = match slot_of(cx, cy, cz) {
-            Some(s) => s,
-            None => return,
+            Some(s) if self.chunks[s].is_some() => s,
+            _ => return,
         };
-        if self.chunks[s].is_none() {
-            return;
+        let light = self.daylight(cx, cy, cz);
+        let glow = self.firelight(cx, cy, cz);
+        if let Some(c) = self.chunks[s].as_mut() {
+            c.light = light;
+            c.glow = glow;
         }
-        let base_y = cy * CHUNK;
+        self.stale[s] = false;
+    }
 
-        // Highest opaque block per column. Scan resident chunks directly with
-        // local indexing instead of a world-space get_block per cell (the old
-        // scan cost dominated chunk generation on slow CPUs). Absent chunks
-        // read as air, exactly as get_block reports them, and an opaque top
-        // below this chunk only means "sky everywhere here" — the MIN case.
-        let mut top = [[i32::MIN; 16]; 16];
-        for lz in 0..16usize {
-            for lx in 0..16usize {
-                let mut t = i32::MIN;
-                'above: for cy2 in (cy + 1..WCY).rev() {
-                    if let Some(s2) = slot_of(cx, cy2, cz) {
-                        if let Some(c2) = &self.chunks[s2] {
-                            for ly in (0..16usize).rev() {
-                                if MATS[c2.blocks[lidx(lx, ly, lz)] as usize].opaque {
-                                    t = cy2 * CHUNK + ly as i32;
-                                    break 'above;
-                                }
-                            }
+    /// Full above the highest opaque block of each column and none below, then
+    /// two passes of spreading into cave mouths and under overhangs. Worked out
+    /// two cells past the chunk, so the spreading leaves no seam.
+    fn daylight(&self, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
+        const APRON: usize = 2;
+        const SIDE: usize = 16 + 2 * APRON;
+        let base = [cx, cy, cz].map(|c| c * CHUNK - APRON as i32);
+        // the nine columns round this one
+        let columns: [[Option<&Chunk>; WCY as usize]; 9] = std::array::from_fn(|i| {
+            std::array::from_fn(|ky| self.chunk(cx + i as i32 % 3 - 1, ky as i32, cz + i as i32 / 3 - 1))
+        });
+        let solid = |x: usize, z: usize, y: i32| -> bool {
+            if y < 0 {
+                return true;
+            }
+            let (gx, gz) = ((x + 16 - APRON) / 16, (z + 16 - APRON) / 16);
+            let (lx, lz) = ((x + 16 - APRON) % 16, (z + 16 - APRON) % 16);
+            match columns[gz * 3 + gx][(y / CHUNK) as usize] {
+                Some(c) => MATS[c.blocks[lidx(lx, (y % CHUNK) as usize, lz)] as usize].opaque,
+                None => true,
+            }
+        };
+        // Each column's highest opaque cell, looked for no lower than this box.
+        // Columns that are not here count as closed: they give no light.
+        let mut top = [i32::MAX; SIDE * SIDE];
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                let (gx, gz) = ((x + 16 - APRON) / 16, (z + 16 - APRON) / 16);
+                if columns[gz * 3 + gx][0].is_some() {
+                    let mut y = self.shade_top(base[0] + x as i32, base[2] + z as i32) - 1;
+                    while y >= base[1] && !solid(x, z, y) {
+                        y -= 1;
+                    }
+                    top[z * SIDE + x] = y;
+                }
+            }
+        }
+        // Open sky throughout, or buried with no daylight near: nothing to spread.
+        let inner = APRON..SIDE - APRON;
+        if inner.clone().all(|z| top[z * SIDE..][inner.clone()].iter().all(|&t| t < cy * CHUNK)) {
+            return vec![15; CHUNK_VOL];
+        }
+        if top.iter().all(|&t| t >= base[1] + SIDE as i32 - 1) {
+            return vec![0; CHUNK_VOL];
+        }
+
+        let at = |x: usize, y: usize, z: usize| (y * SIDE + z) * SIDE + x;
+        let mut light = vec![0u8; SIDE * SIDE * SIDE];
+        let mut open = vec![false; SIDE * SIDE * SIDE];
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                for y in 0..SIDE {
+                    let world = base[1] + y as i32;
+                    if world > top[z * SIDE + x] {
+                        light[at(x, y, z)] = 15;
+                    } else {
+                        open[at(x, y, z)] = world < WORLD_H && !solid(x, z, world);
+                    }
+                }
+            }
+        }
+        let (row, layer) = (SIDE, SIDE * SIDE);
+        for pass in 1..=APRON {
+            let from = light.clone();
+            for y in pass..SIDE - pass {
+                for z in pass..SIDE - pass {
+                    for x in pass..SIDE - pass {
+                        let i = at(x, y, z);
+                        if open[i] {
+                            let beside = [i - 1, i + 1, i - row, i + row, i - layer, i + layer]
+                                .into_iter()
+                                .map(|j| from[j])
+                                .max()
+                                .unwrap_or(0);
+                            light[i] = light[i].max(beside.saturating_sub(1));
                         }
                     }
                 }
-                if t == i32::MIN {
-                    if let Some(c0) = &self.chunks[s] {
-                        for ly in (0..16usize).rev() {
-                            if MATS[c0.blocks[lidx(lx, ly, lz)] as usize].opaque {
-                                t = base_y + ly as i32;
-                                break;
-                            }
-                        }
-                    }
-                }
-                top[lx][lz] = t;
             }
         }
+        let mut out = vec![0u8; CHUNK_VOL];
+        for ly in 0..16 {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    out[lidx(lx, ly, lz)] = light[at(lx + APRON, ly + APRON, lz + APRON)];
+                }
+            }
+        }
+        out
+    }
 
-        // Sky light: full above the highest opaque block, zero at or below it.
-        {
-            let c = self.chunks[s].as_mut().unwrap();
-            for ly in 0..16usize {
-                for lz in 0..16usize {
-                    for lx in 0..16usize {
-                        let y = base_y + ly as i32;
-                        let sky = if y > top[lx][lz] { 15 } else { 0 };
-                        c.light[lidx(lx, ly, lz)] = if sky > 0 { sky } else { 0 };
-                    }
-                }
-            }
-        }
+    /// The glow of every fire and lava near enough to reach into the chunk,
+    /// flooding through whatever lies between.
+    fn firelight(&self, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
+        const R: i32 = 14; // no source reaches further
+        const SIDE: i32 = CHUNK + 2 * R;
+        let at = |p: [i32; 3]| ((p[1] * SIDE + p[2]) * SIDE + p[0]) as usize;
+        // steps from a cell of the box to the chunk inside it
+        let away = |p: [i32; 3]| {
+            let gap = |v: i32| (R - v).max(v - (R + CHUNK - 1)).max(0);
+            gap(p[0]) + gap(p[1]) + gap(p[2])
+        };
+        let near: [Option<&Chunk>; 27] = std::array::from_fn(|i| {
+            let i = i as i32;
+            self.chunk(cx + i % 3 - 1, cy + i / 9 - 1, cz + i / 3 % 3 - 1)
+        });
+        let mut out = vec![0u8; CHUNK_VOL];
 
-        // Glow from fire and lava: bounded relaxation inside this chunk only. Light entering
-        // from a neighbouring chunk arrives through the bleed passes below.
-        // Keeping the search local is what bounds the work — a neighbour's
-        // ungenerated light reads 0, so a world-space flood would re-seed itself
-        // forever. Cells only re-expand on an improvement, so the queue is capped
-        // at 15 entries per cell.
-        let src = self.chunks[s].as_ref().unwrap();
-        let mut best = vec![0u8; CHUNK_VOL];
-        let mut q: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(64);
-        for ly in 0..CHUNK as usize {
-            for lz in 0..CHUNK as usize {
-                for lx in 0..CHUNK as usize {
-                    let id = src.blocks[lidx(lx, ly, lz)];
-                    let e = MATS[id as usize].emissive;
-                    if e > 0 {
-                        best[lidx(lx, ly, lz)] = e;
-                        q.push((lx as u8, ly as u8, lz as u8, e));
-                    }
+        // one queue for each level, brightest first
+        let mut queues: [Vec<[i32; 3]>; 16] = Default::default();
+        let mut lit = false;
+        for (n, c) in near.iter().enumerate() {
+            let Some(c) = c else { continue };
+            let n = n as i32;
+            let corner = [n % 3 - 1, n / 9 - 1, n / 3 % 3 - 1].map(|d| R + d * CHUNK);
+            for &i in &c.emitters {
+                let e = MATS[c.blocks[i as usize] as usize].emissive;
+                let i = i as i32;
+                let p = [corner[0] + i % 16, corner[1] + i / 256, corner[2] + i / 16 % 16];
+                if away(p) < e as i32 {
+                    queues[e as usize].push(p);
+                    lit = true;
                 }
             }
         }
-        let blocks = src.blocks.clone();
-        let mut head = 0;
-        while head < q.len() {
-            let (lx, ly, lz, l) = q[head];
-            head += 1;
-            if l <= 1 {
-                continue;
+        if !lit {
+            return out;
+        }
+        let mut best = vec![0u8; (SIDE * SIDE * SIDE) as usize];
+        for level in (1..16).rev() {
+            for &p in &queues[level] {
+                best[at(p)] = best[at(p)].max(level as u8);
             }
-            for (dx, dy, dz) in NEIGHBORS_LOCAL {
-                let nx = lx as i32 + dx;
-                let ny = ly as i32 + dy;
-                let nz = lz as i32 + dz;
-                if nx < 0 || nx > 15 || ny < 0 || ny > 15 || nz < 0 || nz > 15 {
+        }
+        // Cells outside the loaded world are open air, as `get_block` reads them.
+        let transmits = |p: [i32; 3]| {
+            let [x, y, z] = p.map(|v| (v - R + CHUNK) as usize);
+            match near[(y / 16) * 9 + (z / 16) * 3 + x / 16] {
+                Some(c) => light_transmits(c.blocks[lidx(x % 16, y % 16, z % 16)]),
+                None => cy * CHUNK + (p[1] - R) >= 0,
+            }
+        };
+        for level in (2..16).rev() {
+            while let Some(p) = queues[level].pop() {
+                if best[at(p)] != level as u8 {
                     continue;
                 }
-                let ni = lidx(nx as usize, ny as usize, nz as usize);
-                if !light_transmits(blocks[ni]) {
-                    continue;
-                }
-                let nl = l - 1;
-                if nl > best[ni] {
-                    best[ni] = nl;
-                    q.push((nx as u8, ny as u8, nz as u8, nl));
-                }
-            }
-        }
-        self.chunks[s].as_mut().unwrap().glow = best;
-
-        // A couple of horizontal bleed passes soften cave mouths and overhangs.
-        for _ in 0..2 {
-            let snapshot: Vec<u8> = self.chunks[s].as_ref().unwrap().light.clone();
-            let c = self.chunks[s].as_mut().unwrap();
-            for ly in 0..16usize {
-                for lz in 0..16usize {
-                    for lx in 0..16usize {
-                        let i = lidx(lx, ly, lz);
-                        let id = c.blocks[i];
-                        if MATS[id as usize].opaque {
-                            continue;
-                        }
-                        let mut best = c.light[i];
-                        for (dx, dy, dz) in [
-                            (1i32, 0i32, 0i32),
-                            (-1, 0, 0),
-                            (0, 1, 0),
-                            (0, -1, 0),
-                            (0, 0, 1),
-                            (0, 0, -1),
-                        ] {
-                            let nx = lx as i32 + dx;
-                            let ny = ly as i32 + dy;
-                            let nz = lz as i32 + dz;
-                            if nx < 0 || nx > 15 || ny < 0 || ny > 15 || nz < 0 || nz > 15 {
-                                continue;
-                            }
-                            let j = lidx(nx as usize, ny as usize, nz as usize);
-                            let v = snapshot[j].saturating_sub(1);
-                            if v > best {
-                                best = v;
-                            }
-                        }
-                        c.light[i] = best;
+                let next = level as u8 - 1;
+                for (dx, dy, dz) in NEIGHBORS_LOCAL {
+                    let n = [p[0] + dx, p[1] + dy, p[2] + dz];
+                    // only onward where it can still reach the chunk
+                    if away(n) >= next as i32 || best[at(n)] >= next || !transmits(n) {
+                        continue;
                     }
+                    best[at(n)] = next;
+                    queues[next as usize].push(n);
                 }
             }
         }
+        for ly in 0..16 {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    out[lidx(lx, ly, lz)] = best[at([R + lx as i32, R + ly as i32, R + lz as i32])];
+                }
+            }
+        }
+        out
     }
 }
 
@@ -944,6 +1088,8 @@ pub fn block_default_temp(id: u16) -> i16 {
     match id {
         LAVA => 1300,
         FIRE => 900,
+        // above the boil, so it lives a while before it cools and falls
+        STEAM => 400,
         _ => AMBIENT_K,
     }
 }

@@ -489,5 +489,154 @@ ex.hua_world_free(w);
   ex.hua_free(ptr, n * 4);
 }
 
+// Only the ground round the player is woken each tick, so whatever has a clock
+// of its own must keep itself awake.
+{
+  const lava = [0, 1, 2].map((phase) => {
+    const w = newWorld(12345);
+    ex.hua_world_set_player(w, 100, 100);
+    ex.hua_tick(w, phase); // lava moves every third tick
+    ex.hua_set_block(w, 0, SKY + 10, 0, 16);
+    ex.hua_tick(w, 60);
+    const at = ex.hua_get_block(w, 0, SKY + 10, 0);
+    ex.hua_world_free(w);
+    return at;
+  });
+  ok(`lava let go in mid-air falls, however far the player (${lava})`, lava.every((id) => id !== 16));
+
+  const w = newWorld(12345);
+  ex.hua_world_set_player(w, 100, 100);
+  platform(w, 0, 0, SKY, 2);
+  ex.hua_set_block(w, 0, SKY + 1, 0, 22);
+  ex.hua_tick(w, 400);
+  ok('a seed grows with nobody near', [21, 23, 24].includes(ex.hua_get_block(w, 0, SKY + 1, 0)));
+  ex.hua_set_block(w, 0, SKY, 0, 0);
+  ex.hua_tick(w, 2);
+  ok('grass goes with the ground dug from under it', ex.hua_get_block(w, 0, SKY + 1, 0) === 0);
+  ex.hua_world_free(w);
+}
+
+// Saves: what was in motion stays in motion, and a damaged one changes nothing.
+{
+  const saved = (w) => {
+    const need = ex.hua_save(w, 0, 0);
+    const p = ex.hua_alloc(need);
+    ex.hua_save(w, p, need);
+    const bytes = new Uint8Array(mem(), p, need).slice();
+    ex.hua_free(p, need);
+    return bytes;
+  };
+  const load = (w, bytes) => {
+    const p = ex.hua_alloc(bytes.length);
+    new Uint8Array(mem(), p, bytes.length).set(bytes);
+    const done = ex.hua_load(w, p, bytes.length);
+    ex.hua_free(p, bytes.length);
+    return done;
+  };
+  const a = newWorld(12345);
+  platform(a, 0, 0, SKY);
+  ex.hua_set_block(a, 2, SKY + 1, 0, 17); // fire on bare stone burns out
+  ex.hua_set_block(a, -2, SKY + 6, 0, 4); // sand over the platform falls
+  const b = newWorld(12345);
+  load(b, saved(a));
+  ex.hua_tick(b, 120);
+  ok('a fire saved alight burns out, and sand saved falling lands',
+    ex.hua_get_block(b, 2, SKY + 1, 0) !== 17 && ex.hua_get_block(b, -2, SKY + 1, 0) === 4);
+
+  const good = saved(a);
+  const strange = good.slice();
+  strange[40 + 12] = 200; // the first cell of the first chunk, of no known kind
+  ex.hua_set_block(b, 1, SKY + 2, 1, 14);
+  ok('a save cut short or of unknown matter is refused, and the world left alone',
+    load(b, good.slice(0, -1)) === 0 && load(b, strange) === 0 && ex.hua_get_block(b, 1, SKY + 2, 1) === 14);
+  ex.hua_world_free(a);
+  ex.hua_world_free(b);
+}
+
+// Moving matter carries nothing of what was there before, and none leaves the world.
+{
+  const w = newWorld(12345);
+  platform(w, 0, 0, SKY, 1, 9);
+  ex.hua_set_block(w, 0, SKY + 1, 0, 5);
+  ex.hua_tick(w, 6);
+  let at;
+  for (let x = -9; x <= 9; x++) for (let z = -9; z <= 9; z++) {
+    if (ex.hua_get_block(w, x, SKY + 1, z) === 5) at = [x, z];
+    ex.hua_set_block(w, x, SKY + 1, z, 0);
+  }
+  ex.hua_set_block(w, at[0], SKY + 1, at[1], 5);
+  ex.hua_tick(w, 1);
+  ok('new water where old water lay still moves', ex.hua_get_block(w, at[0], SKY + 1, at[1]) !== 5);
+  ex.hua_world_free(w);
+
+  const we = ex.hua_world_new(5);
+  for (let cz = -1; cz <= 1; cz++) for (let cx = -8; cx <= -7; cx++) ex.hua_ensure_chunk(we, cx, 0, cz);
+  ex.hua_world_set_player(we, -126, 0);
+  for (let x = -128; x <= -122; x++) for (let z = -4; z <= 4; z++) ex.hua_set_block(we, x, SKY, z, 1);
+  for (let z = -1; z <= 1; z++) ex.hua_set_block(we, -128, SKY + 1, z, 5);
+  ex.hua_tick(we, 40);
+  let water = 0;
+  for (let x = -128; x <= -120; x++) for (let z = -5; z <= 5; z++) for (let y = SKY + 1; y < SKY + 4; y++) water += ex.hua_get_block(we, x, y, z) === 5;
+  ok(`water at the edge of the world stays in it (3 -> ${water})`, water === 3);
+  ex.hua_world_free(we);
+}
+
+// Heat leaves lava alike on every side; steam lasts long enough to rise.
+{
+  const w = newWorld(7);
+  const by = ex.hua_height(w, 0, 0) + 8; // open air, near the player
+  for (let x = -3; x <= 3; x++) for (let y = -3; y <= 3; y++) for (let z = -3; z <= 3; z++) ex.hua_set_block(w, x, by + y, z, 1);
+  ex.hua_set_block(w, 0, by, 0, 16);
+  ex.hua_world_set_player(w, 0, 0);
+  ex.hua_tick(w, 40);
+  const beside = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]].map(([x, y, z]) => ex.hua_get_temp(w, x, by + y, z));
+  ok(`lava warms every side alike (${beside})`, Math.min(...beside) > 400 && Math.max(...beside) - Math.min(...beside) <= 4);
+  ex.hua_world_free(w);
+
+  const ws = newWorld(12345);
+  platform(ws, 0, 0, SKY);
+  ex.hua_set_block(ws, 0, SKY + 1, 0, 18);
+  ex.hua_tick(ws, 8);
+  let high = 0;
+  for (let y = SKY + 1; y < 96; y++) for (let x = -9; x <= 9; x++) for (let z = -9; z <= 9; z++) if (ex.hua_get_block(ws, x, y, z) === 18) high = y - SKY;
+  ok(`steam is still steam after 8 ticks, and has risen (${high} up)`, high > 2);
+  ex.hua_world_free(ws);
+}
+
+// Light does not stop at the edge of a chunk (x = 16 here).
+{
+  const light = (w, x) => {
+    ex.hua_relight(w, x >> 4, (SKY + 1) >> 4, 0);
+    return ex.hua_get_light(w, x, SKY + 1, 4);
+  };
+  const roofed = (to) => {
+    const w = newWorld(12345);
+    for (let x = -4; x <= to; x++) for (let z = -4; z <= 12; z++) { ex.hua_set_block(w, x, SKY, z, 1); ex.hua_set_block(w, x, SKY + 4, z, 1); }
+    return w;
+  };
+  const dark = roofed(28);
+  ex.hua_set_block(dark, 15, SKY + 1, 4, 16);
+  const [west, east] = [-1, 1].map((side) => [1, 2, 3, 4, 5].map((d) => light(dark, 15 + side * d)));
+  ok(`lava lights both sides of a chunk edge alike (${west} | ${east})`, String(west) === String(east) && east[4] > 0);
+  const porch = roofed(15);
+  const under = [light(porch, 15), light(porch, 14)];
+  ok(`daylight spills in from the next chunk (${under})`, String(under) === '14,13');
+  ex.hua_world_free(dark);
+  ex.hua_world_free(porch);
+}
+
+// The hand: bedrock holds, and nothing is set beyond the world.
+{
+  const w = newWorld(12345);
+  const p = ex.hua_player_new(w);
+  for (let y = 1; y <= 3; y++) ex.hua_set_block(w, 0, y, 0, 0); // a shaft to the floor of the world
+  ex.hua_player_set(p, 0.5, 1, 0.5, 0, -1.5, 0);
+  ok('bedrock cannot be dug', ex.hua_player_dig(p, w) === 0 && ex.hua_get_block(w, 0, 0, 0) === 20);
+  ex.hua_set_block(w, 0, 95, 0, 1); // the highest cell there is
+  ex.hua_player_set(p, 0.5, 97, 0.5, 0, -1.5, 1);
+  ok('nothing is set above the top of the world', ex.hua_player_aim(p, w) !== 0 && ex.hua_player_place(p, w, 8) === 0);
+  ex.hua_world_free(w);
+}
+
 console.log(fail === 0 ? '\nKERNEL OK' : `\n${fail} FAILURES`);
 process.exit(fail === 0 ? 0 : 1);

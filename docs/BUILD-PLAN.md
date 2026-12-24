@@ -368,3 +368,5 @@ Performance, round three:
   probes discarded as unable to bite (ICE bypass — no ice near this seed's spawn;
   `process_liquid` pin — overwritten by `step()`'s hot-set pin): recorded in D21.
   Kernel-smoke 89/89 (scroll-export checks); golden untouched at `d7181c2d705d9161`.
+- Gates: `npm run gate` (now incl. replay) all pass locally; CI run `51624692332` for
+  this commit **green**, both jobs.

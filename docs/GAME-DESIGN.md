@@ -44,8 +44,9 @@ No rung may be skipped; a rung is not "done" until its gate passes.
 | **H7 — Life** | Plant growth under light + water + soil; spread. | A seed planted in the right conditions grows; in the wrong ones it does not. |
 | **H8 — Persistence** | Save/load (seed + chunk deltas) to IndexedDB; player state. | P5 passes. |
 | **H9 — Polish** | Particles, procedural audio, mobile touch controls, menus, settings. | Playable on a phone-sized viewport; a first-time player can start without instructions. |
+| **H10 — Sparse saves** | A save stores only the cells that differ from the land the seed grows; the dense record remains as fallback and for backward compatibility. | A built-upon world (~50 touched chunks) saves in kilobytes through IndexedDB and reads back whole after a reload. Measured: 2,390 bytes where dense wrote 402,036. |
 
-**H0–H4 are Day 1. H5–H7 are Day 2. H8–H9 are Day 3.** See [`BUILD-PLAN.md`](BUILD-PLAN.md).
+**H0–H4 are Day 1. H5–H7 are Day 2. H8–H9 are Day 3. H10 followed when the save audit demanded it.** See [`BUILD-PLAN.md`](BUILD-PLAN.md).
 
 ## 3. The first five minutes (onboarding, no tutorial popup)
 

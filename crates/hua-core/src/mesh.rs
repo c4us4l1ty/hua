@@ -503,6 +503,33 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                     } else {
                         buf.cut_tris(first, &[0, 1, 2, 0, 2, 3]);
                     }
+                    if kind == FLAME {
+                        // Two fixed crossed planes beside the billboard, so the
+                        // tongue has extent from the side as well (their normals
+                        // tell the vertex shader to leave the corners be).
+                        for (plane, normal) in [
+                            ([[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [1.0, 1.0, 0.5], [0.0, 1.0, 0.5]], [1.0, 0.0, 0.0]),
+                            ([[0.5, 0.0, 0.0], [0.5, 0.0, 1.0], [0.5, 1.0, 1.0], [0.5, 1.0, 0.0]], [0.0, 0.0, 1.0]),
+                        ] {
+                            let first = solid.count();
+                            for (k, c) in plane.iter().enumerate() {
+                                solid.push(&Vertex {
+                                    pos: [lx as f32 + c[0], ly as f32 + c[1], lz as f32 + c[2]],
+                                    kind,
+                                    corner: k as u8,
+                                    variant,
+                                    normal,
+                                    mat: id as u8,
+                                    sky: lum(sky),
+                                    ao: 255,
+                                    glow: lum(glow.max(m.emissive)),
+                                    alpha: 255,
+                                    sun,
+                                });
+                            }
+                            solid.cut_tris(first, &[0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]);
+                        }
+                    }
                     continue;
                 }
 

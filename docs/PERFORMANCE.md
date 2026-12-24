@@ -50,10 +50,13 @@ an expression in a register.
    `mediump`.
 10. **Greedy meshing (reserve).** If per-face meshing misses the budget, merge coplanar same-material
     faces. This is the pre-decided lever.
-11. **Quality governor.** Q0–Q9: view distance, resolution and grass fall together; Q6+ drops
-    the far forests and Q8–Q9 (the potato floor) also draw the far land flat, with no texture
-    reads. Touch devices start at Q5, devices on the baseline GPUs at Q4 (Q6 if touch). The
-    governor checks every second and drops two levels at a time below ~29 fps.
+11. **Quality governor.** Q0–Q9: view distance, resolution and grass fall together; the far
+    forest's share thins at Q3–Q5 (0.75 / 0.6 / 0.5 of each tile's trees, shuffled at build so a
+    tile's prefix thins evenly — at the cost of one draw call per tile instead of merged runs);
+    Q6+ drops the far forests beyond the walkable world and draws the far land flat, with no
+    texture reads (Q8–Q9, the potato floor, go further on pixels). Touch devices start at Q5,
+    devices on the baseline GPUs at Q4 (Q6 if touch). The governor checks every second and
+    drops two levels at a time below ~29 fps. The `?fps` overlay also shows draws and triangles.
 12. **Pixel budget.** Each level caps the drawing buffer (2.1 MP at Q0 down to 0.35 MP at Q9, and
     DPR 1.5 → 0.5); the browser scales the image up. Taken from
     [`odderon`](REFERENCE.md), which found frame cost nearly linear in pixels. On the baseline
@@ -142,5 +145,43 @@ trees.
 First device report, 2026-12-22: **20 fps on a potato device** (chip and settled quality level
 not reported). In response: multisampling off on the baseline GPUs, a Q8–Q9 potato floor with a
 flat far field, lower starting levels on those chips, and a governor that drops two levels a
-second below ~29 fps. **Whether that device now holds a playable rate is unmeasured** — the
-`?fps` overlay line (fps, GPU ms, drawing size, Q level) is the evidence needed.
+second below ~29 fps.
+
+Second batch (same report, pre-measurement): far-forest density at Q3–Q5, flat far land from
+Q6, the sky's sun disc and glow without `acos`/`pow`, water's fresnel/glitter without `pow`,
+and the terrain's secondary grain and ore fetches skipped beyond ~48 blocks. Same
+SwiftShader protocol as above (844×390, fixed seed and poses, manual renders, best of 3×5):
+
+| Pose / settings | Before | After |
+| --- | --- | --- |
+| Spawn, Q5 settings (forest full → 0.5) | 428 ms, 167 draws | 341 ms, 348 draws, 96k tris |
+| Spawn, Q7 settings (flat far added) | 205 ms | 183 ms, 59k tris |
+| Spawn, Q9 settings | 213 ms | 178 ms, 56k tris |
+| Overlook, Q5 settings (forest full → 0.5) | 362 ms, 191 draws | 303 ms, 377 draws, 118k tris |
+| Overlook, Q7 settings (flat far added) | 161 ms | 133 ms, 67k tris |
+| Overlook, Q9 settings | 127 ms | 131 ms, 65k tris |
+
+So 10–20% on this rasterizer where the changed stages dominate, within noise where they do not;
+the doubled draw calls at Q3–Q5 are the concern on a real CPU, and only the device arbitrates.
+
+Third batch: solid terrain drawn without its grain fetch at Q8–Q9 (`flatTerrain`). Measured
+neutral here (spawn 178.5 → 180.7 ms, overlook 143.5 → 143.9 ms, same build toggled), so it is
+kept only where the baseline (§0) is explicitly bandwidth-bound; the device arbitrates that too.
+`?q=N` pins a quality level and stops the governor, for measuring one level at a time.
+
+Save size and cost, measured for the H10 rung: a developed world built in the browser (platform,
+pillar, dug hole, a fire burnt out, 49 scattered blocks, 120 ticks) saved at 2,390 bytes across
+49 sparse records where dense wrote 402,036, and after an IndexedDB round-trip and a page reload
+every built thing read back. Kernel probe at 810 modified chunks: 14,004 bytes against 6,645,280
+dense, world hash equal after load; the first save took 190 ms regenerating pristine chunks, the
+next 8 ms diffing against the cache. The cache clears on load, when the seed changes.
+
+Device report after the floor landed: still ~20-23 fps. Causes found and fixed: budget Adreno
+6xx (610-629) was not recognised as a baseline chip, so multisampling stayed on (detection
+widened, corpus in `tools/gpu-smoke.mjs`); and the ladder grew Q10 below the floor — grass off,
+0.4 DPR, 0.25 far scale — for the governor to reach when Q9 still misses budget. The `?fps`
+overlay now prints the GPU renderer name, so the next device report names its chip. Whether
+that closes the gap is the re-measurement still owed.
+
+**Whether the potato now holds a playable rate is still unmeasured** — the `?fps` overlay line
+(fps, GPU ms, drawing size, chunks, draws, tris, Q level) from that device is the evidence needed.

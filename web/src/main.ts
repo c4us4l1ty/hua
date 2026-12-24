@@ -140,14 +140,16 @@ async function main(): Promise<void> {
   }
 
   const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-  // The baseline chips (PERFORMANCE §0): Intel HD/UHD, Mali-G51-class, Adreno 5xx and
+  // The baseline chips (PERFORMANCE §0): Intel HD/UHD, Mali-G51-class, Adreno 5xx and budget 6xx, and
   // software rasterizers, recognised by renderer name. On them multisampling costs
   // about 30% of a frame (measured) and buys little at the resolutions they run, so
   // the context is made without it; `?potato` forces the same path for testing.
   const params = new URLSearchParams(location.search);
   const gpuName = probeRendererName();
-  const potatoGpu = params.has('potato')
-    || /SwiftShader|Mali|PowerVR|Adreno\s*(?:\(TM\)\s*)?[1-5]\d\d|Intel\([^)]*\)\s*(HD|UHD)/i.test(gpuName);
+  // Adreno's budget 6xx (610-629) belongs with the 5xx: narrowed to 5xx only, a
+  // 619-class chip passed as strong, kept MSAA, and reported 20 fps at the floor.
+  const POTATO_GPU_RE = /SwiftShader|Mali|PowerVR|Adreno\s*(?:\(TM\)\s*)?(?:[1-5]\d\d|6[0-2]\d)|Intel(?:\(R\))?\s+(?:HD|UHD)/i;
+  const potatoGpu = params.has('potato') || POTATO_GPU_RE.test(gpuName);
   const renderer = new Renderer(canvas, kernel, { antialias: !potatoGpu });
   const ui = new UI();
   const book = new Book($('book-list'), $('book-count'));
@@ -173,6 +175,7 @@ async function main(): Promise<void> {
   };
 
   const enterGame = (): void => {
+    entered = true;
     overlay.classList.add('hidden');
     canvas.focus({ preventScroll: true });
     sfx.init();
@@ -197,26 +200,34 @@ async function main(): Promise<void> {
 
   // Quality levels, best first. Desktop starts at 0; touch devices start low
   // (Q5: view distance 3, DPR 1) and may climb to Q2 only with real headroom.
-  // Q6-Q7 drop the far forests; Q8-Q9 are the potato floor (view distance 2,
-  // a third of a megapixel, and the far land drawn flat) if even that is not enough.
+  // `forest` is the far forest's share; from Q6 it is gone beyond the walkable
+  // world and the far land is drawn flat. Q8-Q9 are the potato floor (view
+  // distance 2, a third of a megapixel) if even that is not enough.
   // Beyond the view distance the far land stands in, so lowering it costs little.
   // `mp` caps the drawing buffer in megapixels, which matters on large screens.
   const Q_LEVELS = [
-    { rd: 5, dpr: 1.5, mp: 2.1, grass: 48, blades: 6, forest: true },
-    { rd: 4, dpr: 1.5, mp: 1.8, grass: 44, blades: 6, forest: true },
-    { rd: 4, dpr: 1.25, mp: 1.5, grass: 36, blades: 5, forest: true },
-    { rd: 3, dpr: 1.25, mp: 1.3, grass: 32, blades: 5, forest: true },
-    { rd: 3, dpr: 1.1, mp: 1.1, grass: 28, blades: 5, forest: true },
-    { rd: 3, dpr: 1, mp: 0.9, grass: 24, blades: 4, forest: true },
-    { rd: 2, dpr: 1, mp: 0.75, grass: 18, blades: 4, forest: false },
-    { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: false },
-    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: false, flatFar: true },
-    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: false, flatFar: true },
+    { rd: 5, dpr: 1.5, mp: 2.1, grass: 48, blades: 6, forest: 1 },
+    { rd: 4, dpr: 1.5, mp: 1.8, grass: 44, blades: 6, forest: 1 },
+    { rd: 4, dpr: 1.25, mp: 1.5, grass: 36, blades: 5, forest: 1 },
+    { rd: 3, dpr: 1.25, mp: 1.3, grass: 32, blades: 5, forest: 0.75 },
+    { rd: 3, dpr: 1.1, mp: 1.1, grass: 28, blades: 5, forest: 0.6 },
+    { rd: 3, dpr: 1, mp: 0.9, grass: 24, blades: 4, forest: 0.5 },
+    { rd: 2, dpr: 1, mp: 0.75, grass: 18, blades: 4, forest: 0, flatFar: true },
+    { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: 0, flatFar: true },
+    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: 0, flatFar: true, flatTerrain: true },
+    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: 0, flatFar: true, flatTerrain: true },
+    // The basement below the floor (Q10): no grass at all. Reached only when Q9
+    // still misses the frame budget; the governor finds it on its own.
+    { rd: 2, dpr: 0.4, mp: 0.25, grass: 0, blades: 0, forest: 0, flatFar: true, flatTerrain: true },
   ];
   let qLevel = coarsePointer ? 5 : 0;
   let qBest = coarsePointer ? 2 : 0;
   if (potatoGpu && coarsePointer) { qLevel = 6; qBest = 4; }
   else if (potatoGpu) { qLevel = 4; qBest = 2; }
+  // `?q=N` pins a level (and stops the governor): for measuring one level at a time.
+  const qRaw = Number.parseInt(params.get('q') ?? '', 10);
+  const pinnedQ = Number.isFinite(qRaw) ? Math.min(Q_LEVELS.length - 1, Math.max(0, qRaw)) : -1;
+  if (pinnedQ >= 0) { qLevel = pinnedQ; qBest = pinnedQ; }
   let climbedAt = -Infinity;
   let renderDist = Q_LEVELS[qLevel].rd;
   let detail = { renderDist, ...Q_LEVELS[qLevel] };
@@ -233,13 +244,19 @@ async function main(): Promise<void> {
   let goodChecks = 0;
   const SIM_DT = coarsePointer ? 1 / 10 : 1 / 12;
   let simAcc = 0;
-  let tod = 0.32; // morning
+  let entered = false;
+  let tod = 0.32; // morning; held there until the valley is entered, so night
+  // never falls on the title screen (a device report: near-black title view)
   let last = performance.now();
   let fps = 0;
   let frames = 0;
   let fpsT = last;
   let highlight: RayHit | null = null;
   let simTicks = 0;
+  // Periodic autosave (120 s, only when the world changed since the last save):
+  // the hidden-tab and unload saves cover the common exits; this covers a crash.
+  let dirtySinceSave = false;
+  let lastSaveAt = performance.now();
   let simBroken = false;
   let lastError = '';
   let debugAt = 0;
@@ -247,12 +264,14 @@ async function main(): Promise<void> {
   const doBreak = () => {
     const at = player.dig();
     if (!at) return;
+    dirtySinceSave = true;
     particles.breakBurst(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.breakBlock(at.id);
   };
   const doPlace = () => {
     const at = player.place(ui.selectedBlock());
     if (!at) return;
+    dirtySinceSave = true;
     particles.placePuff(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.placeBlock(at.id);
   };
@@ -298,9 +317,12 @@ async function main(): Promise<void> {
       ui.toast('Not saving: storage is unavailable, or your old world did not open. Reload to try again.');
       return;
     }
+    lastSaveAt = performance.now();
     const data = kernel.save();
-    saveWorld(data).then((kept) =>
-      ui.toast(kept ? `Saved ${(data.length / 1024).toFixed(0)} KB` : 'Could not save: the browser refused it.'));
+    saveWorld(data).then((kept) => {
+      if (kept) dirtySinceSave = false;
+      ui.toast(kept ? `Saved ${(data.length / 1024).toFixed(0)} KB` : 'Could not save: the browser refused it.');
+    });
   };
 
   const gpuText = (): string => {
@@ -312,6 +334,7 @@ async function main(): Promise<void> {
   /** Inscribe new kinds of change, and let each one leave a puff of its matter. */
   const witness = (): void => {
     const events = kernel.takeEvents();
+    if (events.length > 0) dirtySinceSave = true;
     for (let i = 0; i < events.length; i += 6) {
       const [x, y, z, from, to, cause] = events.subarray(i, i + 6);
       if (book.witness(from, to, cause)) {
@@ -362,7 +385,7 @@ async function main(): Promise<void> {
           kernel.tick(1);
           simTicks++;
           simAcc -= SIM_DT;
-          tod = (tod + SIM_DT / DAY_SECONDS) % 1;
+          if (entered) tod = (tod + SIM_DT / DAY_SECONDS) % 1;
         }
         witness();
       } catch (err) {
@@ -405,7 +428,15 @@ async function main(): Promise<void> {
     // instead of oscillating.
     // `dt`, not `rawDt`: one long gap (a hidden tab) is not a slow device.
     emaDt = emaDt * 0.95 + dt * 0.05;
-    if (now >= qualityCheckAt) {
+
+    if (canSave && dirtySinceSave && now - lastSaveAt >= 120000) {
+      lastSaveAt = now;
+      try {
+        void saveWorld(kernel.save()).then((kept) => { if (kept) dirtySinceSave = false; });
+      } catch { dirtySinceSave = true; }
+    }
+
+    if (pinnedQ < 0 && now >= qualityCheckAt) {
       qualityCheckAt = now + 1000;
       const down = emaDt > 0.034 ? 2 : emaDt > 0.023 ? 1 : 0;
       if (down && qLevel < Q_LEVELS.length - 1) {
@@ -438,12 +469,13 @@ async function main(): Promise<void> {
       }
       ui.setDebug(
         `${fps.toFixed(0)} fps  |  gpu ${gpuText()}  |  ${canvas.width}x${canvas.height}\n` +
-        `${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws\n` +
+        `${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws  |  ${Math.round(renderer.triangles / 1000)}k tris\n` +
         `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +
         `  |  tick ${simTicks}${simBroken ? ' (sim halted)' : ''}\n` +
         `${player.fly ? 'FLY' : player.onGround ? 'ground' : 'air'}  |  ` +
         `${input.locked ? 'mouse-lock' : 'drag-look'}  |  Q${qLevel} rd${renderDist}  |  ` +
-        `look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}${lastError ? `\n${lastError}` : ''}`,
+        `look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}${lastError ? `\n${lastError}` : ''}` +
+        `\n${gpuName.slice(0, 44)}`,
       );
     }
   };
@@ -452,7 +484,10 @@ async function main(): Promise<void> {
   window.addEventListener('beforeunload', () => doSave());
   // Phones often drop a hidden tab without ever firing `beforeunload`.
   document.addEventListener('visibilitychange', () => {
-    if (canSave && document.visibilityState === 'hidden') void saveWorld(kernel.save());
+    if (canSave && document.visibilityState === 'hidden') {
+      lastSaveAt = performance.now();
+      void saveWorld(kernel.save()).then((kept) => { if (kept) dirtySinceSave = false; });
+    }
   });
 }
 

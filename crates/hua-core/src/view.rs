@@ -53,8 +53,10 @@ pub struct Detail {
     pub reach: i32,
     /// Grass is drawn this many blocks out.
     pub grass: f64,
-    /// Whether the forests beyond the walkable world are drawn.
-    pub forest: bool,
+    /// How much of the far forest is drawn, 0..1, per tile outside the walkable
+    /// world (tiles over unmeshed columns always draw in full). 0 is the floor:
+    /// only those column tiles keep their trees; 1 draws every tree.
+    pub forest: f64,
 }
 
 pub struct View {
@@ -285,18 +287,46 @@ impl View {
             f.extend([a.first, b.first + b.count - a.first]);
             f[counts + 1] += 1;
         });
-        if !detail.forest {
+        if detail.forest >= 1.0 {
+            // Every tree, merged into runs along the buffer.
+            runs(&shown, |i, j| {
+                let (a, b) = (&self.tiles[i], &self.tiles[j]);
+                let trees = b.first_tree + b.trees - a.first_tree;
+                if trees > 0 {
+                    f.extend([i as u32, trees]);
+                    f[counts + 2] += 1;
+                }
+            });
+        } else if detail.forest <= 0.0 {
             // At the lowest quality only the walkable world keeps its trees.
             shown.iter_mut().zip(&self.tiles).for_each(|(s, t)| *s &= t.column.is_some());
-        }
-        runs(&shown, |i, j| {
-            let (a, b) = (&self.tiles[i], &self.tiles[j]);
-            let trees = b.first_tree + b.trees - a.first_tree;
-            if trees > 0 {
-                f.extend([i as u32, trees]);
-                f[counts + 2] += 1;
+            runs(&shown, |i, j| {
+                let (a, b) = (&self.tiles[i], &self.tiles[j]);
+                let trees = b.first_tree + b.trees - a.first_tree;
+                if trees > 0 {
+                    f.extend([i as u32, trees]);
+                    f[counts + 2] += 1;
+                }
+            });
+        } else {
+            // Part of the forest: a share of each tile's trees (their order in
+            // the buffer is shuffled at build, so a prefix thins evenly).
+            for (i, &on) in shown.iter().enumerate() {
+                let t = &self.tiles[i];
+                if !on || t.trees == 0 {
+                    continue;
+                }
+                let n = if t.column.is_some() || detail.forest >= 1.0 {
+                    t.trees
+                } else {
+                    ((t.trees as f64 * detail.forest).ceil() as u32).min(t.trees)
+                };
+                if n > 0 {
+                    f.extend([i as u32, n]);
+                    f[counts + 2] += 1;
+                }
             }
-        });
+        }
         self.shown = shown;
         self.frame = f;
     }

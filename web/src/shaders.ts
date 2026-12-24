@@ -106,8 +106,18 @@ void main() {
     p += jitter + u_right * off.x + u_up * off.y;
   } else if (kind == 4) {
     float flick = sin(u_time * 9.0 + float(variant)) * 0.6 + sin(u_time * 14.0 + float(variant) * 3.0) * 0.4;
-    p += u_right * ((uv.x - 0.5) * 1.3 + 0.08 * flick * uv.y)
-       + vec3(0.0, (uv.y - 0.36) * 1.65 * (1.0 + 0.12 * flick), 0.0);
+    if (a_normal.x > 0.5 || a_normal.z > 0.5) {
+      // one of the fixed crossed planes: p already holds the corner; keep it
+      // nested inside the billboard's silhouette so it never shards past it
+      p.x = floor(p.x) + 0.5 + (p.x - floor(p.x) - 0.5) * 0.78;
+      p.z = floor(p.z) + 0.5 + (p.z - floor(p.z) - 0.5) * 0.78;
+      p.y = floor(p.y) + uv.y * 1.28 * (1.0 + 0.12 * flick);
+      p.x += 0.05 * flick * uv.y;
+      p.z += 0.04 * flick * uv.y;
+    } else {
+      p += u_right * ((uv.x - 0.5) * 1.3 + 0.08 * flick * uv.y)
+         + vec3(0.0, (uv.y - 0.36) * 1.65 * (1.0 + 0.12 * flick), 0.0);
+    }
   } else if (kind == 8) {
     vec2 off = (uv - 0.5) * 1.8;
     p += u_right * off.x + u_up * off.y;
@@ -146,7 +156,7 @@ void main() {
     // Turf is grass where level and earth or rock where the land is steep.
     if (m == 3) side = kind == 9 ? u_albedo[2] : mix(u_albedo[2], u_albedo[1], 0.75);
     float direct = max(dot(n, u_sun), 0.0);
-    light = u_sunColor * direct * lit + ambient(n.y) * (0.3 + 0.7 * sky) * (0.4 + 0.6 * ao) + warm;
+    light = u_sunColor * direct * lit + ambient(n.y) * (0.38 + 0.62 * sky) * (0.45 + 0.55 * ao) + warm;
     if (m == 16) light = vec3(1.35);
   }
 
@@ -196,6 +206,7 @@ out vec4 outColor;
 // skipped early.
 export const SURFACE_FS = `${TERRAIN_IN}
 uniform sampler2D u_ripple;
+uniform float u_flat;
 uniform highp vec3 u_cam;
 uniform highp vec3 u_sun;
 uniform highp vec3 u_sunColor;
@@ -218,17 +229,32 @@ void main() {
     highp vec3 n = normalize(vec3(a.x + b.x - 1.0, 5.0, a.y + b.y - 1.0));
     highp vec3 view = normalize(u_cam - v_world);
     highp vec3 ray = reflect(-view, n);
-    float fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, view), 0.0), 4.0);
+    float fr = 1.0 - max(dot(n, view), 0.0);
+    fr *= fr; fr *= fr; // fresnel's fourth power, without pow
+    float fres = 0.04 + 0.96 * fr;
     vec3 mirror = mix(u_horizon, u_zenith, smoothstep(0.0, 0.45, ray.y));
     vec3 c = mix(v_top, mirror * 0.92, fres);
-    c += u_sunColor * pow(max(dot(ray, u_sun), 0.0), 220.0) * v_side.x * 1.4;
+    float gl2 = max(dot(ray, u_sun), 0.0);
+    gl2 *= gl2; float gl4 = gl2 * gl2; float gl8 = gl4 * gl4; float gl16 = gl8 * gl8;
+    float gl32 = gl16 * gl16; float gl64 = gl32 * gl32;
+    c += u_sunColor * (gl64 * gl64 * gl32 * gl16 * gl8) * v_side.x * 1.4; // ^220 by squares
     outColor = vec4(c * v_add.a + v_add.rgb, mix(0.72, 0.96, fres));
+    return;
+  }
+
+  if (u_flat > 0.5 && k == 0) {
+    // potato floor: vertex colour only — the grain is sub-visible at these sizes
+    float steep = 1.0 - smoothstep(0.5, 0.68, v_normal.y);
+    outColor = vec4(mix(v_top, v_side, steep) + v_add.rgb + dither(), 1.0);
     return;
   }
 
   mediump vec3 an = abs(v_normal);
   highp vec2 st = an.y > 0.55 ? v_world.xz : (an.x > an.z ? v_world.zy : v_world.xy);
   vec4 grain = texture(u_grain, st / 16.0);
+  // Beyond ~48 blocks the fine secondary fetches below are under the haze;
+  // skipping them there is the distance gate (their features are sub-visible).
+  float dist2 = dot(u_cam - v_world, u_cam - v_world);
   if (k == 5) {
     outColor = vec4(v_top * v_add.a + v_add.rgb, 0.8);
     return;
@@ -246,7 +272,7 @@ void main() {
   // Which grain suits the matter: 0 turf and soil, 1 rock, 2 wood, 3 fine, 4 pebbles.
   int which = m == 6 || m == 11 ? 2 : (m == 4 || m == 26 || m == 25 || m == 15 || m == 14) ? 3
     : (m == 1 || m == 8 || m == 9 || m == 10 || m == 20) ? 1 : (m == 12 || m == 19) ? 4 : 0;
-  if (which == 1 && an.y > 0.55) grain.g = mix(grain.r, texture(u_grain, st / 43.0).r, 0.6);
+  if (which == 1 && an.y > 0.55 && dist2 < 2304.0) grain.g = mix(grain.r, texture(u_grain, st / 43.0).r, 0.6);
   float g = which == 1 ? grain.g : which == 2 ? grain.b : which == 4 ? grain.a : grain.r;
   float flat_ = which == 2 ? 0.12 + 1.76 * g : which == 0 ? 0.71 + 0.58 * g
     : which == 3 ? 0.84 + 0.32 * g : which == 4 ? 0.36 + 1.2 * g : 0.42 + 1.16 * g;
@@ -260,7 +286,7 @@ void main() {
     col *= mix(vec3(1.0), vec3(0.66, 0.9, 0.46), smoothstep(0.42, 0.62, texture(u_grain, st / 29.0).r));
   }
 
-  if (m == 8 || m == 9 || m == 10) {
+  if ((m == 8 || m == 9 || m == 10) && dist2 < 2304.0) {
     // seams of ore in the rock
     float vein = smoothstep(0.58, 0.68, texture(u_grain, st / 5.0).r);
     vec3 ore = m == 8 ? vec3(0.12) : m == 9 ? vec3(1.5, 0.82, 0.55) : vec3(2.0, 1.55, 0.35);
@@ -308,6 +334,8 @@ void main() {
     float heat = clamp(s.r * 1.25 - v_uv.y * 0.55, 0.0, 1.0);
     col = mix(vec3(0.75, 0.12, 0.02), vec3(1.0, 0.56, 0.08), smoothstep(0.1, 0.5, heat));
     col = mix(col, vec3(1.0, 0.93, 0.62), smoothstep(0.5, 0.9, heat)) * v_top;
+    // a hotter core at the centre of the tongue, so the card reads as volume
+    col *= 0.82 + 0.4 * (1.0 - abs(v_uv.x - 0.5) * 2.0) * (1.0 - v_uv.y);
   } else {
     col = v_top * (0.45 + 1.05 * s.r);
   }
@@ -340,15 +368,17 @@ void main() {
   // one tuft in four is a full tussock, its blades fanned from one foot
   bool clump = fract(a_tuft.x * 0.381) < 0.26;
   root.xz += vec2(cos(turn), sin(turn)) * sqrt(h2) * (clump ? 0.16 : 0.48);
-  float tall = kind == 1 ? 0.86 : kind == 2 ? 0.42 : kind == 3 ? 0.56 : 0.4;
+  float tall = kind == 1 ? 0.78 : kind == 2 ? 0.40 : kind == 3 ? 0.50 : 0.36;
+  float camXZ = distance(root.xz, u_cam.xz);
   float height = tall * (clump ? 0.75 + 0.5 * h3 : 0.45 + h3 * 0.5)
-    * (1.0 - smoothstep(u_reach * 0.6, u_reach, distance(root.xz, u_cam.xz)));
+    * (1.0 - smoothstep(u_reach * 0.6, u_reach, camXZ))
+    * smoothstep(0.45, 1.7, camXZ); // no tuft swallows the camera standing in it
   float lean = clump ? a_tuft.x * 0.0246 + float(blade) * 2.39996 : h4 * 6.2831853;
   float bend = (kind == 2 ? 0.85 : clump ? 0.35 + 0.75 * h2 : 0.35 + 0.5 * h2) * height;
   float sway = (sin(u_time * 1.7 + root.x * 0.6 + root.z * 0.45 + h2 * 2.0) + 0.5 * sin(u_time * 3.1 + root.z)) * 0.06 * height;
   vec3 tip = root + vec3(cos(lean) * bend + sway, height, sin(lean) * bend + sway * 0.6);
   vec3 to = u_cam - root;
-  vec3 side = normalize(vec3(to.z, 0.001, -to.x)) * (kind == 2 ? 0.085 : clump ? 0.07 : 0.04) * (0.7 + h3 * 0.6) * u_wide * step(0.001, height);
+  vec3 side = normalize(vec3(to.z, 0.001, -to.x)) * (kind == 2 ? 0.10 : clump ? 0.082 : 0.052) * (0.7 + h3 * 0.6) * u_wide * step(0.001, height);
   vec3 p = c == 2 ? tip : root + (c == 0 ? -side : side) - vec3(0.0, 0.06, 0.0);
 
   float up = c == 2 ? 1.0 : 0.0;
@@ -359,7 +389,7 @@ void main() {
   float lit = sunlit(a_sun) * smoothstep(0.05, 0.55, sky);
   float through = max(dot(-normalize(to), u_sun), 0.0);
   vec3 light = u_sunColor * lit * (0.3 + up * (0.55 + through * through * 0.9))
-    + ambient(up) * (0.3 + 0.7 * sky) * (0.7 + 0.3 * up)
+    + ambient(up) * (0.38 + 0.62 * sky) * (0.7 + 0.3 * up)
     + vec3(1.6, 0.8, 0.3) * glow * glow * (0.35 + 0.9 * u_night);
   // grass is never far off: the near part of the haze is enough
   float air = (1.0 - exp(-max(length(to) - 18.0, 0.0) / 100.0)) * 0.84;
@@ -488,7 +518,7 @@ void main() {
     // boughs jut out and draw in again towards the next tier, unevenly by side
     float m = fract(y * v_tree.x + rag * 4.0 + (x < 0.0 ? 0.45 : 0.0));
     half_ = (1.0 - y) * (1.06 - 0.49 * mix(0.5, m, v_tree.y));
-    tone = 1.0 + (0.22 - 0.44 * m) * v_tree.y;
+    tone = 1.0 + (0.13 - 0.26 * m) * v_tree.y;
     if (y < 0.07) half_ = 0.1;
   } else {
     float d = (y - 0.64) / 0.4;
@@ -498,7 +528,10 @@ void main() {
   }
   float edge = (half_ - abs(x)) * v_tree.z + 0.5;
   if (edge <= 0.0) discard;
-  outColor = vec4(v_col * tone + v_add + dither(), min(edge, 1.0));
+  vec3 colr = v_col * tone + v_add;
+  // a crown only a pixel or two across is mostly air: soften it into the haze
+  colr = mix(colr, v_add, (1.0 - smoothstep(0.6, 2.2, v_tree.z)) * 0.45);
+  outColor = vec4(colr + dither(), min(edge, 1.0));
 }`;
 
 export const SCREEN_VS = `${HEAD}
@@ -532,8 +565,10 @@ void main() {
 
   // the same warmth towards the sun that the haze has, so far ridges melt into it
   float s = max(dot(dir, u_sun), 0.0);
-  float s4 = s * s * s * s;
-  col += u_sunColor * (s4 * 0.05 + pow(s, 48.0) * 0.12) * (1.0 - u_night);
+  float s2 = s * s;
+  float s4 = s2 * s2;
+  float s16 = s4 * s4;
+  col += u_sunColor * (s4 * 0.05 + (s16 * s16 * s16) * 0.12) * (1.0 - u_night); // ^48 by squares
 
   // thin high cloud, drawn out along the horizon (two turns of the sheet to a circle)
   float around = atan(dir.x, -dir.z) * 0.3183099;
@@ -542,9 +577,10 @@ void main() {
   vec3 cloud = mix(u_horizon, u_sunColor * 0.75, 0.25) * 1.06;
   col = mix(col, cloud, smoothstep(0.56, 0.9, c) * band * 0.24);
 
-  float a = acos(min(s, 1.0));
-  col = mix(col, u_sunColor * 1.1, (1.0 - smoothstep(0.018, 0.022, a)) * (1.0 - u_night));
+  // the disc by dot product (cos of the old angular thresholds): no acos by day
+  col = mix(col, u_sunColor * 1.1, smoothstep(0.999758, 0.999838, s) * (1.0 - u_night));
   if (u_night > 0.03) {
+    float a = acos(min(s, 1.0));
     // the light by night is the moon
     col = mix(col, vec3(0.90, 0.92, 0.95), (1.0 - smoothstep(0.022, 0.026, a)) * u_night);
     col += vec3(0.20, 0.26, 0.40) * exp(-a * 9.0) * 0.5 * u_night;

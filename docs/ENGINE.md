@@ -82,7 +82,8 @@ As built; the layouts are documented at the top of `mesh.rs` (vertex 20 B, grass
   cross chunk borders, and are worked out when a mesh first needs them.
 - Natural matter is rounded (surface nets); collision and picking keep the plain grid. Crafted
   matter, matter set down by hand and holes dug by hand keep their edges.
-- Foliage, plants, flame and vapour are cards that face the camera; turf grows tufts.
+- Foliage, plants and vapour are cards that face the camera; a flame is those plus two fixed
+  crossed planes nested inside the billboard, so it has extent from the side; turf grows tufts.
 - Solid indices list whole surfaces first, then cut-outs, so only the cut-out shader discards.
   Water, glass and vapour go in a second, blended buffer.
 - **The far field** is built once per world: a coarse heightfield with a flat tree standing for
@@ -124,7 +125,7 @@ until the next call.
 ```rust
 hua_player_step(p, w, keys, look_dx, look_dy, dt) -> *const i32  // landed, stepped or splashed
 hua_view_stream(v, w, x, z, reach) -> *const u32                 // next mesh to upload, or null
-hua_view_frame(v, p, width, height, tod, reach, grass, forest) -> *const u32  // what to draw
+hua_view_frame(v, p, width, height, tod, reach, grass, forest_permille) -> *const u32  // what to draw
 ```
 
 A frame is one block of words: matrices, camera and light, then the chunks to draw, nearest first,
@@ -163,12 +164,21 @@ As built; all GLSL is in `web/src/shaders.ts`.
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
 - Format `HUA3`, stored in IndexedDB (localStorage if that fails); the world is reconstructed by
   regenerating from the seed and applying deltas, which keeps saves small and exact.
+- A modified chunk is diffed against the chunk the seed grows. A quarter or less changed: a sparse
+  record — a tag word where the coordinates would sit, the count, then `(index, cell)` pairs at
+  4 bytes each. More than that: the dense record, unchanged since HUA3, so saves written before
+  sparse deltas load exactly as written. A chunk changed and changed back writes nothing.
+- The pristine chunk is regenerated once per modified chunk and then kept in memory (`pristine`):
+  generation is seed-true, so it cannot go stale until a load reseeds the world, which clears it.
+  The first save of a heavily built world pays the regeneration (190 ms at 810 chunks in a kernel
+  probe); every save after diffs against memory (8 ms).
 - A cell is 16 bits: its id, its age or pressure, whether the laws were still at work on it (so
   falling and burning resume), and whether hands shaped it.
 - A save that does not read whole is refused and the world left as it was: cut short, of unknown
   matter, or with its player or spawn outside the world. Setting matter of an unknown kind is
   refused the same way. The page sets such a save aside before writing a new one, and says so at
-  boot when storage will not answer at all.
+  boot when storage will not answer at all. Saves happen on demand (`E`), when the tab hides or
+  unloads, and automatically every 120 s if the world changed since the last one.
 - A save is a reading of the state, not a dump of it — the same principle as odderon's kilobyte saves.
 
 ## 12. Tests (what proves the engine)

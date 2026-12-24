@@ -311,6 +311,23 @@ impl Field {
                 }
             }
         }
+        // Shuffle this tile's trees (seeded by where it stands): drawing a
+        // prefix of them, as lower quality levels do, then thins the forest
+        // evenly instead of leaving whole rows standing.
+        {
+            let start = first_tree as usize * 12;
+            let n = self.trees.len() / 12 - first_tree as usize;
+            if n > 1 {
+                let mut s = hash3(w.seed ^ 0x7887, x0, 17, z0);
+                for i in (1..n).rev() {
+                    s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    let j = ((s >> 33) as usize) % (i + 1);
+                    for k in 0..12 {
+                        self.trees.swap(start + i * 12 + k, start + j * 12 + k);
+                    }
+                }
+            }
+        }
 
         for v in [x0 as f32, z0 as f32, (x0 + size) as f32, (z0 + size) as f32, top] {
             self.tiles.extend_from_slice(&v.to_le_bytes());

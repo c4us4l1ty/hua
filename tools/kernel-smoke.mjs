@@ -647,5 +647,17 @@ ex.hua_world_free(w);
   ex.hua_world_free(w);
 }
 
+// A flame is three cards: a billboard and two fixed crossed planes.
+{
+  const w = newWorld(12345);
+  platform(w, 0, 0, SKY);
+  const before = meshOf(w, 0, SKY >> 4, 0);
+  ex.hua_set_block(w, 0, SKY + 1, 0, 17);
+  const after = meshOf(w, 0, SKY >> 4, 0);
+  ok('a flame has extent from the side (three cards)',
+    (after.si - after.surfaces) - (before.si - before.surfaces) === 30);
+  ex.hua_world_free(w);
+}
+
 console.log(fail === 0 ? '\nKERNEL OK' : `\n${fail} FAILURES`);
 process.exit(fail === 0 ? 0 : 1);

@@ -163,5 +163,11 @@ SwiftShader protocol as above (844×390, fixed seed and poses, manual renders, b
 
 So 10–20% on this rasterizer where the changed stages dominate, within noise where they do not;
 the doubled draw calls at Q3–Q5 are the concern on a real CPU, and only the device arbitrates.
+
+Third batch: solid terrain drawn without its grain fetch at Q8–Q9 (`flatTerrain`). Measured
+neutral here (spawn 178.5 → 180.7 ms, overlook 143.5 → 143.9 ms, same build toggled), so it is
+kept only where the baseline (§0) is explicitly bandwidth-bound; the device arbitrates that too.
+`?q=N` pins a quality level and stops the governor, for measuring one level at a time.
+
 **Whether the potato now holds a playable rate is still unmeasured** — the `?fps` overlay line
 (fps, GPU ms, drawing size, chunks, draws, tris, Q level) from that device is the evidence needed.

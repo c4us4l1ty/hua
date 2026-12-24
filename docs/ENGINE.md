@@ -82,7 +82,8 @@ As built; the layouts are documented at the top of `mesh.rs` (vertex 20 B, grass
   cross chunk borders, and are worked out when a mesh first needs them.
 - Natural matter is rounded (surface nets); collision and picking keep the plain grid. Crafted
   matter, matter set down by hand and holes dug by hand keep their edges.
-- Foliage, plants, flame and vapour are cards that face the camera; turf grows tufts.
+- Foliage, plants and vapour are cards that face the camera; a flame is those plus two fixed
+  crossed planes nested inside the billboard, so it has extent from the side; turf grows tufts.
 - Solid indices list whole surfaces first, then cut-outs, so only the cut-out shader discards.
   Water, glass and vapour go in a second, blended buffer.
 - **The far field** is built once per world: a coarse heightfield with a flat tree standing for
@@ -168,7 +169,8 @@ As built; all GLSL is in `web/src/shaders.ts`.
 - A save that does not read whole is refused and the world left as it was: cut short, of unknown
   matter, or with its player or spawn outside the world. Setting matter of an unknown kind is
   refused the same way. The page sets such a save aside before writing a new one, and says so at
-  boot when storage will not answer at all.
+  boot when storage will not answer at all. Saves happen on demand (`E`), when the tab hides or
+  unloads, and automatically every 120 s if the world changed since the last one.
 - A save is a reading of the state, not a dump of it — the same principle as odderon's kilobyte saves.
 
 ## 12. Tests (what proves the engine)

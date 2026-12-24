@@ -106,8 +106,18 @@ void main() {
     p += jitter + u_right * off.x + u_up * off.y;
   } else if (kind == 4) {
     float flick = sin(u_time * 9.0 + float(variant)) * 0.6 + sin(u_time * 14.0 + float(variant) * 3.0) * 0.4;
-    p += u_right * ((uv.x - 0.5) * 1.3 + 0.08 * flick * uv.y)
-       + vec3(0.0, (uv.y - 0.36) * 1.65 * (1.0 + 0.12 * flick), 0.0);
+    if (a_normal.x > 0.5 || a_normal.z > 0.5) {
+      // one of the fixed crossed planes: p already holds the corner; keep it
+      // nested inside the billboard's silhouette so it never shards past it
+      p.x = floor(p.x) + 0.5 + (p.x - floor(p.x) - 0.5) * 0.78;
+      p.z = floor(p.z) + 0.5 + (p.z - floor(p.z) - 0.5) * 0.78;
+      p.y = floor(p.y) + uv.y * 1.28 * (1.0 + 0.12 * flick);
+      p.x += 0.05 * flick * uv.y;
+      p.z += 0.04 * flick * uv.y;
+    } else {
+      p += u_right * ((uv.x - 0.5) * 1.3 + 0.08 * flick * uv.y)
+         + vec3(0.0, (uv.y - 0.36) * 1.65 * (1.0 + 0.12 * flick), 0.0);
+    }
   } else if (kind == 8) {
     vec2 off = (uv - 0.5) * 1.8;
     p += u_right * off.x + u_up * off.y;
@@ -196,6 +206,7 @@ out vec4 outColor;
 // skipped early.
 export const SURFACE_FS = `${TERRAIN_IN}
 uniform sampler2D u_ripple;
+uniform float u_flat;
 uniform highp vec3 u_cam;
 uniform highp vec3 u_sun;
 uniform highp vec3 u_sunColor;
@@ -228,6 +239,13 @@ void main() {
     float gl32 = gl16 * gl16; float gl64 = gl32 * gl32;
     c += u_sunColor * (gl64 * gl64 * gl32 * gl16 * gl8) * v_side.x * 1.4; // ^220 by squares
     outColor = vec4(c * v_add.a + v_add.rgb, mix(0.72, 0.96, fres));
+    return;
+  }
+
+  if (u_flat > 0.5 && k == 0) {
+    // potato floor: vertex colour only — the grain is sub-visible at these sizes
+    float steep = 1.0 - smoothstep(0.5, 0.68, v_normal.y);
+    outColor = vec4(mix(v_top, v_side, steep) + v_add.rgb + dither(), 1.0);
     return;
   }
 
@@ -508,7 +526,10 @@ void main() {
   }
   float edge = (half_ - abs(x)) * v_tree.z + 0.5;
   if (edge <= 0.0) discard;
-  outColor = vec4(v_col * tone + v_add + dither(), min(edge, 1.0));
+  vec3 colr = v_col * tone + v_add;
+  // a crown only a pixel or two across is mostly air: soften it into the haze
+  colr = mix(colr, v_add, (1.0 - smoothstep(0.6, 2.2, v_tree.z)) * 0.45);
+  outColor = vec4(colr + dither(), min(edge, 1.0));
 }`;
 
 export const SCREEN_VS = `${HEAD}

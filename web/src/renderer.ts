@@ -22,6 +22,8 @@ export interface Detail {
   forest: number;
   /** Potato floor: the far land takes no texture reads (vertex colour only). */
   flatFar?: boolean;
+  /** Potato floor: solid terrain likewise (vertex colour only, no grain fetch). */
+  flatTerrain?: boolean;
 }
 
 /**
@@ -470,6 +472,7 @@ export class Renderer {
       this.triangles += (to - from) / 3;
     };
     prepare(this.surface);
+    gl.uniform1f(this.surface.at('u_flat'), detail.flatTerrain ? 1 : 0);
     for (let i = first; i < last; i += 6) {
       const cm = this.chunks[u32[i]];
       if (!cm?.solid) continue;

@@ -211,13 +211,17 @@ async function main(): Promise<void> {
     { rd: 3, dpr: 1, mp: 0.9, grass: 24, blades: 4, forest: 0.5 },
     { rd: 2, dpr: 1, mp: 0.75, grass: 18, blades: 4, forest: 0, flatFar: true },
     { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: 0, flatFar: true },
-    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: 0, flatFar: true },
-    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: 0, flatFar: true },
+    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: 0, flatFar: true, flatTerrain: true },
+    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: 0, flatFar: true, flatTerrain: true },
   ];
   let qLevel = coarsePointer ? 5 : 0;
   let qBest = coarsePointer ? 2 : 0;
   if (potatoGpu && coarsePointer) { qLevel = 6; qBest = 4; }
   else if (potatoGpu) { qLevel = 4; qBest = 2; }
+  // `?q=N` pins a level (and stops the governor): for measuring one level at a time.
+  const qRaw = Number.parseInt(params.get('q') ?? '', 10);
+  const pinnedQ = Number.isFinite(qRaw) ? Math.min(Q_LEVELS.length - 1, Math.max(0, qRaw)) : -1;
+  if (pinnedQ >= 0) { qLevel = pinnedQ; qBest = pinnedQ; }
   let climbedAt = -Infinity;
   let renderDist = Q_LEVELS[qLevel].rd;
   let detail = { renderDist, ...Q_LEVELS[qLevel] };
@@ -241,6 +245,10 @@ async function main(): Promise<void> {
   let fpsT = last;
   let highlight: RayHit | null = null;
   let simTicks = 0;
+  // Periodic autosave (120 s, only when the world changed since the last save):
+  // the hidden-tab and unload saves cover the common exits; this covers a crash.
+  let dirtySinceSave = false;
+  let lastSaveAt = performance.now();
   let simBroken = false;
   let lastError = '';
   let debugAt = 0;
@@ -248,12 +256,14 @@ async function main(): Promise<void> {
   const doBreak = () => {
     const at = player.dig();
     if (!at) return;
+    dirtySinceSave = true;
     particles.breakBurst(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.breakBlock(at.id);
   };
   const doPlace = () => {
     const at = player.place(ui.selectedBlock());
     if (!at) return;
+    dirtySinceSave = true;
     particles.placePuff(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.placeBlock(at.id);
   };
@@ -299,9 +309,12 @@ async function main(): Promise<void> {
       ui.toast('Not saving: storage is unavailable, or your old world did not open. Reload to try again.');
       return;
     }
+    lastSaveAt = performance.now();
     const data = kernel.save();
-    saveWorld(data).then((kept) =>
-      ui.toast(kept ? `Saved ${(data.length / 1024).toFixed(0)} KB` : 'Could not save: the browser refused it.'));
+    saveWorld(data).then((kept) => {
+      if (kept) dirtySinceSave = false;
+      ui.toast(kept ? `Saved ${(data.length / 1024).toFixed(0)} KB` : 'Could not save: the browser refused it.');
+    });
   };
 
   const gpuText = (): string => {
@@ -313,6 +326,7 @@ async function main(): Promise<void> {
   /** Inscribe new kinds of change, and let each one leave a puff of its matter. */
   const witness = (): void => {
     const events = kernel.takeEvents();
+    if (events.length > 0) dirtySinceSave = true;
     for (let i = 0; i < events.length; i += 6) {
       const [x, y, z, from, to, cause] = events.subarray(i, i + 6);
       if (book.witness(from, to, cause)) {
@@ -406,7 +420,15 @@ async function main(): Promise<void> {
     // instead of oscillating.
     // `dt`, not `rawDt`: one long gap (a hidden tab) is not a slow device.
     emaDt = emaDt * 0.95 + dt * 0.05;
-    if (now >= qualityCheckAt) {
+
+    if (canSave && dirtySinceSave && now - lastSaveAt >= 120000) {
+      lastSaveAt = now;
+      try {
+        void saveWorld(kernel.save()).then((kept) => { if (kept) dirtySinceSave = false; });
+      } catch { dirtySinceSave = true; }
+    }
+
+    if (pinnedQ < 0 && now >= qualityCheckAt) {
       qualityCheckAt = now + 1000;
       const down = emaDt > 0.034 ? 2 : emaDt > 0.023 ? 1 : 0;
       if (down && qLevel < Q_LEVELS.length - 1) {
@@ -453,7 +475,10 @@ async function main(): Promise<void> {
   window.addEventListener('beforeunload', () => doSave());
   // Phones often drop a hidden tab without ever firing `beforeunload`.
   document.addEventListener('visibilitychange', () => {
-    if (canSave && document.visibilityState === 'hidden') void saveWorld(kernel.save());
+    if (canSave && document.visibilityState === 'hidden') {
+      lastSaveAt = performance.now();
+      void saveWorld(kernel.save()).then((kept) => { if (kept) dirtySinceSave = false; });
+    }
   });
 }
 

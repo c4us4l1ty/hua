@@ -68,6 +68,7 @@ Known gaps against the reference:
   (their tier contrast was lowered; the shapes remain).
 - Foreground grass is thinner and spikier than the reference's bushy tufts
   (blades widened and shortened; still triangular tufts).
-- Flames look flat (a shaded core was added to the flame card; still one card).
+- Flames still read as sprites, though now three crossed cards with a shaded core
+  instead of one flat billboard.
 - Under a dense grove it is very dim (the ambient floor under canopy was raised;
   deep shade remains).

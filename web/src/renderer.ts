@@ -136,6 +136,8 @@ export class Renderer {
   private chunks: (ChunkMesh | undefined)[] = [];
   drawCalls = 0;
   drawnChunks = 0;
+  /** How many `hua_view_stream` calls the last `stream` made (scroll: goes in the log). */
+  streamCalls = 0;
   /** Triangles issued last frame, for the debug overlay's accounting. */
   triangles = 0;
 
@@ -402,7 +404,9 @@ export class Renderer {
   stream(x: number, z: number, reach: number, budgetMs = 7): void {
     const { ex, w } = this.kernel;
     const deadline = performance.now() + budgetMs;
+    this.streamCalls = 0;
     do {
+      this.streamCalls++;
       const at = ex.hua_view_stream(this.view, w, x, z, reach) >>> 2;
       if (!at) break;
       this.upload(at);

@@ -93,6 +93,28 @@ impl Player {
         [self.pos[0], self.pos[1] + EYE, self.pos[2]]
     }
 
+    /// Tool-facing fold of the whole body (DECISIONS D21): position, velocity,
+    /// gaze, the flags and timers that decide what the next step does. Two
+    /// sessions that end here stepped alike.
+    pub fn state_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut fold = |v: u64| {
+            h = crate::noise::mix64(h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        };
+        for v in self.pos.iter().chain(self.vel.iter()) {
+            fold(v.to_bits());
+        }
+        fold(self.yaw.to_bits());
+        fold(self.pitch.to_bits());
+        fold(self.step_timer.to_bits());
+        for v in self.spawn {
+            fold(v.to_bits());
+        }
+        fold((self.on_ground as u64) | ((self.fly as u64) << 1) | ((self.was_on_ground as u64) << 2));
+        fold(self.feet_were as u64);
+        h
+    }
+
     fn look_dir(&self) -> [f64; 3] {
         let cp = self.pitch.cos();
         [self.yaw.sin() * cp, self.pitch.sin(), -self.yaw.cos() * cp]

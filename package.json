@@ -14,7 +14,8 @@
     "check:policy": "bash ci/kernel-policy.sh",
     "check:golden": "node tools/golden.mjs",
     "check:closure": "node tools/closure-smoke.mjs",
-    "gate": "npm run typecheck && npm run check:policy && npm run build:wasm && node tools/kernel-smoke.mjs && node tools/closure-smoke.mjs && node tools/perf-smoke.mjs && node tools/golden.mjs"
+    "check:replay": "node tools/replay-smoke.mjs",
+    "gate": "npm run typecheck && npm run check:policy && npm run build:wasm && node tools/kernel-smoke.mjs && node tools/closure-smoke.mjs && node tools/replay-smoke.mjs && node tools/perf-smoke.mjs && node tools/golden.mjs"
   },
   "devDependencies": {
     "typescript": "^5.6.3",

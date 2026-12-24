@@ -40,6 +40,12 @@ export class Player {
   /** The matter landed on and stepped on in the last step. */
   landedOn = 0;
   steppedOn = 0;
+  /**
+   * The input of the latest step, as the kernel received it. The scroll
+   * recorder reads this instead of re-deriving it from live input state,
+   * so what is recorded is exactly what was stepped.
+   */
+  lastStep = { keys: 0, lookDX: 0, lookDY: 0, dt: 0 };
 
   constructor(private k: HuaKernel) {
     this.handle = k.ex.hua_player_new(k.w);
@@ -51,6 +57,7 @@ export class Player {
     const keys =
       (input.forward ? 1 : 0) | (input.back ? 2 : 0) | (input.left ? 4 : 0) | (input.right ? 8 : 0) |
       (input.jump ? 16 : 0) | (input.down ? 32 : 0) | (input.sprint ? 64 : 0);
+    this.lastStep = { keys, lookDX: input.lookDX, lookDY: input.lookDY, dt };
     const at = this.k.ex.hua_player_step(this.handle, this.k.w, keys, input.lookDX, input.lookDY, dt) >>> 2;
     const { i32 } = this.k.heap;
     const events = i32[at];
@@ -58,6 +65,11 @@ export class Player {
     this.steppedOn = i32[at + 2];
     this.sync();
     return events;
+  }
+
+  /** The player fold (DECISIONS D21), for sealing a transformation scroll. */
+  stateHash(): bigint {
+    return BigInt.asUintN(64, this.k.ex.hua_player_state_hash(this.handle));
   }
 
   unstick(): void {

@@ -110,6 +110,8 @@
     .panel h2 [data-glyph] { font-size: 25px; color: var(--accent); }
     .panel p { margin: 6px 0; font-size: 13px; line-height: 1.5; }
     .panel .foot { margin-top: 10px; font-style: italic; color: var(--soft); font-size: 12px; }
+    .panel button { margin-top: 10px; padding: 8px 14px; border: 0; border-radius: 999px; background: var(--ink);
+      color: #15202e; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
     #book-list { display: flex; flex-direction: column; gap: 9px; margin-top: 8px; }
 
     #debug { position: absolute; top: 8px; left: 10px; display: none; white-space: pre; padding: 6px 9px;
@@ -193,7 +195,8 @@
       <h2><i data-glyph="化书"></i> Book of Transformations</h2>
       <p id="book-count"></p>
       <div id="book-list"></div>
-      <p class="foot">Only what the world itself has done is written here. B or tap to close.</p>
+      <button id="btn-scroll" type="button">Export this session as a scroll (.hus)</button>
+      <p class="foot">Only what the world itself has done is written here. The scroll holds every step, edit and tick of this visit of the valley; replayed headlessly, it ends at the same world — or says it does not. B or tap to close.</p>
     </div>
     <div id="laws" class="glass panel" title="Close">
       <h2><i data-glyph="法"></i> The laws so far</h2>

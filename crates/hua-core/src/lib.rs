@@ -438,6 +438,40 @@ pub extern "C" fn hua_world_hash(w: *mut World) -> u64 {
     h
 }
 
+/// Tool-facing full-state hash (DECISIONS D21): folds every resident chunk's
+/// blocks, skylight, glow, temperature, per-id data and hand-shaped bits,
+/// plus seed and tick. Resident-set dependent by design — like
+/// `hua_world_hash`, it only means something alongside the residency history
+/// that produced it, which is exactly what a transformation scroll records
+/// (stream calls per frame included). The game calls it only when exporting
+/// a scroll; `tools/replay-smoke.mjs` verifies against it.
+#[no_mangle]
+pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
+    let w = match unsafe { w.as_ref() } {
+        Some(w) => w,
+        None => return 0,
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let fold = |h: &mut u64, v: u64| {
+        *h = noise::mix64(*h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    };
+    fold(&mut h, w.seed ^ 0x5354_4154_45);
+    fold(&mut h, w.tick);
+    for c in w.chunks.iter().flatten() {
+        for i in 0..world::CHUNK_VOL {
+            fold(&mut h, c.blocks[i] as u64);
+            fold(&mut h, c.light[i] as u64);
+            fold(&mut h, c.glow[i] as u64);
+            fold(&mut h, (c.temp[i] as u16) as u64);
+            fold(&mut h, c.data[i] as u64);
+        }
+        for word in c.shaped {
+            fold(&mut h, word);
+        }
+    }
+    h
+}
+
 /// The golden-scenario hash (ENGINE §4, DECISIONS D18): `seed` → hash over
 /// one scripted worldgen+sim scenario, computed by this kernel on this
 /// target. Tool-facing (`tools/golden.mjs` compares native vs wasm vs the
@@ -468,6 +502,15 @@ pub extern "C" fn hua_player_state(p: *mut Player) -> *const f64 {
     p.out_state[6..8].copy_from_slice(&[p.yaw, p.pitch]);
     p.out_state[8..].copy_from_slice(&flags);
     p.out_state.as_ptr()
+}
+
+/// Tool-facing player fold (DECISIONS D21): see `Player::state_hash`.
+#[no_mangle]
+pub extern "C" fn hua_player_state_hash(p: *mut Player) -> u64 {
+    match unsafe { p.as_ref() } {
+        Some(p) => p.state_hash(),
+        None => 0,
+    }
 }
 
 /// Put the player somewhere, at rest.

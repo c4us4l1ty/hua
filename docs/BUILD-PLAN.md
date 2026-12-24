@@ -343,3 +343,28 @@ Performance, round three:
 - S3 adds no sim behaviour — two tool-facing exports (`hua_material_rows`,
   `hua_set_temp`), neither wrapped in `web/`. Gates: `npm run gate` (now incl. closure)
   all pass locally; CI run `51622568693` for this commit **green**, both jobs.
+
+### 2026-12-24 (S4: proof-of-transformation scroll)
+
+- Sophistication rung S4 ([`DECISIONS.md`](DECISIONS.md) D21): a Hua session is now a
+  proof. The client records seed + per-frame steps (keys, look quantized to µrad, dt to
+  µs, ticks run that frame), tick+frame-stamped digs/places with resulting ids, per-frame
+  view-stream calls+reach, and fly/respawn ops; two new kernel folds seal it —
+  `hua_state_hash` (resident blocks/light/glow/temp/data/shaped + seed + tick) and
+  `hua_player_state_hash`. The Book of Transformations exports the sealed HUS1 scroll
+  (`.hus`); `tools/replay-smoke.mjs` (`npm run check:replay`, in gate + CI) replays it
+  headlessly in a fresh world and demands both hashes. The codec is a single shared
+  implementation (`web/src/scroll-codec.js`) between game and verifier.
+- Design points the audit forced: tick counts are *recorded* per frame (the live float
+  accumulator is not re-derived — µs quantization drift would flip boundary ticks);
+  stream calls are recorded because residency is hashed state and the live call count is
+  a wall-clock budget; edits apply through `hua_place_block` + `relight` (the hand's own
+  path — `shaped` bits differ from `set_block`); post-last-frame edits/ops (an export
+  clicked between frames) apply after the replay loop.
+- Evidence: scripted session (600 frames, 253 ticks, 39 edits incl. 2 hand-poured lava,
+  fly/respawn, reach 2→3→2) → 20,212-byte scroll → identical state/player hashes in ~1 s.
+  Negatives: flipped byte / tampered look diverge the player hash; truncated file fails
+  the length check; `source_k` pin +1 K in `sim::step` diverges the state hash. Two
+  probes discarded as unable to bite (ICE bypass — no ice near this seed's spawn;
+  `process_liquid` pin — overwritten by `step()`'s hot-set pin): recorded in D21.
+  Kernel-smoke 89/89 (scroll-export checks); golden untouched at `d7181c2d705d9161`.

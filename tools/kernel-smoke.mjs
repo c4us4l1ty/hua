@@ -544,8 +544,21 @@ ex.hua_world_free(w);
     ex.hua_get_block(b, 2, SKY + 1, 0) !== 17 && ex.hua_get_block(b, -2, SKY + 1, 0) === 4);
 
   const good = saved(a);
+  // Sparse deltas: a platform is dozens of changed cells, not whole chunks.
+  ok(`a built platform saves its deltas, not whole chunks (${good.length} bytes)`, good.length < 1000);
+  const tiny = newWorld(777);
+  ex.hua_set_block(tiny, 5, 50, 5, 11);
+  const tinyBytes = saved(tiny);
+  ok(`one placed block saves sparse (${tinyBytes.length} bytes; dense wrote 8244)`, tinyBytes.length < 128);
+  ex.hua_world_free(tiny);
+
+  // The first record, sparse or dense: corrupt one cell id to unknown matter.
+  const firstCellAt = (buf) => {
+    const dv = new DataView(buf.buffer, buf.byteOffset);
+    return dv.getInt32(40, true) === 0x53415250 ? 40 + 18 + 2 : 40 + 12;
+  };
   const strange = good.slice();
-  strange[40 + 12] = 200; // the first cell of the first chunk, of no known kind
+  strange[firstCellAt(good)] = 200;
   ex.hua_set_block(b, 1, SKY + 2, 1, 14);
   ok('a save cut short or of unknown matter is refused, and the world left alone',
     load(b, good.slice(0, -1)) === 0 && load(b, strange) === 0 && ex.hua_get_block(b, 1, SKY + 2, 1) === 14);
@@ -558,6 +571,28 @@ ex.hua_world_free(w);
   ex.hua_set_block(b, 1, SKY + 2, 1, 999);
   ok('setting matter of no known kind is refused, and the cell left alone',
     ex.hua_get_block(b, 1, SKY + 2, 1) === 14);
+
+  // A record naming a place outside the world is skipped; the rest loads.
+  const bogus = good.slice();
+  const bogusDv = new DataView(bogus.buffer, bogus.byteOffset);
+  bogusDv.setInt32(bogusDv.getInt32(40, true) === 0x53415250 ? 52 : 48, 9999, true);
+  const elsewhere = newWorld(12345);
+  ok('a torn record from outside the world is skipped, the rest loads', load(elsewhere, bogus) === 1);
+  ex.hua_world_free(elsewhere);
+
+  // A dense save in the old shape — whole chunks — still loads.
+  const denseSrc = newWorld(4242);
+  const dense = new Uint8Array(40 + 12 + 4096 * 2);
+  dense.set(saved(denseSrc).subarray(0, 40)); // a header worth keeping
+  ex.hua_world_free(denseSrc);
+  const ddv = new DataView(dense.buffer);
+  ddv.setInt32(36, 1, true);
+  ddv.setInt32(40, 0, true); ddv.setInt32(44, 3, true); ddv.setInt32(48, 0, true); // chunk (0,3,0)
+  ddv.setUint16(40 + 12 + 597 * 2, 11 | 0x8000, true); // (5,50,5), placed by hand
+  const denseBack = newWorld(1);
+  ok('a dense save written before sparse deltas still loads',
+    load(denseBack, dense) === 1 && ex.hua_get_block(denseBack, 5, 50, 5) === 11);
+  ex.hua_world_free(denseBack);
   ex.hua_world_free(a);
   ex.hua_world_free(b);
 }

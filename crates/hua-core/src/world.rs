@@ -60,6 +60,13 @@ impl Chunk {
     }
 }
 
+/// A chunk exactly as the seed grows it: the reference a save diffs a
+/// modified chunk against. Kept per modified chunk from its first save on.
+pub struct Pristine {
+    pub blocks: Box<[u16; CHUNK_VOL]>,
+    pub data: Box<[u8; CHUNK_VOL]>,
+}
+
 /// A tree the land grows: where its trunk stands and how tall it is.
 #[derive(Clone, Copy)]
 pub struct Tree {
@@ -78,6 +85,10 @@ pub struct World {
     /// Chunks of which only the light has changed: redrawn when there is time.
     pub relit: Vec<bool>,
     pub modified: Vec<bool>,
+    /// Each modified chunk's pristine form, filled at the first save that
+    /// diffs it. Generation is seed-true, so this never goes stale until a
+    /// load reseeds the world (which clears it).
+    pub pristine: Vec<Option<Box<Pristine>>>,
     pub moved: Vec<u32>,
     pub px: i32,
     pub pz: i32,
@@ -119,6 +130,7 @@ impl World {
             stale: vec![false; n],
             relit: vec![false; n],
             modified: vec![false; n],
+            pristine: (0..n).map(|_| None).collect(),
             moved: vec![0; n],
             px: 0,
             pz: 0,
@@ -760,10 +772,11 @@ impl World {
         }
     }
 
-    fn generate_column(&self, cx: i32, cz: i32) -> Vec<Chunk> {
+    /// What a whole column shares: surface heights (with a one-cell apron, for
+    /// cliff detection) and the trees whose crowns may overhang it.
+    pub fn column_context(&self, cx: i32, cz: i32) -> ([[i32; 18]; 18], Vec<(i32, i32, Tree)>) {
         let base_x = cx * CHUNK;
         let base_z = cz * CHUNK;
-        // Surface heights with a one-cell apron, for cliff detection.
         let mut heights = [[0i32; 18]; 18];
         for (j, row) in heights.iter_mut().enumerate() {
             for (i, h) in row.iter_mut().enumerate() {
@@ -778,9 +791,31 @@ impl World {
                 }
             }
         }
+        (heights, roots)
+    }
+
+    pub fn generate_column(&self, cx: i32, cz: i32) -> Vec<Chunk> {
+        let (heights, roots) = self.column_context(cx, cz);
         (0..WCY)
-            .map(|cy| {
-                let mut c = Chunk::new();
+            .map(|cy| self.generate_chunk(cx, cy, cz, &heights, &roots))
+            .collect()
+    }
+
+    /// One chunk of a column, from the column's shared context. This is the
+    /// pristine chunk a save diffs against; generating the whole column to
+    /// diff one chunk of it made saving cost ten times the saving.
+    pub fn generate_chunk(
+        &self,
+        cx: i32,
+        cy: i32,
+        cz: i32,
+        heights: &[[i32; 18]; 18],
+        roots: &[(i32, i32, Tree)],
+    ) -> Chunk {
+        let base_x = cx * CHUNK;
+        let base_z = cz * CHUNK;
+        {
+            let mut c = Chunk::new();
                 let base_y = cy * CHUNK;
                 for lz in 0..16usize {
                     for lx in 0..16usize {
@@ -812,8 +847,7 @@ impl World {
                     }
                 }
                 c
-            })
-            .collect()
+            }
     }
 
     // ------------------------------------------------------------ lighting

@@ -1,15 +1,27 @@
 // Save = seed + tick + player + the deltas of modified chunks. The world is
 // regenerated from the seed; only what the player changed is stored.
+//
+// Two record shapes share one header. The dense record (12-byte coords, then
+// all 4096 cells) is what HUA3 wrote and is read here unchanged. The sparse
+// record stores only the cells that differ from the land the seed generates —
+// a hand-built tunnel is a handful of cells, not a full chunk — with a dense
+// fallback when a quarter of the chunk moved. Sparse records carry a magic
+// in place of cx, so the two shapes can never be mistaken for one another.
 
 use crate::blocks::BLOCK_COUNT;
-use crate::world::{lidx, Chunk, World, CHUNK, CHUNK_VOL, WCX, WCZ, WORLD_H};
+use crate::world::{lidx, Chunk, Pristine, Tree, World, CHUNK, CHUNK_VOL, WCX, WCZ, WORLD_H};
 use std::collections::BTreeMap;
 
 // HUA3: the landforms changed, so deltas saved against older worldgen are void.
 const MAGIC: &[u8; 4] = b"HUA3";
 const HEADER: usize = 40;
-/// A chunk's coordinates, then its cells.
+/// A dense record: coordinates, then every cell.
 const RECORD: usize = 12 + CHUNK_VOL * 2;
+/// Sparse records begin with this in place of cx. cx is an i32, so the word is
+/// far outside the world and reads as a tag, never as a coordinate.
+const SPARSE: i32 = 0x5341_5250; // "SARP"
+/// Above this many changed cells a chunk writes dense; below it, sparse.
+const SPARSE_MAX: usize = 1024;
 
 // A saved cell: id in the low byte, then five bits of age or pressure, whether
 // the laws were still at work on it, one spare, and whether hands shaped it.
@@ -18,7 +30,7 @@ const AWAKE: u16 = 0x2000;
 const HAND: u16 = 0x8000;
 
 impl World {
-    pub fn save(&self) -> Vec<u8> {
+    pub fn save(&mut self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + 8192 * 16);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&(self.seed as u32).to_le_bytes());
@@ -44,25 +56,78 @@ impl World {
             }
         }
 
-        out.extend_from_slice(&(modified.len() as u32).to_le_bytes());
+        // Records are counted as written: a chunk that diffs empty against
+        // the land is not written at all.
+        let records_at = out.len();
+        let mut gen_ctx: ((i32, i32), [[i32; 18]; 18], Vec<(i32, i32, Tree)>) =
+            ((i32::MIN, i32::MIN), [[0; 18]; 18], Vec::new());
+        out.extend_from_slice(&[0u8; 4]);
+        let mut written = 0u32;
         for (cx, cy, cz) in modified {
-            out.extend_from_slice(&cx.to_le_bytes());
-            out.extend_from_slice(&cy.to_le_bytes());
-            out.extend_from_slice(&cz.to_le_bytes());
-            let c = self.chunk(cx, cy, cz).unwrap();
             let woke = slot_index(cx, cy, cz).and_then(|s| awake.get(&s));
-            for i in 0..CHUNK_VOL {
-                let bit = |set: &[u64]| set[i / 64] >> (i % 64) & 1 == 1;
+            let cell_at = |i: usize, c: &Chunk| {
                 let mut cell = c.blocks[i] | ((c.data[i] as u16) << 8 & AGE);
-                if woke.is_some_and(|w| bit(w)) {
+                if woke.is_some_and(|w| w[i / 64] >> (i % 64) & 1 == 1) {
                     cell |= AWAKE;
                 }
-                if bit(&c.shaped) {
+                if c.shaped[i / 64] >> (i % 64) & 1 == 1 {
                     cell |= HAND;
                 }
-                out.extend_from_slice(&cell.to_le_bytes());
+                cell
+            };
+            // The chunk as the seed grows it, kept from the first save that
+            // needed it: regenerating the land to diff every save made even a
+            // quiet autosave cost a fifth of a second. Modified chunks arrive
+            // grouped by column (slot order), so one context serves a column.
+            let s = slot_index(cx, cy, cz).unwrap();
+            if self.pristine[s].is_none() {
+                if gen_ctx.0 != (cx, cz) {
+                    let (heights, roots) = self.column_context(cx, cz);
+                    gen_ctx = ((cx, cz), heights, roots);
+                }
+                let gen = self.generate_chunk(cx, cy, cz, &gen_ctx.1, &gen_ctx.2);
+                let mut blocks = Box::new([0u16; CHUNK_VOL]);
+                blocks.copy_from_slice(&gen.blocks);
+                let mut data = Box::new([0u8; CHUNK_VOL]);
+                data.copy_from_slice(&gen.data);
+                self.pristine[s] = Some(Box::new(Pristine { blocks, data }));
+            }
+            let c = self.chunk(cx, cy, cz).unwrap();
+            let pristine = self.pristine[s].as_ref().unwrap();
+            let mut diffs: Vec<(u16, u16)> = Vec::new();
+            for i in 0..CHUNK_VOL {
+                let cell = cell_at(i, c);
+                let pure = pristine.blocks[i] | ((pristine.data[i] as u16) << 8 & AGE);
+                if cell != pure {
+                    diffs.push((i as u16, cell));
+                }
+            }
+            if diffs.is_empty() {
+                // Changed and changed back: the land itself is the save.
+                continue;
+            }
+            if diffs.len() <= SPARSE_MAX {
+                written += 1;
+                out.extend_from_slice(&SPARSE.to_le_bytes());
+                out.extend_from_slice(&cx.to_le_bytes());
+                out.extend_from_slice(&cy.to_le_bytes());
+                out.extend_from_slice(&cz.to_le_bytes());
+                out.extend_from_slice(&(diffs.len() as u16).to_le_bytes());
+                for (i, cell) in diffs {
+                    out.extend_from_slice(&i.to_le_bytes());
+                    out.extend_from_slice(&cell.to_le_bytes());
+                }
+            } else {
+                written += 1;
+                out.extend_from_slice(&cx.to_le_bytes());
+                out.extend_from_slice(&cy.to_le_bytes());
+                out.extend_from_slice(&cz.to_le_bytes());
+                for i in 0..CHUNK_VOL {
+                    out.extend_from_slice(&cell_at(i, c).to_le_bytes());
+                }
             }
         }
+        out[records_at..records_at + 4].copy_from_slice(&written.to_le_bytes());
         out
     }
 
@@ -88,13 +153,53 @@ impl World {
         }
         let word = |b: &[u8], at: usize| i32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let count = word(bytes, 36) as u32 as usize;
-        if (bytes.len() - HEADER) / RECORD < count {
-            return false;
-        }
-        let records = bytes[HEADER..HEADER + count * RECORD].chunks_exact(RECORD);
-        // Every cell must be of a kind this world knows.
-        if !records.clone().all(|r| r[12..].chunks_exact(2).all(|cell| (cell[0] as usize) < BLOCK_COUNT)) {
-            return false;
+        // Parse and validate every record before touching the world. A torn
+        // or alien save leaves the world as it was.
+        let mut pos = HEADER;
+        let mut records: Vec<(i32, i32, i32, Vec<(u16, u16)>)> = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            if pos + 4 > bytes.len() {
+                return false;
+            }
+            if word(bytes, pos) == SPARSE {
+                if pos + 18 > bytes.len() {
+                    return false;
+                }
+                let (cx, cy, cz) = (word(bytes, pos + 4), word(bytes, pos + 8), word(bytes, pos + 12));
+                let n = u16::from_le_bytes(bytes[pos + 16..pos + 18].try_into().unwrap()) as usize;
+                if n == 0 || n > CHUNK_VOL || pos + 18 + n * 4 > bytes.len() {
+                    return false;
+                }
+                let mut cells = Vec::with_capacity(n);
+                for k in 0..n {
+                    let at = pos + 18 + k * 4;
+                    let i = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+                    let cell = u16::from_le_bytes(bytes[at + 2..at + 4].try_into().unwrap());
+                    if i as usize >= CHUNK_VOL || (cell & 0xff) as usize >= BLOCK_COUNT {
+                        return false;
+                    }
+                    cells.push((i, cell));
+                }
+                pos += 18 + n * 4;
+                records.push((cx, cy, cz, cells));
+            } else {
+                if pos + RECORD > bytes.len() {
+                    return false;
+                }
+                let (cx, cy, cz) = (word(bytes, pos), word(bytes, pos + 4), word(bytes, pos + 8));
+                let cells: Vec<(u16, u16)> = (12..RECORD)
+                    .step_by(2)
+                    .map(|at| {
+                        let cell = u16::from_le_bytes(bytes[pos + at..pos + at + 2].try_into().unwrap());
+                        (((at - 12) / 2) as u16, cell)
+                    })
+                    .collect();
+                if cells.iter().any(|&(_, cell)| (cell & 0xff) as usize >= BLOCK_COUNT) {
+                    return false;
+                }
+                pos += RECORD;
+                records.push((cx, cy, cz, cells));
+            }
         }
         // The player and spawn must lie inside the world: respawning at a torn
         // header's y of two billion leaves the player fall-less in the sky.
@@ -117,19 +222,26 @@ impl World {
             self.dirty[s] = false;
             self.stale[s] = false;
             self.relit[s] = false;
+            self.pristine[s] = None;
         }
         self.queued.clear();
         self.hot.clear();
         self.shape_land();
 
-        for record in records {
-            let (cx, cy, cz) = (word(record, 0), word(record, 4), word(record, 8));
+        for (cx, cy, cz, cells) in records {
             // Records from elsewhere in a torn save are skipped whole, awake
             // cells and all, rather than queued at their bogus coordinates.
             let Some(s) = slot_index(cx, cy, cz) else { continue };
-            let mut c = Chunk::new();
-            for (i, cell) in record[12..].chunks_exact(2).enumerate() {
-                let cell = u16::from_le_bytes([cell[0], cell[1]]);
+            self.ensure_chunk(cx, cy, cz);
+            // Sparse records patch the generated chunk in place; dense ones
+            // replace it whole. They are the same list of cells.
+            let mut c = self.chunks[s].take().unwrap();
+            if cells.len() == CHUNK_VOL {
+                // A dense record replaces the chunk whole, as HUA3 loaded it.
+                c.shaped = [0; CHUNK_VOL / 64];
+            }
+            for (i, cell) in cells {
+                let i = i as usize;
                 c.blocks[i] = cell & 0xff;
                 c.data[i] = ((cell & AGE) >> 8) as u8;
                 c.shaped[i / 64] |= ((cell & HAND != 0) as u64) << (i % 64);
@@ -139,7 +251,8 @@ impl World {
                     self.enqueue(cx * CHUNK + lx, cy * CHUNK + ly, cz * CHUNK + lz);
                 }
             }
-            self.ensure_chunk(cx, cy, cz);
+            // A sparse record may name a cell twice; the later write is the
+            // world's truth, and its bit already landed above.
             c.find_emitters();
             self.chunks[s] = Some(c);
             self.modified[s] = true;

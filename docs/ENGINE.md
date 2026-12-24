@@ -164,6 +164,14 @@ As built; all GLSL is in `web/src/shaders.ts`.
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
 - Format `HUA3`, stored in IndexedDB (localStorage if that fails); the world is reconstructed by
   regenerating from the seed and applying deltas, which keeps saves small and exact.
+- A modified chunk is diffed against the chunk the seed grows. A quarter or less changed: a sparse
+  record — a tag word where the coordinates would sit, the count, then `(index, cell)` pairs at
+  4 bytes each. More than that: the dense record, unchanged since HUA3, so saves written before
+  sparse deltas load exactly as written. A chunk changed and changed back writes nothing.
+- The pristine chunk is regenerated once per modified chunk and then kept in memory (`pristine`):
+  generation is seed-true, so it cannot go stale until a load reseeds the world, which clears it.
+  The first save of a heavily built world pays the regeneration (190 ms at 810 chunks in a kernel
+  probe); every save after diffs against memory (8 ms).
 - A cell is 16 bits: its id, its age or pressure, whether the laws were still at work on it (so
   falling and burning resume), and whether hands shaped it.
 - A save that does not read whole is refused and the world left as it was: cut short, of unknown

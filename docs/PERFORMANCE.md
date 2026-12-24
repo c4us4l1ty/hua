@@ -169,5 +169,12 @@ neutral here (spawn 178.5 → 180.7 ms, overlook 143.5 → 143.9 ms, same build 
 kept only where the baseline (§0) is explicitly bandwidth-bound; the device arbitrates that too.
 `?q=N` pins a quality level and stops the governor, for measuring one level at a time.
 
+Save size and cost, measured for the H10 rung: a developed world built in the browser (platform,
+pillar, dug hole, a fire burnt out, 49 scattered blocks, 120 ticks) saved at 2,390 bytes across
+49 sparse records where dense wrote 402,036, and after an IndexedDB round-trip and a page reload
+every built thing read back. Kernel probe at 810 modified chunks: 14,004 bytes against 6,645,280
+dense, world hash equal after load; the first save took 190 ms regenerating pristine chunks, the
+next 8 ms diffing against the cache. The cache clears on load, when the seed changes.
+
 **Whether the potato now holds a playable rate is still unmeasured** — the `?fps` overlay line
 (fps, GPU ms, drawing size, chunks, draws, tris, Q level) from that device is the evidence needed.

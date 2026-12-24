@@ -319,7 +319,7 @@ pub extern "C" fn hua_far_mesh(w: *mut World, out: *mut u8, cap: usize) -> usize
 
 #[no_mangle]
 pub extern "C" fn hua_save(w: *mut World, out: *mut u8, cap: usize) -> usize {
-    let w = match unsafe { w.as_ref() } {
+    let w = match unsafe { w.as_mut() } {
         Some(w) => w,
         None => return 0,
     };

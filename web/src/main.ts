@@ -140,14 +140,16 @@ async function main(): Promise<void> {
   }
 
   const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-  // The baseline chips (PERFORMANCE §0): Intel HD/UHD, Mali-G51-class, Adreno 5xx and
+  // The baseline chips (PERFORMANCE §0): Intel HD/UHD, Mali-G51-class, Adreno 5xx and budget 6xx, and
   // software rasterizers, recognised by renderer name. On them multisampling costs
   // about 30% of a frame (measured) and buys little at the resolutions they run, so
   // the context is made without it; `?potato` forces the same path for testing.
   const params = new URLSearchParams(location.search);
   const gpuName = probeRendererName();
-  const potatoGpu = params.has('potato')
-    || /SwiftShader|Mali|PowerVR|Adreno\s*(?:\(TM\)\s*)?[1-5]\d\d|Intel\([^)]*\)\s*(HD|UHD)/i.test(gpuName);
+  // Adreno's budget 6xx (610-629) belongs with the 5xx: narrowed to 5xx only, a
+  // 619-class chip passed as strong, kept MSAA, and reported 20 fps at the floor.
+  const POTATO_GPU_RE = /SwiftShader|Mali|PowerVR|Adreno\s*(?:\(TM\)\s*)?(?:[1-5]\d\d|6[0-2]\d)|Intel(?:\(R\))?\s+(?:HD|UHD)/i;
+  const potatoGpu = params.has('potato') || POTATO_GPU_RE.test(gpuName);
   const renderer = new Renderer(canvas, kernel, { antialias: !potatoGpu });
   const ui = new UI();
   const book = new Book($('book-list'), $('book-count'));
@@ -173,6 +175,7 @@ async function main(): Promise<void> {
   };
 
   const enterGame = (): void => {
+    entered = true;
     overlay.classList.add('hidden');
     canvas.focus({ preventScroll: true });
     sfx.init();
@@ -213,6 +216,9 @@ async function main(): Promise<void> {
     { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: 0, flatFar: true },
     { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: 0, flatFar: true, flatTerrain: true },
     { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: 0, flatFar: true, flatTerrain: true },
+    // The basement below the floor (Q10): no grass at all. Reached only when Q9
+    // still misses the frame budget; the governor finds it on its own.
+    { rd: 2, dpr: 0.4, mp: 0.25, grass: 0, blades: 0, forest: 0, flatFar: true, flatTerrain: true },
   ];
   let qLevel = coarsePointer ? 5 : 0;
   let qBest = coarsePointer ? 2 : 0;
@@ -238,7 +244,9 @@ async function main(): Promise<void> {
   let goodChecks = 0;
   const SIM_DT = coarsePointer ? 1 / 10 : 1 / 12;
   let simAcc = 0;
-  let tod = 0.32; // morning
+  let entered = false;
+  let tod = 0.32; // morning; held there until the valley is entered, so night
+  // never falls on the title screen (a device report: near-black title view)
   let last = performance.now();
   let fps = 0;
   let frames = 0;
@@ -377,7 +385,7 @@ async function main(): Promise<void> {
           kernel.tick(1);
           simTicks++;
           simAcc -= SIM_DT;
-          tod = (tod + SIM_DT / DAY_SECONDS) % 1;
+          if (entered) tod = (tod + SIM_DT / DAY_SECONDS) % 1;
         }
         witness();
       } catch (err) {
@@ -466,7 +474,8 @@ async function main(): Promise<void> {
         `  |  tick ${simTicks}${simBroken ? ' (sim halted)' : ''}\n` +
         `${player.fly ? 'FLY' : player.onGround ? 'ground' : 'air'}  |  ` +
         `${input.locked ? 'mouse-lock' : 'drag-look'}  |  Q${qLevel} rd${renderDist}  |  ` +
-        `look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}${lastError ? `\n${lastError}` : ''}`,
+        `look ${highlight ? `${highlight.x},${highlight.y},${highlight.z}` : '—'}${lastError ? `\n${lastError}` : ''}` +
+        `\n${gpuName.slice(0, 44)}`,
       );
     }
   };

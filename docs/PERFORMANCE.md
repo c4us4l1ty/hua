@@ -176,5 +176,12 @@ every built thing read back. Kernel probe at 810 modified chunks: 14,004 bytes a
 dense, world hash equal after load; the first save took 190 ms regenerating pristine chunks, the
 next 8 ms diffing against the cache. The cache clears on load, when the seed changes.
 
+Device report after the floor landed: still ~20-23 fps. Causes found and fixed: budget Adreno
+6xx (610-629) was not recognised as a baseline chip, so multisampling stayed on (detection
+widened, corpus in `tools/gpu-smoke.mjs`); and the ladder grew Q10 below the floor — grass off,
+0.4 DPR, 0.25 far scale — for the governor to reach when Q9 still misses budget. The `?fps`
+overlay now prints the GPU renderer name, so the next device report names its chip. Whether
+that closes the gap is the re-measurement still owed.
+
 **Whether the potato now holds a playable rate is still unmeasured** — the `?fps` overlay line
 (fps, GPU ms, drawing size, chunks, draws, tris, Q level) from that device is the evidence needed.

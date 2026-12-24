@@ -369,8 +369,10 @@ void main() {
   bool clump = fract(a_tuft.x * 0.381) < 0.26;
   root.xz += vec2(cos(turn), sin(turn)) * sqrt(h2) * (clump ? 0.16 : 0.48);
   float tall = kind == 1 ? 0.78 : kind == 2 ? 0.40 : kind == 3 ? 0.50 : 0.36;
+  float camXZ = distance(root.xz, u_cam.xz);
   float height = tall * (clump ? 0.75 + 0.5 * h3 : 0.45 + h3 * 0.5)
-    * (1.0 - smoothstep(u_reach * 0.6, u_reach, distance(root.xz, u_cam.xz)));
+    * (1.0 - smoothstep(u_reach * 0.6, u_reach, camXZ))
+    * smoothstep(0.45, 1.7, camXZ); // no tuft swallows the camera standing in it
   float lean = clump ? a_tuft.x * 0.0246 + float(blade) * 2.39996 : h4 * 6.2831853;
   float bend = (kind == 2 ? 0.85 : clump ? 0.35 + 0.75 * h2 : 0.35 + 0.5 * h2) * height;
   float sway = (sin(u_time * 1.7 + root.x * 0.6 + root.z * 0.45 + h2 * 2.0) + 0.5 * sin(u_time * 3.1 + root.z)) * 0.06 * height;

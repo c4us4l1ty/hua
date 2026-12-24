@@ -322,5 +322,5 @@ Performance, round three:
   commit, reason recorded). Policy gains R7 (derived field list; a synthetic dead
   field fails the gate). Also fixed: `tools/golden.mjs` printed the u64 hash as signed
   i64, so any future hash with the top bit set would have failed spuriously.
-- Gates all pass locally (`npm run gate`). First CI run for this commit: **unverified
-  until observed.**
+- Gates all pass locally (`npm run gate`). CI run `51620736997` for this commit:
+  **green**, both jobs — golden `d7181c2d705d9161` agreed on GitHub's runner.

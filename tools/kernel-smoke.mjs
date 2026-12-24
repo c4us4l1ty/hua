@@ -15,6 +15,7 @@ const ok = (name, cond) => {
 ok(`chunk_size = 16`, ex.hua_chunk_size() === 16);
 ok(`version = ${ex.hua_version()}`, ex.hua_version() === 1);
 ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 27);
+ok('golden export present (hua_golden_hash)', typeof ex.hua_golden_hash === 'function');
 
 // Fixtures build around the origin, which need not be near where the player
 // arrives, so its columns are made resident. Platforms stand at SKY, above any

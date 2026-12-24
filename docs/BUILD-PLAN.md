@@ -54,13 +54,16 @@ Consequences:
   odderon's position, so it is a discipline we can copy rather than a limitation we suffer.
 - The wasm target's `std` is available; `Vec`/`String`/`Box` work. No threads, no filesystem.
 
-### 2.2 CI (unverified)
+### 2.2 CI (added 2026-12-24, DECISIONS D18)
 
-The repo has **no GitHub Actions workflow**, and the available token cannot read the Actions
-settings. GitHub Actions is available on public repos, but a workflow has to be pushed to test it.
-The user reports a run can take **~30 min**; that is a large fraction of the remaining budget, so
-CI is treated as an **optional gate**, not the compiler of record. Local `@rustbin` is the compiler
-of record. **Open decision 4.**
+`.github/workflows/ci.yml` runs two jobs: kernel policy + typecheck (fast, no toolchain), then
+wasm build + kernel-smoke + perf-smoke + golden. It mirrors the local record, `npm run gate`;
+local `@rustbin` remains the compiler of record for iteration, since developing against a
+remote queue is how a 3-day budget dies. This closes Q4's "no CI during the window" stance.
+Historical note, kept honest: when §2.2 first said this (2026-12-22), no workflow existed and
+the token could not read Actions settings — a workflow has to be pushed to be tested, and the
+first run's result belongs in §7 when observed. Until then CI here is *written*, not yet
+*verified*; the same commands all pass locally.
 
 ### 2.3 Repository layout (planned)
 
@@ -127,7 +130,7 @@ then `npm run build:wasm`.
 | Potato frame rate | Medium | Budget first; render/sim radius are the levers; greedy meshing is the reserve. |
 | Look judged only from software-rendered screenshots | Medium | Compare the same views before and after ([`ART-DIRECTION.md`](ART-DIRECTION.md) §6); play it on real hardware. |
 | Toolchain fragility | Low | `@rustbin` verified; the wasm is committed-adjacent build output and can be rebuilt. |
-| CI latency (~30 min) | Medium | Local compile is the record; CI optional. |
+| CI latency (~30 min) | Medium | Local `npm run gate` is the record; CI mirrors it and stays fast deterministic gates only (D18). |
 
 ## 6. What "done" means for the slice
 
@@ -281,3 +284,22 @@ Performance, round three:
 - Saves are format HUA3; saves from the first build are not read.
 - Frame time rose severalfold on the software rasterizer ([`PERFORMANCE.md`](PERFORMANCE.md) §7).
   The open risk is frame rate on the Intel UHD and Android 8 baseline: **measure there next.**
+
+### 2026-12-24 (S2: determinism proven — golden hash, kernel policy, CI)
+
+- Sophistication rung S2 ([`DECISIONS.md`](DECISIONS.md) D18, [`ENGINE.md`](ENGINE.md) §4):
+  the golden scenario (seed 12345, scripted edits, 600 ticks across gravity, flow, fire,
+  heat, phase change, meet and growth) hashes identically natively and in wasm —
+  `67a5db64c87343ac`, committed in `tools/golden.txt`, checked by `tools/golden.mjs`.
+  `ci/kernel-policy.sh` enforces R1–R6 by grep; `.github/workflows/ci.yml` mirrors
+  `npm run gate`. Kernel-smoke grows by one check (golden export present): 85/85 PASS.
+- Float classification recorded in ENGINE §4. One grandfathered state-path hazard: the
+  arrival track's `.sin()` in `world.rs` — replacing it changes generated land and breaks
+  HUA3 saves (D12), so policy R1 exempts exactly that line until the next worldgen change.
+- Found en route: the @rustbin rustc package ships **no host std** (empty
+  `lib/rustlib/<host>/lib`), so `tools/rust-toolchain.mjs` now installs and copies the host
+  `rust-std` package as well; without it the native golden example cannot build.
+- The compiler states the next rung's debt plainly: `melt`/`boil` are never read (the phase
+  table in `sim.rs` is hard-coded) — S1 makes the material table drive the laws.
+- Gates all pass locally (`npm run gate`: typecheck, policy, wasm, kernel-smoke 85/85,
+  perf-smoke, golden). First GitHub Actions run: **unverified until observed.**

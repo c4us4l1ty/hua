@@ -29,7 +29,8 @@ and when two documents disagree, [`DECISIONS.md`](DECISIONS.md) decides.
 `web/`. The target date is 2026-12-25.
 
 - Build: `npm ci`, `npm run rust:install`, `npm run build:wasm`, then `npm run dev` or `npm run build`.
-- Gates: `npm run typecheck`, `node tools/kernel-smoke.mjs`, `node tools/perf-smoke.mjs`. There is no
-  CI ([`DECISIONS.md`](DECISIONS.md) Q4).
+- Gates: `npm run typecheck`, `node tools/kernel-smoke.mjs`, `node tools/perf-smoke.mjs`,
+  `node tools/golden.mjs` (native == wasm determinism) and `bash ci/kernel-policy.sh` — all
+  under `npm run gate`, and in CI (`.github/workflows/ci.yml`; [`DECISIONS.md`](DECISIONS.md) D18).
 - **Not verified:** frame rate on the baseline hardware. Frames cost several times the first
   build's on the software rasterizer ([`PERFORMANCE.md`](PERFORMANCE.md) §7).

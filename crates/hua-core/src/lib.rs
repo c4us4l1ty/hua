@@ -8,6 +8,10 @@
 
 mod blocks;
 mod far;
+/// The golden-scenario gate (ENGINE §4). Public so the native example in
+/// `examples/golden.rs` runs the identical code the wasm export below runs;
+/// the game itself never calls it.
+pub mod golden;
 mod mesh;
 mod noise;
 mod paint;
@@ -364,6 +368,16 @@ pub extern "C" fn hua_world_hash(w: *mut World) -> u64 {
         }
     }
     h
+}
+
+/// The golden-scenario hash (ENGINE §4, DECISIONS D18): `seed` → hash over
+/// one scripted worldgen+sim scenario, computed by this kernel on this
+/// target. Tool-facing (`tools/golden.mjs` compares native vs wasm vs the
+/// committed `tools/golden.txt`); the game never calls it. Additive exports
+/// do not bump `VERSION`.
+#[no_mangle]
+pub extern "C" fn hua_golden_hash(seed: u32) -> u64 {
+    golden::scenario_hash(seed as u64)
 }
 
 // ------------------------------------------------------------ player

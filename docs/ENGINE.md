@@ -51,9 +51,29 @@ A new block is a new row — never a new code path.
 | No hash-order dependence | No `HashMap` in the kernel; indexed structures only. |
 | Time is an argument | `tick: u64`; no `Instant::now`. |
 | Fixed tick | Simulation advances in whole ticks; rendering presents the last state. |
-| Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash. |
+| Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash (`tools/kernel-smoke.mjs`). |
+| Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrap (2026-12-24): `67a5db64c87343ac`. |
+| The rules above are grep-enforced | `ci/kernel-policy.sh`, rules R1–R6, run locally (`npm run check:policy`) and in CI ([`DECISIONS.md`](DECISIONS.md) D18). |
 
-Post-slice, this becomes a golden hash (native vs wasm) as in odderon.
+**Floats, classified (2026-12-24, D18).** Only code that can change stored state must agree
+bit-for-bit across targets; everything else may differ in the last ulp harmlessly.
+
+- **STATE** — worldgen, sim, light, save (`blocks.rs`, `noise.rs`, `save.rs`, `sim.rs`,
+  `world.rs`): no host transcendentals and no `mul_add` (policy R1/R5), seeded integer
+  hashing, `BTreeSet`-ordered worklists (R3). One grandfathered exception: the arrival
+  track's `(dz * 0.45).sin()` in `world.rs`. Replacing it changes generated land, which
+  breaks HUA3 saves ([`DECISIONS.md`](DECISIONS.md) D12); it must go away at the next
+  worldgen/save-format change. Policy R1 exempts exactly that line and nothing else.
+- **PRESENTATION** — `paint.rs`, `mesh.rs`, `view.rs`, `sky.rs`, `particles.rs`: libm
+  freely; deliberately not golden-covered. A differing last ulp changes pixels, not state.
+- **BORDERLINE** — `player.rs` (f64 `sin`/`cos` over yaw/pitch): not exercised by the
+  golden scenario, because player inputs are not logged yet. Any replay feature must log
+  quantized inputs (or integerize this code) before trusting a hash.
+
+An intentional worldgen/sim/light change — or a change to the scenario in
+`crates/hua-core/src/golden.rs` — changes the golden hash. Update `tools/golden.txt`
+(`node tools/golden.mjs --update`) and say why in the same commit. An unintentional
+change is a bug with a number attached.
 
 ## 5. Worldgen
 

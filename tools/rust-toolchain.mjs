@@ -34,7 +34,11 @@ if (!hostTriple) {
 const RUSTC_PKG = `@rustbin/rustc-${RUST_VERSION}-${hostTriple}`;
 const CARGO_PKG = `@rustbin/cargo-${RUST_VERSION}-${hostTriple}`;
 const STD_WASM_PKG = `@rustbin/rust-std-${RUST_VERSION}-wasm32-unknown-unknown`;
-const PKGS = [RUSTC_PKG, CARGO_PKG, STD_WASM_PKG];
+// The rustc package ships no std at all (verified 2026-12-24: lib/rustlib/<host>/lib
+// is empty). The host std is needed by the native golden example (DECISIONS D18);
+// the wasm std by the game build. Both are copied into the one sysroot below.
+const STD_HOST_PKG = `@rustbin/rust-std-${RUST_VERSION}-${hostTriple}`;
+const PKGS = [RUSTC_PKG, CARGO_PKG, STD_WASM_PKG, STD_HOST_PKG];
 
 function rustcPrefix() {
   return path.join(PREFIX, 'node_modules', RUSTC_PKG, 'rustc');
@@ -46,7 +50,11 @@ export function isInstalled() {
 
 export function install() {
   fs.mkdirSync(PREFIX, { recursive: true });
-  if (!isInstalled()) {
+  // Fetch when anything is missing — not only when rustc is: earlier versions
+  // installed fewer packages, and an already-present rustc must not mask a
+  // std package added later (verified 2026-12-24 with the host std).
+  const missing = !isInstalled() || PKGS.some((p) => !fs.existsSync(path.join(PREFIX, 'node_modules', p)));
+  if (missing) {
     console.log('[rust] installing @rustbin toolchain into .rustbin/ (one-time, ~400 MB)…');
     execSync(`npm install --prefix "${PREFIX}" ${PKGS.join(' ')} --no-audit --no-fund`, {
       stdio: 'inherit',
@@ -54,16 +62,26 @@ export function install() {
     });
   }
 
-  // The rustc package ships only the host std. Copy the wasm32 std into its sysroot
-  // so `cargo build --target wasm32-unknown-unknown` resolves core/std.
+  // Copy each std into the rustc sysroot under its target triple, so both
+  // `cargo build --target wasm32-unknown-unknown` (the game) and a plain host
+  // `cargo run` (the native golden example) resolve core/std. Presence is
+  // tested by a libstd* file, not the directory: the rustc package ships an
+  // empty lib/rustlib/<host>/lib directory.
   const sysroot = path.join(rustcPrefix(), 'lib', 'rustlib');
-  const src = path.join(
-    PREFIX, 'node_modules', STD_WASM_PKG, `rust-std-wasm32-unknown-unknown`, 'lib', 'rustlib', 'wasm32-unknown-unknown',
-  );
-  const dst = path.join(sysroot, 'wasm32-unknown-unknown');
-  if (!fs.existsSync(dst)) {
-    if (!fs.existsSync(src)) throw new Error(`wasm32 std not found at ${src}`);
-    fs.cpSync(src, dst, { recursive: true });
+  const hasStd = (dst) => {
+    try {
+      return fs.readdirSync(path.join(dst, 'lib')).some((f) => f.startsWith('libstd'));
+    } catch {
+      return false;
+    }
+  };
+  for (const [pkg, triple] of [[STD_WASM_PKG, 'wasm32-unknown-unknown'], [STD_HOST_PKG, hostTriple]]) {
+    const src = path.join(PREFIX, 'node_modules', pkg, `rust-std-${triple}`, 'lib', 'rustlib', triple);
+    const dst = path.join(sysroot, triple);
+    if (!hasStd(dst)) {
+      if (!fs.existsSync(src)) throw new Error(`std for ${triple} not found at ${src}`);
+      fs.cpSync(src, dst, { recursive: true });
+    }
   }
 
   const cargoBin = path.join(PREFIX, 'node_modules', CARGO_PKG, 'cargo', 'bin');

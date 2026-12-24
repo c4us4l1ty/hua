@@ -39,6 +39,7 @@ the loser is corrected in the same commit. Do not add a reconciliation paragraph
 | D16 | **Saves store deltas between a chunk and the land the seed grows, not the chunk.** Changed cells at 4 bytes each under a tag word; a chunk over a quarter changed writes the old dense record. The pristine form is cached per modified chunk at its first save and cleared on load. | Dense wrote 8 KB per touched chunk: 402 KB for ~50 chunks measured in the browser. Sparse wrote 2.4 KB for the same world, and re-saving costs milliseconds. Old dense saves still load. `save.rs`. |
 | D17 | **Budget Adreno 6xx (610-629) is baseline, and the ladder has a basement.** Detection widened from Adreno 5xx only; Q10 (no grass, 0.4 DPR) sits below the Q8-Q9 floor for the governor to find. The `?fps` overlay prints the GPU name so the next report names its chip. | A device still reported 20-23 fps after the floor: a 619-class chip the narrow pattern waved through as strong kept multisampling on. `tools/gpu-smoke.mjs` holds the corpus so the pattern cannot narrow again unnoticed. |
 | D16 | **Rust does the computing; TypeScript drives the browser.** The player, streaming, culling and draw order, the day's light, particles, textures and sound samples are in the kernel. | The user's instruction of 2026-12-22. Same draw calls at 8 viewpoints and same 4,000-step walks as the TypeScript it replaced; boot painting 109 → 37 ms. [`ENGINE.md`](ENGINE.md) §8. |
+| D18 | **Determinism is proven, not asserted.** The golden scenario (`crates/hua-core/src/golden.rs`: seed 12345, scripted edits, 600 ticks) runs as identical Rust natively and in wasm; `tools/golden.mjs` compares both sides with the committed `tools/golden.txt`. `ci/kernel-policy.sh` enforces ENGINE §4/§8 by grep (R1–R6), and `.github/workflows/ci.yml` mirrors the local record (`npm run gate`). Kernel floats are classified STATE / PRESENTATION / BORDERLINE ([`ENGINE.md`](ENGINE.md) §4); only STATE is bit-locked. Closes Q8; supersedes Q4. | 2026-12-24: `67a5db64c87343ac` — native == wasm == golden.txt on first bootstrap. Negative tests: tampered golden.txt, injected `HashMap`, injected `sin()` in `noise.rs` each fail their gate. The @rustbin rustc package ships no host std, so `tools/rust-toolchain.mjs` now also installs and copies the host `rust-std` package. |
 
 ## 3. Decisions closed 2026-12-22 (user selection)
 
@@ -47,7 +48,7 @@ the loser is corrected in the same commit. Do not add a reconciliation paragraph
 | **Q1** | **Stack.** | **A — Rust core + TypeScript/WebGL2.** Rust kernel → `wasm32-unknown-unknown`; TS for the browser (raw WebGL2 calls, UI, input, audio, storage; D16); zero external crates; one-way pointer boundary. | User selected `rust_ts`. Toolchain verified locally. |
 | **Q2** | **Scope.** | **Full slice H0–H9.** Worldgen, FPS controls, mining/building, fire/water/heat/phase/gravity, plant growth, day/night, saving, mobile + menus. | User selected `full`. |
 | **Q3** | **Art.** | **Painterly**, muted; zero binary assets. Now defined by the reference image (D9). | User selected `painterly`, then supplied the reference. |
-| **Q4** | **CI.** | **Local `@rustbin` only, for now.** No GitHub Actions gate during the 3-day window; revisit after the slice ships. | User selected `local`. |
+| **Q4** | **CI.** | **Local `@rustbin` only, for now.** No GitHub Actions gate during the 3-day window; revisit after the slice ships. **Superseded 2026-12-24 by D18:** the workflow exists (`.github/workflows/ci.yml`); local `npm run gate` remains the fast record. | User selected `local`. |
 | **Q5** | **Save location.** | **IndexedDB** for chunks/world, **localStorage** for settings. | Chosen by the agent (minor); recorded for completeness. |
 
 ## 3b. Open decisions (non-blocking)
@@ -56,7 +57,6 @@ the loser is corrected in the same commit. Do not add a reconciliation paragraph
 | --- | --- | --- |
 | Q6 | Render distance default | 4 chunks (9×9 columns); adjustable in settings. |
 | Q7 | World height | 96 (6 chunks of 16). |
-| Q8 | Whether to add a golden-hash determinism gate | Post-slice, if replay sharing is wanted. |
 
 ## 4. Contradictions left open on purpose
 

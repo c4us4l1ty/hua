@@ -153,7 +153,8 @@ async function main(): Promise<void> {
   const potatoGpu = params.has('potato') || POTATO_GPU_RE.test(gpuName);
   const renderer = new Renderer(canvas, kernel, { antialias: !potatoGpu });
   const ui = new UI();
-  const book = new Book($('book-list'), $('book-count'));
+  const book = new Book($('book-list'), $('book-count'), $('book-asks'));
+  ui.setUnlocked(book.unlockedIds());
   const particles = new Particles(kernel);
   const sfx = new Sfx(kernel);
   const colorOf = (id: number): [number, number, number] => {
@@ -379,7 +380,16 @@ async function main(): Promise<void> {
     if (events.length > 0) dirtySinceSave = true;
     for (let i = 0; i < events.length; i += 6) {
       const [x, y, z, from, to, cause] = events.subarray(i, i + 6);
-      if (book.witness(from, to, cause)) {
+      const res = book.witness(from, to, cause);
+      if (res.completed) {
+        ui.announce(Book.line(from, to, cause));
+        sfx.discovery(from, to);
+        ui.setUnlocked(book.unlockedIds());
+        const unlock = res.completed.unlocks;
+        ui.toast(unlock !== null
+          ? `The Book asks no more: ${res.completed.title} — ${MATTER[unlock].name} joins your hand.`
+          : `The Book asks no more: ${res.completed.title}. The Book is satisfied — for now.`);
+      } else if (res.fresh) {
         ui.announce(Book.line(from, to, cause));
         sfx.discovery(from, to);
       }

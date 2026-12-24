@@ -382,3 +382,21 @@ Performance, round three:
   out-of-range stamps); the tool gained a zero-frame (empty) scroll self-check. Verified
   by a cold `npm run gate` (wiped target + wasm) and a 200-case codec round-trip fuzz.
   CI run `51625355850` **green**, both jobs.
+
+### 2026-12-24 (S7: the Book asks — progression by knowledge)
+
+- The playable loop Hua always described: the Book of Transformations now *asks* for six
+  transformations (stone from the sea, it catches, a garden, glass from sand, it boils,
+  quenched). First witness completes an ask and puts new matter in the hand — fire, lava,
+  ice, glass, cobble were free in the palette; now they are earned. Starter hand: dirt,
+  stone, sand, water, log, seed, planks. Rules are pure (`web/src/asks.js`, shared with
+  `tools/asks-smoke.mjs`: 46 checks in gate + CI); completion is order-free, once-only;
+  legacy Book saves migrate by entry-proven completion so existing players lose nothing.
+- Kernel change (one row): sand declares `melt 1100 → GLASS`. Chosen by probe: at 1200 K
+  sand *in* lava melts but sand beside one lava cell equilibrates at 1161 K — unreachable;
+  at 1100 K both paths work (glass at tick 31 beside a single lava cell) and fire (900 K)
+  still cannot reach it. The closure battery auto-grew 88 → 90 cases from the row change;
+  golden unchanged (its scenario never heats sand). Laws panel updated to teach it.
+- Client: Book panel renders the asks with hints and completion state; hotbar dims locked
+  slots and refuses selection with a pointer to the Book; completion announces + toasts
+  the unlock by name. No kernel behaviour changes beyond the sand row.

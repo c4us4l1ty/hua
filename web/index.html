@@ -75,6 +75,7 @@
     .slot::after { content: ""; width: 22px; height: 3px; border-radius: 2px; background: var(--swatch); }
     .slot.sel { background: rgba(234,240,247,.16); border-color: rgba(234,240,247,.55); }
     .slot.sel small { color: var(--ink); }
+    .slot.locked { opacity: .35; filter: saturate(.15); }
 
     #inscription { position: absolute; right: 12px; bottom: calc(96px + env(safe-area-inset-bottom, 0px));
       width: min(268px, calc(100vw - 24px)); padding: 11px 13px; display: flex; gap: 11px; opacity: 0; transition: opacity .15s; }
@@ -110,6 +111,12 @@
     .panel h2 [data-glyph] { font-size: 25px; color: var(--accent); }
     .panel p { margin: 6px 0; font-size: 13px; line-height: 1.5; }
     .panel .foot { margin-top: 10px; font-style: italic; color: var(--soft); font-size: 12px; }
+    #book-asks { display: flex; flex-direction: column; gap: 5px; margin: 8px 0 10px; }
+    .asks-head { font-size: 12px; font-weight: 600; color: var(--accent); letter-spacing: .04em; }
+    .ask { display: flex; flex-direction: column; font-size: 13px; }
+    .ask .ask-hint { font-size: 11px; color: var(--soft); padding-left: 18px; }
+    .ask.done { opacity: .55; }
+    .ask.done .ask-hint { color: var(--accent); }
     .panel button { margin-top: 10px; padding: 8px 14px; border: 0; border-radius: 999px; background: var(--ink);
       color: #15202e; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
     #book-list { display: flex; flex-direction: column; gap: 9px; margin-top: 8px; }
@@ -193,6 +200,7 @@
     <div id="discovery" class="glass"></div>
     <div id="book" class="glass panel" title="Close">
       <h2><i data-glyph="化书"></i> Book of Transformations</h2>
+      <div id="book-asks"></div>
       <p id="book-count"></p>
       <div id="book-list"></div>
       <button id="btn-scroll" type="button">Export this session as a scroll (.hus)</button>
@@ -202,7 +210,7 @@
       <h2><i data-glyph="法"></i> The laws so far</h2>
       <p>The world rests at <b>293 K</b>. Heat spreads cell to cell, faster through conductive matter.</p>
       <p>Water boils at <b>373 K</b>; steam condenses below 368 K. Ice and snow melt above <b>274 K</b>, and nothing here is cold enough to make more.</p>
-      <p>Molten stone holds <b>1300 K</b>. Where water meets it there is stone and steam. Stone would melt at 1500 K, hotter than anything here.</p>
+      <p>Molten stone holds <b>1300 K</b>. Where water meets it there is stone and steam. Stone would melt at 1500 K, hotter than anything here. Sand held in great heat becomes glass.</p>
       <p>What can burn catches fire beside flame or molten stone, then burns out to nothing, or to ash.</p>
       <p>Plants grow only in light (8 or more) with soil or water beside them. Sand, gravel and ash fall. Everything else is these rules, compounding.</p>
       <p class="foot">Observe, guess, try, discover. L or tap to close.</p>

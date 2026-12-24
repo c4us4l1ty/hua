@@ -3,6 +3,10 @@
 
 import { GLYPHS } from './glyphs';
 import { CAUSES, MATTER, PALETTE } from './matter';
+import {
+  ASKS, applyAsk, createAskState, mergeAskState, unlockedIds as askUnlockedIds,
+  type Ask, type AskState,
+} from './asks.js';
 
 /** A brush character as inline SVG. */
 export function glyph(ch: string, cls = 'g'): SVGSVGElement {
@@ -43,13 +47,32 @@ const BOOK_KEY = 'hua.book';
 export class Book {
   private entries: Entry[] = [];
   private known = new Set<string>();
+  private asks: AskState = createAskState();
 
-  constructor(private list: HTMLElement, private count: HTMLElement) {
+  constructor(private list: HTMLElement, private count: HTMLElement, private asksEl: HTMLElement) {
+    let savedDone: unknown;
     try {
-      const saved = JSON.parse(localStorage.getItem(BOOK_KEY) ?? '[]') as Entry[];
-      for (const e of saved) if (MATTER[e.from] && MATTER[e.to] && CAUSES[e.cause]) this.add(e);
+      const raw = JSON.parse(localStorage.getItem(BOOK_KEY) ?? '[]') as
+        | Entry[]
+        | { entries?: Entry[]; asks?: unknown };
+      // Legacy saves are a bare entries array; current saves carry the asks'
+      // completion list beside them. Either way the entries themselves prove
+      // completions (mergeAskState), so no discovery is ever lost (D22).
+      const savedEntries = Array.isArray(raw) ? raw : raw.entries;
+      savedDone = Array.isArray(raw) ? undefined : raw.asks;
+      if (Array.isArray(savedEntries)) {
+        for (const e of savedEntries) if (MATTER[e.from] && MATTER[e.to] && CAUSES[e.cause]) this.add(e);
+      }
     } catch { /* a torn page is an empty book */ }
+    this.asks = mergeAskState(savedDone, this.entries);
     this.render();
+    this.renderAsks();
+  }
+
+  private persist(): void {
+    try {
+      localStorage.setItem(BOOK_KEY, JSON.stringify({ entries: this.entries, asks: this.asks.done }));
+    } catch { /* private mode */ }
   }
 
   private add(e: Entry): boolean {
@@ -60,13 +83,44 @@ export class Book {
     return true;
   }
 
-  /** Returns true the first time this kind of change is seen. */
-  witness(from: number, to: number, cause: number): boolean {
-    if (!MATTER[from] || !MATTER[to] || !CAUSES[cause]) return false;
-    if (!this.add({ from, to, cause })) return false;
-    try { localStorage.setItem(BOOK_KEY, JSON.stringify(this.entries)); } catch { /* private mode */ }
-    this.render();
-    return true;
+  /**
+   * Inscribe one witnessed transformation. `fresh` is true the first time
+   * this kind of change is seen; `completed` is the ask it answered, if any
+   * (an ask completes even for an already-inscribed transformation, e.g.
+   * the first witness after a legacy save that hydrate already covered —
+   * normally null then, since load-time merge completes it first).
+   */
+  witness(from: number, to: number, cause: number): { fresh: boolean; completed: Ask | null } {
+    if (!MATTER[from] || !MATTER[to] || !CAUSES[cause]) return { fresh: false, completed: null };
+    const fresh = this.add({ from, to, cause });
+    const completed = applyAsk(this.asks, from, to, cause);
+    if (fresh || completed) {
+      this.persist();
+      this.render();
+      if (completed) this.renderAsks();
+    }
+    return { fresh, completed };
+  }
+
+  /** Block ids the Book has put in the hand: starter matter plus ask rewards. */
+  unlockedIds(): number[] {
+    return askUnlockedIds(this.asks);
+  }
+
+  private renderAsks(): void {
+    const head = el('div', 'asks-head', `The Book asks (${this.asks.done.length}/${ASKS.length})`);
+    const rows = ASKS.map((a) => {
+      const done = this.asks.done.includes(a.id);
+      const reward = a.unlocks !== null
+        ? ` — ${MATTER[a.unlocks].name} joins your hand`
+        : ' — the Book is satisfied';
+      return el(
+        'div', done ? 'ask done' : 'ask',
+        el('span', 'ask-title', `${done ? '✓ ' : '○ '}${a.title}`),
+        el('span', 'ask-hint', done ? reward : a.hint),
+      );
+    });
+    this.asksEl.replaceChildren(head, ...rows);
   }
 
   static line(from: number, to: number, cause: number): HTMLElement {
@@ -96,6 +150,8 @@ export class UI {
   private inscribed = -1;
   private toastTimer = 0;
   private slots: HTMLElement[] = [];
+  /** Matter the Book has unlocked; everything until main.ts sets the real set. */
+  private unlocked: ReadonlySet<number> = new Set(PALETTE);
   selected = 0;
   onSelect: (i: number) => void = () => {};
 
@@ -115,15 +171,36 @@ export class UI {
     this.setSelected(0);
   }
 
-  setSelected(i: number): void {
+  private select(i: number): void {
     this.selected = i;
     this.slots.forEach((s, k) => s.classList.toggle('sel', k === i));
     this.slots[i]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     this.onSelect(i);
   }
 
+  /** Choose a slot — unless the Book has not unlocked its matter yet. */
+  setSelected(i: number): void {
+    if (!this.unlocked.has(PALETTE[i])) {
+      this.toast('Locked — the Book asks. Press B to see what it wants.');
+      return;
+    }
+    this.select(i);
+  }
+
+  /** Apply the Book's unlocked set: locked slots dim; selection never rests on one. */
+  setUnlocked(ids: Iterable<number>): void {
+    this.unlocked = new Set(ids);
+    this.slots.forEach((s, i) => s.classList.toggle('locked', !this.unlocked.has(PALETTE[i])));
+    if (!this.unlocked.has(PALETTE[this.selected])) {
+      const first = PALETTE.findIndex((id) => this.unlocked.has(id));
+      if (first >= 0) this.select(first);
+    }
+  }
+
   selectedBlock(): number {
-    return PALETTE[this.selected];
+    const id = PALETTE[this.selected];
+    if (this.unlocked.has(id)) return id;
+    return PALETTE.find((x) => this.unlocked.has(x)) ?? PALETTE[0];
   }
 
   setDebug(text: string): void {

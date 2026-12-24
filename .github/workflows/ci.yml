@@ -43,6 +43,8 @@ jobs:
         run: node tools/closure-smoke.mjs
       - name: Proof-of-Transformation replay (record, encode, replay, hash)
         run: node tools/replay-smoke.mjs
+      - name: The Book's asks (progression rules, starter/unlock map)
+        run: node tools/asks-smoke.mjs
       - name: Perf smoke (CPU-side costs)
         run: node tools/perf-smoke.mjs
       - name: Golden hash (native == wasm == committed)

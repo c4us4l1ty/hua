@@ -149,8 +149,8 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
     m(true, true, false, false, KIND_SOLID, 0, 0, 40, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
     // grass
     m(true, true, false, false, KIND_SOLID, 0, 0, 45, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
-    // sand — falls
-    m(true, true, false, false, KIND_SOLID, 0, 0, 35, 30, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false),
+    // sand — falls; held in great heat (1100 K, lava-class heat) it melts to glass
+    m(true, true, false, false, KIND_SOLID, 0, 0, 35, 30, 96, 1100, GLASS, 0, 0, 0, 0, 0, 0, 0, 0, true, false),
     // water — boils 373 K to steam, freezes 270 K to ice; spreads 6, every tick
     m(false, false, true, true, KIND_LIQUID, 0, 0, 0, 80, 255, 0, 0, 373, STEAM, 270, ICE, 0, 0, 1, 6, false, false),
     // log — burns

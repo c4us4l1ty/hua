@@ -296,6 +296,11 @@ impl World {
         if y < 0 || y >= WORLD_H {
             return AIR;
         }
+        // An unknown kind is refused outright: the cell is only written once its
+        // kind is known to the tables below (and everywhere else it can appear).
+        if (id as usize) >= BLOCK_COUNT {
+            return AIR;
+        }
         let cx = x.div_euclid(CHUNK);
         let cy = y.div_euclid(CHUNK);
         let cz = z.div_euclid(CHUNK);

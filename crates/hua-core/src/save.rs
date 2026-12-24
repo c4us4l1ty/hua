@@ -2,7 +2,7 @@
 // regenerated from the seed; only what the player changed is stored.
 
 use crate::blocks::BLOCK_COUNT;
-use crate::world::{lidx, Chunk, World, CHUNK, CHUNK_VOL};
+use crate::world::{lidx, Chunk, World, CHUNK, CHUNK_VOL, WCX, WCZ, WORLD_H};
 use std::collections::BTreeMap;
 
 // HUA3: the landforms changed, so deltas saved against older worldgen are void.
@@ -96,12 +96,21 @@ impl World {
         if !records.clone().all(|r| r[12..].chunks_exact(2).all(|cell| (cell[0] as usize) < BLOCK_COUNT)) {
             return false;
         }
+        // The player and spawn must lie inside the world: respawning at a torn
+        // header's y of two billion leaves the player fall-less in the sky.
+        let (px, pz) = (word(bytes, 16), word(bytes, 20));
+        let spawn = (word(bytes, 24), word(bytes, 28), word(bytes, 32));
+        let (bx, bz) = (WCX * CHUNK / 2, WCZ * CHUNK / 2);
+        let inside = |x: i32, z: i32, xlim: i32, zlim: i32| x >= -xlim && x < xlim && z >= -zlim && z < zlim;
+        if !inside(px, pz, bx, bz) || !inside(spawn.0, spawn.2, bx, bz) || !(0..WORLD_H).contains(&spawn.1) {
+            return false;
+        }
 
         self.seed = word(bytes, 4) as u32 as u64;
         self.tick = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        self.px = word(bytes, 16);
-        self.pz = word(bytes, 20);
-        self.spawn = (word(bytes, 24), word(bytes, 28), word(bytes, 32));
+        self.px = px;
+        self.pz = pz;
+        self.spawn = spawn;
         for s in 0..self.chunks.len() {
             self.chunks[s] = None;
             self.modified[s] = false;
@@ -115,6 +124,8 @@ impl World {
 
         for record in records {
             let (cx, cy, cz) = (word(record, 0), word(record, 4), word(record, 8));
+            // Records from elsewhere in a torn save are skipped whole, awake
+            // cells and all, rather than queued at their bogus coordinates.
             let Some(s) = slot_index(cx, cy, cz) else { continue };
             let mut c = Chunk::new();
             for (i, cell) in record[12..].chunks_exact(2).enumerate() {

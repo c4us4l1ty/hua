@@ -190,6 +190,9 @@ async function main(): Promise<void> {
 
   if (restored) ui.toast('World restored');
   else if (saved && canSave) ui.toast('Your saved world could not be opened. A copy is set aside.');
+  else if (!canSave) ui.toast(saved === undefined
+    ? 'Storage did not answer, so this visit will not be saved. Reload to try again.'
+    : 'Your saved world could not be opened, and no copy could be set aside either. This visit will not be saved.');
   player.unstick();
 
   // Quality levels, best first. Desktop starts at 0; touch devices start low
@@ -292,7 +295,7 @@ async function main(): Promise<void> {
 
   const doSave = () => {
     if (!canSave) {
-      ui.toast('Not saving: your old world did not open. Reload to try again.');
+      ui.toast('Not saving: storage is unavailable, or your old world did not open. Reload to try again.');
       return;
     }
     const data = kernel.save();

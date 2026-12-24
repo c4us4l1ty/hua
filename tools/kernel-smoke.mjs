@@ -549,6 +549,15 @@ ex.hua_world_free(w);
   ex.hua_set_block(b, 1, SKY + 2, 1, 14);
   ok('a save cut short or of unknown matter is refused, and the world left alone',
     load(b, good.slice(0, -1)) === 0 && load(b, strange) === 0 && ex.hua_get_block(b, 1, SKY + 2, 1) === 14);
+  const noSpawn = good.slice();
+  new DataView(noSpawn.buffer, noSpawn.byteOffset).setInt32(28, 2000000000, true); // spawn y
+  const farPlayer = good.slice();
+  new DataView(farPlayer.buffer, farPlayer.byteOffset).setInt32(16, 1000000, true); // player x
+  ok('a save whose spawn or player lies outside the world is refused, and the world left alone',
+    load(b, noSpawn) === 0 && load(b, farPlayer) === 0 && ex.hua_get_block(b, 1, SKY + 2, 1) === 14);
+  ex.hua_set_block(b, 1, SKY + 2, 1, 999);
+  ok('setting matter of no known kind is refused, and the cell left alone',
+    ex.hua_get_block(b, 1, SKY + 2, 1) === 14);
   ex.hua_world_free(a);
   ex.hua_world_free(b);
 }

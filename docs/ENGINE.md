@@ -165,8 +165,10 @@ As built; all GLSL is in `web/src/shaders.ts`.
   regenerating from the seed and applying deltas, which keeps saves small and exact.
 - A cell is 16 bits: its id, its age or pressure, whether the laws were still at work on it (so
   falling and burning resume), and whether hands shaped it.
-- A save that does not read whole is refused and the world left as it was. The page sets such a
-  save aside before writing a new one.
+- A save that does not read whole is refused and the world left as it was: cut short, of unknown
+  matter, or with its player or spawn outside the world. Setting matter of an unknown kind is
+  refused the same way. The page sets such a save aside before writing a new one, and says so at
+  boot when storage will not answer at all.
 - A save is a reading of the state, not a dump of it — the same principle as odderon's kilobyte saves.
 
 ## 12. Tests (what proves the engine)

@@ -38,7 +38,8 @@ export class InputManager {
   private keysDown = new Set<Action>();
   private touchDir = { forward: false, back: false, left: false, right: false };
   private touchJump = false;
-  private lockUnavailable = false;
+  /** The "pointer lock unavailable" warning has already been shown once. */
+  private lockWarned = false;
   private lookPointerId = -1;
   private movePointerId = -1;
   private lookLastX = 0;
@@ -98,7 +99,7 @@ export class InputManager {
   // --------------------------------------------------------------- pointer lock
   requestLock(): boolean {
     if (this.locked) return true;
-    if (this.lockUnavailable || this.isTouch) return false;
+    if (this.isTouch) return false;
     if (!('requestPointerLock' in this.canvas)) {
       this.handleLockUnavailable();
       return false;
@@ -118,12 +119,13 @@ export class InputManager {
   private handleLockUnavailable(): void {
     this.locked = false;
     this.hadLock = false;
-    if (!this.lockUnavailable) {
-      this.lockUnavailable = true;
-      this.fallbackLook = true;
+    this.fallbackLook = true;
+    // A refusal is often transient — Chrome rejects a re-lock for ~1.25 s after
+    // leaving one — so warn once but let the next click retry. Only a success
+    // clears fallbackLook (in pointerlockchange).
+    if (!this.lockWarned) {
+      this.lockWarned = true;
       this.onLockUnavailable();
-    } else {
-      this.fallbackLook = true;
     }
   }
 

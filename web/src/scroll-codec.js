@@ -154,6 +154,22 @@ export function decodeScroll(bytes) {
   for (let i = 0; i < nOps; i++) {
     ops.push({ frame: r32(), op: r32() });
   }
+  // Structural invariants every honest seal satisfies (the recorder cannot
+  // produce anything else); rejecting here keeps failures precise.
+  if (steps.length !== frames) {
+    throw new Error(`scroll header says ${frames} frames but carries ${steps.length} steps`);
+  }
+  for (const s of streams) {
+    if (s.calls < 1) throw new Error(`stream record at frame ${s.frame} has ${s.calls} calls (a frame always streams at least once)`);
+    if (s.frame > frames) throw new Error(`stream record frame ${s.frame} beyond ${frames} frames`);
+  }
+  for (const e of edits) {
+    if (e.frame > frames) throw new Error(`edit frame ${e.frame} beyond ${frames} frames`);
+    if (e.tick > ticks) throw new Error(`edit tick ${e.tick} beyond ${ticks} total ticks`);
+  }
+  for (const o of ops) {
+    if (o.frame > frames) throw new Error(`op frame ${o.frame} beyond ${frames} frames`);
+  }
   return { seed, ticks, frames, steps, edits, streams, ops, stateHash, playerHash };
 }
 

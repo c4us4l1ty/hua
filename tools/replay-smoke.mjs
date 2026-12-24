@@ -64,11 +64,14 @@ function streamN(view, w, x, z, reach, cap) {
   return calls;
 }
 
-// The boot warm-up both the game (main.ts) and replay perform before frame 0.
+// The boot sequence both the game (main.ts) and replay perform before
+// frame 0: unstick (spawn inside a tree lifts before anything streams),
+// set_player, then stream reach 1 until nothing is left to mesh.
 function boot(w, p, view) {
+  ex.hua_player_unstick(p, w);
   const [x, , z] = playerPos(p);
   ex.hua_world_set_player(w, x | 0, z | 0);
-  streamN(view, w, x, z, 1, Infinity);
+  streamN(view, w, x, z, 1, 100000); // cap is runaway protection; null ends it
 }
 
 // ------------------------------------------------------------ session A: record
@@ -282,6 +285,19 @@ if (fileArg) {
   check(decoded.stateHash === recorded.stateHash && decoded.playerHash === recorded.playerHash
     && decoded.steps.length === recorded.steps.length && decoded.edits.length === recorded.edits.length,
     `HUS1 round-trip (${bytes.length} bytes for ${recorded.frames} frames)`);
+  // The zero-frame export (Book opened before the first tick): seal right
+  // after boot and demand the replay's boot lands on the same hashes.
+  {
+    const w = ex.hua_world_new(777001);
+    const p = ex.hua_player_new(w);
+    const view = ex.hua_view_new();
+    boot(w, p, view);
+    const empty = {
+      seed: 777001, ticks: 0, frames: 0, steps: [], edits: [], streams: [], ops: [],
+      stateHash: u64(ex.hua_state_hash(w)), playerHash: u64(ex.hua_player_state_hash(p)),
+    };
+    verify(decodeScroll(encodeScroll(empty)), 'empty scroll');
+  }
   if (verify(decoded, 'replay')) {
     // Teeth: swing the gaze half a radian on the final frame. Mid-session
     // mutations can be absorbed (a respawn resyncs position and velocity);

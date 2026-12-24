@@ -370,3 +370,14 @@ Performance, round three:
   Kernel-smoke 89/89 (scroll-export checks); golden untouched at `d7181c2d705d9161`.
 - Gates: `npm run gate` (now incl. replay) all pass locally; CI run `51624692332` for
   this commit **green**, both jobs.
+- **Post-S4 end-to-end audit (same day)** — one critical catch: the recorder stamped
+  edits/ops/streams/seal with main.ts's `frames` counter, which the FPS meter resets
+  every 500 ms — every live scroll from a session over ~1 s had wrapping frame indices
+  (the headless tool never used that counter, so CI stayed green). The recorder now uses
+  its own monotonic `scrollFrame`. Also fixed: replay boot now mirrors the game's
+  pre-frame `unstick` (spawn-inside-foliage parity); the export blob URL is revoked after
+  a grace period (immediate revoke can cancel the download in Firefox); exports from a
+  restored save now warn at export time that replay-from-seed cannot match; the codec
+  rejects structurally impossible scrolls at decode (steps≠frames, zero stream calls,
+  out-of-range stamps); the tool gained a zero-frame (empty) scroll self-check. Verified
+  by a cold `npm run gate` (wiped target + wasm) and a 200-case codec round-trip fuzz.

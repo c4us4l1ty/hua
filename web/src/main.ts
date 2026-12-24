@@ -251,6 +251,11 @@ async function main(): Promise<void> {
   let last = performance.now();
   let fps = 0;
   let frames = 0;
+  // The scroll's frame counter (D21): monotonic for the whole session. This
+  // must NOT be `frames` — the FPS meter below resets that one every 500 ms,
+  // which would wrap every recorded frame index (found in the S4 audit; the
+  // headless tool never used the FPS counter, so CI could not see it).
+  let scrollFrame = 0;
   let fpsT = last;
   let highlight: RayHit | null = null;
   let simTicks = 0;
@@ -269,7 +274,7 @@ async function main(): Promise<void> {
   const doBreak = () => {
     const at = player.dig();
     if (!at) return;
-    scrollLog.edit(simTicks, frames, at.x, at.y, at.z, 0);
+    scrollLog.edit(simTicks, scrollFrame, at.x, at.y, at.z, 0);
     dirtySinceSave = true;
     particles.breakBurst(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.breakBlock(at.id);
@@ -277,7 +282,7 @@ async function main(): Promise<void> {
   const doPlace = () => {
     const at = player.place(ui.selectedBlock());
     if (!at) return;
-    scrollLog.edit(simTicks, frames, at.x, at.y, at.z, at.id);
+    scrollLog.edit(simTicks, scrollFrame, at.x, at.y, at.z, at.id);
     dirtySinceSave = true;
     particles.placePuff(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.placeBlock(at.id);
@@ -287,11 +292,11 @@ async function main(): Promise<void> {
   input.onPlace = doPlace;
   input.onSelectSlot = (i) => ui.setSelected(i);
   input.onToggleFly = () => {
-    scrollLog.op(frames, OP_TOGGLE_FLY);
+    scrollLog.op(scrollFrame, OP_TOGGLE_FLY);
     ui.toast(player.toggleFly() ? 'Fly on' : 'Fly off');
   };
   input.onRespawn = () => {
-    scrollLog.op(frames, OP_RESPAWN);
+    scrollLog.op(scrollFrame, OP_RESPAWN);
     player.respawn();
     ui.toast('Back at spawn');
   };
@@ -338,7 +343,7 @@ async function main(): Promise<void> {
   // step, edit, stream and op, and the hashes replay must reproduce — and
   // offer it as a file. `npm run check:replay` is the verifier.
   const exportScroll = (): void => {
-    const data = scrollLog.seal(kernel.seed, simTicks, frames, kernel.stateHash(), player.stateHash());
+    const data = scrollLog.seal(kernel.seed, simTicks, scrollFrame, kernel.stateHash(), player.stateHash());
     const bytes = encodeScroll(data);
     const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
@@ -346,10 +351,15 @@ async function main(): Promise<void> {
     a.href = url;
     a.download = `hua-scroll-${data.seed.toString(16)}-${data.ticks}t.hus`;
     a.click();
-    URL.revokeObjectURL(url);
+    // Revoking at once can cancel the download before the browser takes the
+    // blob (seen in Firefox); a few seconds' grace costs nothing.
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
     ui.toast(
       `Scroll exported (${(bytes.length / 1024).toFixed(1)} KB, ${data.frames} frames, ${data.ticks} ticks) — ` +
-      `state ${hashHex(data.stateHash)}`,
+      `state ${hashHex(data.stateHash)}` +
+      // A restored world did not begin at its seed, so a replay from the seed
+      // alone cannot reproduce it; say so at export, not at verification.
+      (restored ? ' — note: this visit began from a saved world, so replay-from-seed will not match.' : ''),
     );
   };
   $('btn-scroll').addEventListener('click', (e) => {
@@ -440,7 +450,7 @@ async function main(): Promise<void> {
         ? (rawDt > 0.04 ? 1.5 : 3)
         : (rawDt > 0.05 ? 2 : 7);
       renderer.stream(player.pos[0], player.pos[2], renderDist, budgetMs);
-      scrollLog.stream(frames, renderer.streamCalls, renderDist);
+      scrollLog.stream(scrollFrame, renderer.streamCalls, renderDist);
 
       highlight = player.aim();
       if (highlight) particles.smoulder(highlight.x, highlight.y, highlight.z);
@@ -453,6 +463,7 @@ async function main(): Promise<void> {
     }
 
     frames++;
+    scrollFrame++;
     if (now - fpsT > 500) {
       fps = (frames * 1000) / (now - fpsT);
       frames = 0;

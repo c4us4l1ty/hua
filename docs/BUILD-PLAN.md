@@ -324,3 +324,22 @@ Performance, round three:
   i64, so any future hash with the top bit set would have failed spuriously.
 - Gates all pass locally (`npm run gate`). CI run `51620736997` for this commit:
   **green**, both jobs — golden `d7181c2d705d9161` agreed on GitHub's runner.
+
+### 2026-12-24 (S3: closure battery + soak)
+
+- Sophistication rung S3 ([`DECISIONS.md`](DECISIONS.md) D20): expectations are
+  generated from the kernel's own table (`hua_material_rows`, stride 24) instead of
+  hand-listed in JS — spawn temperatures for all 27 ids, phase predictions at
+  threshold−1/threshold for every melt/boil/freeze row, inert solids at 200/373/2000 K,
+  and heat sources holding `source_k`. A seeded soak (900 random edits + 1200 ticks,
+  run twice) must reproduce its world hash (`95732b7c93688052`) with in-range ids and
+  temperatures, well-formed events, and no bedrock created in the edited volume.
+- The battery caught a real interaction on its first run: steam cools 1 K in its
+  processor *before* phase runs, so 369 K condenses in the same tick at the 368 K
+  threshold. Modelled in the predictor (sim behaviour unchanged — golden untouched),
+  and recorded in D20 rather than papered over.
+- Negative probe (ICE bypassed in `phase()`): battery fails naming the row's
+  prediction; restored green. Kernel-smoke gains the two export-presence checks: 88/88.
+- S3 adds no sim behaviour — two tool-facing exports (`hua_material_rows`,
+  `hua_set_temp`), neither wrapped in `web/`. Gates: `npm run gate` (now incl. closure)
+  all pass locally; CI run for this commit **unverified until observed.**

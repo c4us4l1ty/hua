@@ -58,6 +58,7 @@ silently rot back into decoration.
 | Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash (`tools/kernel-smoke.mjs`). |
 | Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrapped 2026-12-24 at `67a5db64c87343ac`; re-bootstrapped the same day for S1
 (table-driven laws, [`DECISIONS.md`](DECISIONS.md) D19) at `d7181c2d705d9161`. |
+| Table and behaviour agree, and the sim is closed under its laws | Closure battery: `tools/closure-smoke.mjs` (`npm run check:closure`) generates spawn/phase/inert/source expectations from `hua_material_rows` and drives the real world; a seeded soak must reproduce its hash with ids, temperatures and events in bounds and no created bedrock ([`DECISIONS.md`](DECISIONS.md) D20). |
 | The rules above are grep-enforced | `ci/kernel-policy.sh`, rules R1–R7 (R7: no dead `Mat` field), run locally (`npm run check:policy`) and in CI ([`DECISIONS.md`](DECISIONS.md) D18, D19). |
 
 **Floats, classified (2026-12-24, D18).** Only code that can change stored state must agree

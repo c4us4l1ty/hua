@@ -61,9 +61,9 @@ wasm build + kernel-smoke + perf-smoke + golden. It mirrors the local record, `n
 local `@rustbin` remains the compiler of record for iteration, since developing against a
 remote queue is how a 3-day budget dies. This closes Q4's "no CI during the window" stance.
 Historical note, kept honest: when §2.2 first said this (2026-12-22), no workflow existed and
-the token could not read Actions settings — a workflow has to be pushed to be tested, and the
-first run's result belongs in §7 when observed. Until then CI here is *written*, not yet
-*verified*; the same commands all pass locally.
+the token could not read Actions settings — a workflow has to be pushed to be tested. First run
+observed 2026-12-24: run `51619671187` **green** on push, both jobs — including the golden hash
+agreeing with the local bootstrap on GitHub's runner, a second machine.
 
 ### 2.3 Repository layout (planned)
 
@@ -302,4 +302,5 @@ Performance, round three:
 - The compiler states the next rung's debt plainly: `melt`/`boil` are never read (the phase
   table in `sim.rs` is hard-coded) — S1 makes the material table drive the laws.
 - Gates all pass locally (`npm run gate`: typecheck, policy, wasm, kernel-smoke 85/85,
-  perf-smoke, golden). First GitHub Actions run: **unverified until observed.**
+  perf-smoke, golden). First GitHub Actions run `51619671187`: **green**, both jobs — the
+  golden hash agreed with the local bootstrap on a second machine.

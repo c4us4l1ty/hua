@@ -381,3 +381,4 @@ Performance, round three:
   rejects structurally impossible scrolls at decode (steps≠frames, zero stream calls,
   out-of-range stamps); the tool gained a zero-frame (empty) scroll self-check. Verified
   by a cold `npm run gate` (wiped target + wasm) and a 200-case codec round-trip fuzz.
+  CI run `51625355850` **green**, both jobs.

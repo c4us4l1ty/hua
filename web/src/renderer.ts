@@ -15,8 +15,11 @@ export interface Detail {
   /** How far out grass is drawn, in blocks, and how many blades a tuft has. */
   grass: number;
   blades: number;
-  /** Whether the forests beyond the walkable world are drawn. */
-  forest: boolean;
+  /**
+   * How much of the far forest is drawn, 0..1 (per tile outside the walkable
+   * world). 0 is the floor: only tiles over unmeshed columns keep their trees.
+   */
+  forest: number;
   /** Potato floor: the far land takes no texture reads (vertex colour only). */
   flatFar?: boolean;
 }
@@ -131,6 +134,8 @@ export class Renderer {
   private chunks: (ChunkMesh | undefined)[] = [];
   drawCalls = 0;
   drawnChunks = 0;
+  /** Triangles issued last frame, for the debug overlay's accounting. */
+  triangles = 0;
 
   constructor(canvas: HTMLCanvasElement, private kernel: HuaKernel, opts?: { antialias?: boolean }) {
     // Multisampling is a framebuffer property, fixed when the context is made;
@@ -433,7 +438,7 @@ export class Renderer {
 
     const at = this.kernel.ex.hua_view_frame(
       this.view, player.handle, canvas.width, canvas.height, tod,
-      detail.renderDist, detail.grass, detail.forest ? 1 : 0,
+      detail.renderDist, detail.grass, Math.round(detail.forest * 1000),
     ) >>> 2;
     const { u32, f32 } = this.kernel.heap;
     // Chunks nearest first, as [slot, surfaces, solid, blend, tufts, width];
@@ -447,6 +452,7 @@ export class Renderer {
     gl.clear(gl.DEPTH_BUFFER_BIT);
     this.drawCalls = 0;
     this.drawnChunks = 0;
+    this.triangles = 0;
 
     // ---- the voxel land, nearest first: surfaces, then cut-outs
     const prepare = (p: Program): void => {
@@ -461,6 +467,7 @@ export class Renderer {
       gl.bindVertexArray(mesh.vao);
       gl.drawElements(gl.TRIANGLES, to - from, gl.UNSIGNED_INT, from * 4);
       this.drawCalls++;
+      this.triangles += (to - from) / 3;
     };
     prepare(this.surface);
     for (let i = first; i < last; i += 6) {
@@ -492,6 +499,7 @@ export class Renderer {
         gl.bindVertexArray(cm.grass.vao);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, detail.blades * 3, tufts);
         this.drawCalls++;
+        this.triangles += tufts * detail.blades;
       }
       gl.enable(gl.CULL_FACE);
     }
@@ -506,6 +514,7 @@ export class Renderer {
     for (let i = last; i < landEnd; i += 2) {
       gl.drawElements(gl.TRIANGLES, u32[i + 1], gl.UNSIGNED_INT, u32[i] * 4);
       this.drawCalls++;
+      this.triangles += u32[i + 1] / 3;
     }
     this.lightUniforms(this.fir, f32, at);
     gl.uniform1f(this.fir.at('u_pixel'), f32[at + PIXEL]);
@@ -514,6 +523,7 @@ export class Renderer {
       gl.bindVertexArray(this.firVaos[u32[i]]);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, u32[i + 1]);
       this.drawCalls++;
+      this.triangles += u32[i + 1]; // one triangle per far tree
     }
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
     gl.enable(gl.CULL_FACE);
@@ -535,6 +545,7 @@ export class Renderer {
     gl.bindVertexArray(this.screenVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.drawCalls++;
+    this.triangles++;
     gl.depthFunc(gl.LESS);
 
     // ---- water, glass, vapour: far to near

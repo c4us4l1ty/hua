@@ -526,13 +526,15 @@ pub extern "C" fn hua_view_release(v: *mut View) {
     }
 }
 
-/// Describe the next frame (view.rs gives the layout).
+/// Describe the next frame (view.rs gives the layout). `forest` is the far
+/// forest's share in permille (0..1000; see view.rs `Detail`).
 #[no_mangle]
 pub extern "C" fn hua_view_frame(
     v: *mut View, p: *const Player, width: f64, height: f64, tod: f64, reach: i32, grass: f64, forest: i32,
 ) -> *const u32 {
     let (Some(v), Some(p)) = (unsafe { v.as_mut() }, unsafe { p.as_ref() }) else { return std::ptr::null() };
-    v.frame(p, width, height, tod, &Detail { reach, grass, forest: forest != 0 });
+    let forest = (forest.clamp(0, 1000) as f64) / 1000.0;
+    v.frame(p, width, height, tod, &Detail { reach, grass, forest });
     v.frame.as_ptr()
 }
 

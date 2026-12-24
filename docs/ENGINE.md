@@ -124,7 +124,7 @@ until the next call.
 ```rust
 hua_player_step(p, w, keys, look_dx, look_dy, dt) -> *const i32  // landed, stepped or splashed
 hua_view_stream(v, w, x, z, reach) -> *const u32                 // next mesh to upload, or null
-hua_view_frame(v, p, width, height, tod, reach, grass, forest) -> *const u32  // what to draw
+hua_view_frame(v, p, width, height, tod, reach, grass, forest_permille) -> *const u32  // what to draw
 ```
 
 A frame is one block of words: matrices, camera and light, then the chunks to draw, nearest first,

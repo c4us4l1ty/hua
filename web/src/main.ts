@@ -197,21 +197,22 @@ async function main(): Promise<void> {
 
   // Quality levels, best first. Desktop starts at 0; touch devices start low
   // (Q5: view distance 3, DPR 1) and may climb to Q2 only with real headroom.
-  // Q6-Q7 drop the far forests; Q8-Q9 are the potato floor (view distance 2,
-  // a third of a megapixel, and the far land drawn flat) if even that is not enough.
+  // `forest` is the far forest's share; from Q6 it is gone beyond the walkable
+  // world and the far land is drawn flat. Q8-Q9 are the potato floor (view
+  // distance 2, a third of a megapixel) if even that is not enough.
   // Beyond the view distance the far land stands in, so lowering it costs little.
   // `mp` caps the drawing buffer in megapixels, which matters on large screens.
   const Q_LEVELS = [
-    { rd: 5, dpr: 1.5, mp: 2.1, grass: 48, blades: 6, forest: true },
-    { rd: 4, dpr: 1.5, mp: 1.8, grass: 44, blades: 6, forest: true },
-    { rd: 4, dpr: 1.25, mp: 1.5, grass: 36, blades: 5, forest: true },
-    { rd: 3, dpr: 1.25, mp: 1.3, grass: 32, blades: 5, forest: true },
-    { rd: 3, dpr: 1.1, mp: 1.1, grass: 28, blades: 5, forest: true },
-    { rd: 3, dpr: 1, mp: 0.9, grass: 24, blades: 4, forest: true },
-    { rd: 2, dpr: 1, mp: 0.75, grass: 18, blades: 4, forest: false },
-    { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: false },
-    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: false, flatFar: true },
-    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: false, flatFar: true },
+    { rd: 5, dpr: 1.5, mp: 2.1, grass: 48, blades: 6, forest: 1 },
+    { rd: 4, dpr: 1.5, mp: 1.8, grass: 44, blades: 6, forest: 1 },
+    { rd: 4, dpr: 1.25, mp: 1.5, grass: 36, blades: 5, forest: 1 },
+    { rd: 3, dpr: 1.25, mp: 1.3, grass: 32, blades: 5, forest: 0.75 },
+    { rd: 3, dpr: 1.1, mp: 1.1, grass: 28, blades: 5, forest: 0.6 },
+    { rd: 3, dpr: 1, mp: 0.9, grass: 24, blades: 4, forest: 0.5 },
+    { rd: 2, dpr: 1, mp: 0.75, grass: 18, blades: 4, forest: 0, flatFar: true },
+    { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: 0, flatFar: true },
+    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: 0, flatFar: true },
+    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: 0, flatFar: true },
   ];
   let qLevel = coarsePointer ? 5 : 0;
   let qBest = coarsePointer ? 2 : 0;
@@ -438,7 +439,7 @@ async function main(): Promise<void> {
       }
       ui.setDebug(
         `${fps.toFixed(0)} fps  |  gpu ${gpuText()}  |  ${canvas.width}x${canvas.height}\n` +
-        `${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws\n` +
+        `${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws  |  ${Math.round(renderer.triangles / 1000)}k tris\n` +
         `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +
         `  |  tick ${simTicks}${simBroken ? ' (sim halted)' : ''}\n` +
         `${player.fly ? 'FLY' : player.onGround ? 'ground' : 'air'}  |  ` +

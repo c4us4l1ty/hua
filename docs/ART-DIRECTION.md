@@ -64,7 +64,10 @@ beside the reference, by day, dusk and night.
 
 Known gaps against the reference:
 
-- On the nearer ridges the far firs read as separate flat shapes, not one soft forest.
-- Foreground grass is thinner and spikier than the reference's bushy tufts.
-- Flames look flat.
-- Under a dense grove it is very dim.
+- On the nearer ridges the far firs read as separate flat shapes, not one soft forest
+  (their tier contrast was lowered; the shapes remain).
+- Foreground grass is thinner and spikier than the reference's bushy tufts
+  (blades widened and shortened; still triangular tufts).
+- Flames look flat (a shaded core was added to the flame card; still one card).
+- Under a dense grove it is very dim (the ambient floor under canopy was raised;
+  deep shade remains).

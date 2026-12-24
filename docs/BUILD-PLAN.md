@@ -342,4 +342,4 @@ Performance, round three:
   prediction; restored green. Kernel-smoke gains the two export-presence checks: 88/88.
 - S3 adds no sim behaviour — two tool-facing exports (`hua_material_rows`,
   `hua_set_temp`), neither wrapped in `web/`. Gates: `npm run gate` (now incl. closure)
-  all pass locally; CI run for this commit **unverified until observed.**
+  all pass locally; CI run `51622568693` for this commit **green**, both jobs.

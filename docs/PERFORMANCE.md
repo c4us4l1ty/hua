@@ -50,11 +50,15 @@ an expression in a register.
    `mediump`.
 10. **Greedy meshing (reserve).** If per-face meshing misses the budget, merge coplanar same-material
     faces. This is the pre-decided lever.
-11. **Quality governor.** Q0–Q7: view distance, resolution and grass fall together, and the two
-    lowest levels drop the far forests. Touch devices start at Q5.
-12. **Pixel budget.** Each level caps the drawing buffer (2.1 MP at Q0 down to 0.6 MP at Q7, and
-    DPR 1.5 → 0.75); the browser scales the image up. Taken from
-    [`odderon`](REFERENCE.md), which found frame cost nearly linear in pixels.
+11. **Quality governor.** Q0–Q9: view distance, resolution and grass fall together; Q6+ drops
+    the far forests and Q8–Q9 (the potato floor) also draw the far land flat, with no texture
+    reads. Touch devices start at Q5, devices on the baseline GPUs at Q4 (Q6 if touch). The
+    governor checks every second and drops two levels at a time below ~29 fps.
+12. **Pixel budget.** Each level caps the drawing buffer (2.1 MP at Q0 down to 0.35 MP at Q9, and
+    DPR 1.5 → 0.5); the browser scales the image up. Taken from
+    [`odderon`](REFERENCE.md), which found frame cost nearly linear in pixels. On the baseline
+    GPUs (§0, recognised by renderer name at boot, or forced with `?potato`) the context is
+    made without multisampling (D13): it is about 30% of those chips' frames.
 
 ## 3. Memory budget
 
@@ -64,7 +68,7 @@ an expression in a register.
 | World chunks (resident) | ≤ 64 MB | No eviction yet. The wasm heap is 28 MB at view distance 5. |
 | Mesh buffers | ≤ 32 MB | 22 MB at view distance 5. No eviction yet: the whole world would hold about 40 MB (estimate). |
 | Generated textures | ≤ 3 MB | 2.1 MB: two 256² and one 512² RGBA, with mips. |
-| Framebuffers | ≤ 24 MB | **Over on large screens:** with 4× multisampling about 75 MB at Q0 (2.1 MP) and 22 MB at Q7 (0.6 MP) (computed). |
+| Framebuffers | ≤ 24 MB | **Over on large screens:** with 4× multisampling about 75 MB at Q0 (2.1 MP) and 22 MB at Q7 (0.6 MP) (computed). Without multisampling (the potato path) Q9's 0.35 MP is a few MB. |
 | **Total** | **≤ 120 MB mobile / ≤ 180 MB desktop** | |
 
 ## 4. Falsifiable tests
@@ -134,3 +138,9 @@ A software rasterizer charges far more for small triangles and multisampling tha
 tile-based mobile GPUs especially, so the gap may be smaller on hardware. **Only a device run
 settles it.** If it misses, the levers are multisampling off, a coarser far field and fewer far
 trees.
+
+First device report, 2026-12-22: **20 fps on a potato device** (chip and settled quality level
+not reported). In response: multisampling off on the baseline GPUs, a Q8–Q9 potato floor with a
+flat far field, lower starting levels on those chips, and a governor that drops two levels a
+second below ~29 fps. **Whether that device now holds a playable rate is unmeasured** — the
+`?fps` overlay line (fps, GPU ms, drawing size, Q level) is the evidence needed.

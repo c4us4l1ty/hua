@@ -375,7 +375,7 @@ void main() {
   outColor = vec4(v_col + dither(), 1.0);
 }`;
 
-// The far land (see far.rs).
+// The far land (see far.rs). u_flat: potato floor — vertex colour only, no reads.
 export const FAR_VS = `${HEAD}
 layout(location=0) in vec3 a_pos;     // 1/8 block, world
 layout(location=1) in vec2 a_sun;     // horizons
@@ -414,9 +414,14 @@ in mediump vec3 v_add;
 in vec2 v_at;
 in highp vec3 v_rock;
 uniform sampler2D u_ripple;
+uniform float u_flat;
 out vec4 outColor;
 ${DITHER}
 void main() {
+  if (u_flat > 0.5) {
+    outColor = vec4(v_col + v_add + dither(), 1.0);
+    return;
+  }
   // mottle of crowns, scrub and scree
   float mottle = texture(u_ripple, v_at / 61.0).r;
   // ribs and gullies run down the cliffs and peaks, cool in their shade

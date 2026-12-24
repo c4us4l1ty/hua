@@ -1,7 +1,7 @@
 // Hua — entry point. Loads the kernel, makes the textures, runs the loop.
 
 import { HuaKernel } from './wasm';
-import { Renderer } from './renderer';
+import { Renderer, probeRendererName } from './renderer';
 import { Player, RayHit, FOOTSTEP, LANDED, SPLASH } from './player';
 import { InputManager } from './input';
 import { UI, Book, paintGlyphs } from './ui';
@@ -139,7 +139,16 @@ async function main(): Promise<void> {
     canSave = await idbPut(UNOPENED_KEY, saved).then(() => true, () => false);
   }
 
-  const renderer = new Renderer(canvas, kernel);
+  const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  // The baseline chips (PERFORMANCE §0): Intel HD/UHD, Mali-G51-class, Adreno 5xx and
+  // software rasterizers, recognised by renderer name. On them multisampling costs
+  // about 30% of a frame (measured) and buys little at the resolutions they run, so
+  // the context is made without it; `?potato` forces the same path for testing.
+  const params = new URLSearchParams(location.search);
+  const gpuName = probeRendererName();
+  const potatoGpu = params.has('potato')
+    || /SwiftShader|Mali|PowerVR|Adreno\s*(?:\(TM\)\s*)?[1-5]\d\d|Intel\([^)]*\)\s*(HD|UHD)/i.test(gpuName);
+  const renderer = new Renderer(canvas, kernel, { antialias: !potatoGpu });
   const ui = new UI();
   const book = new Book($('book-list'), $('book-count'));
   const particles = new Particles(kernel);
@@ -183,10 +192,10 @@ async function main(): Promise<void> {
   else if (saved && canSave) ui.toast('Your saved world could not be opened. A copy is set aside.');
   player.unstick();
 
-  const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
   // Quality levels, best first. Desktop starts at 0; touch devices start low
   // (Q5: view distance 3, DPR 1) and may climb to Q2 only with real headroom.
-  // Q6 is the potato floor (view distance 2) if even that is not enough.
+  // Q6-Q7 drop the far forests; Q8-Q9 are the potato floor (view distance 2,
+  // a third of a megapixel, and the far land drawn flat) if even that is not enough.
   // Beyond the view distance the far land stands in, so lowering it costs little.
   // `mp` caps the drawing buffer in megapixels, which matters on large screens.
   const Q_LEVELS = [
@@ -198,9 +207,13 @@ async function main(): Promise<void> {
     { rd: 3, dpr: 1, mp: 0.9, grass: 24, blades: 4, forest: true },
     { rd: 2, dpr: 1, mp: 0.75, grass: 18, blades: 4, forest: false },
     { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: false },
+    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: false, flatFar: true },
+    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: false, flatFar: true },
   ];
   let qLevel = coarsePointer ? 5 : 0;
   let qBest = coarsePointer ? 2 : 0;
+  if (potatoGpu && coarsePointer) { qLevel = 6; qBest = 4; }
+  else if (potatoGpu) { qLevel = 4; qBest = 2; }
   let climbedAt = -Infinity;
   let renderDist = Q_LEVELS[qLevel].rd;
   let detail = { renderDist, ...Q_LEVELS[qLevel] };
@@ -381,16 +394,19 @@ async function main(): Promise<void> {
     }
 
     // Adaptive quality (pre-decided lever order: view distance, then resolution).
-    // Steps down one level per ~2 s below ~43 fps; steps back up after two
-    // consecutive checks that hold 60 Hz, never above the device's starting
-    // ceiling (Q0 desktop, Q2 touch), and a climb that fails lowers the ceiling,
-    // so it settles instead of oscillating.
+    // Checked every second after the streaming-in ends: one level down below
+    // ~43 fps, two below ~29 fps, so a potato device reaches its floor in
+    // seconds, not tens of seconds. Steps back up after two consecutive checks
+    // that hold 60 Hz, never above the device's starting ceiling (Q0 desktop,
+    // Q2 touch), and a climb that fails lowers the ceiling, so it settles
+    // instead of oscillating.
     // `dt`, not `rawDt`: one long gap (a hidden tab) is not a slow device.
     emaDt = emaDt * 0.95 + dt * 0.05;
     if (now >= qualityCheckAt) {
-      qualityCheckAt = now + 2000;
-      if (emaDt > 0.023 && qLevel < Q_LEVELS.length - 1) {
-        qLevel++;
+      qualityCheckAt = now + 1000;
+      const down = emaDt > 0.034 ? 2 : emaDt > 0.023 ? 1 : 0;
+      if (down && qLevel < Q_LEVELS.length - 1) {
+        qLevel = Math.min(Q_LEVELS.length - 1, qLevel + down);
         goodChecks = 0;
         if (now - climbedAt < 8000) qBest = qLevel; // a climb that did not hold
         applyQuality();

@@ -17,6 +17,26 @@ export interface Detail {
   blades: number;
   /** Whether the forests beyond the walkable world are drawn. */
   forest: boolean;
+  /** Potato floor: the far land takes no texture reads (vertex colour only). */
+  flatFar?: boolean;
+}
+
+/**
+ * The GPU's renderer name, from a throwaway context (`''` if masked or unavailable).
+ * Used once at boot to recognise the baseline chips (PERFORMANCE §0).
+ */
+export function probeRendererName(): string {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2');
+    if (!gl) return '';
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : '';
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return name;
+  } catch {
+    return '';
+  }
 }
 
 interface GpuMesh {
@@ -112,8 +132,10 @@ export class Renderer {
   drawCalls = 0;
   drawnChunks = 0;
 
-  constructor(canvas: HTMLCanvasElement, private kernel: HuaKernel) {
-    const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+  constructor(canvas: HTMLCanvasElement, private kernel: HuaKernel, opts?: { antialias?: boolean }) {
+    // Multisampling is a framebuffer property, fixed when the context is made;
+    // main.ts turns it off for the baseline GPUs, where it costs ~30% of a frame.
+    const gl = canvas.getContext('webgl2', { antialias: opts?.antialias ?? true, alpha: false, powerPreference: 'high-performance' });
     if (!gl) throw new Error('WebGL2 unavailable');
     this.gl = gl;
     this.gpuTimer = new GpuTimer(gl);
@@ -478,6 +500,7 @@ export class Renderer {
     const landEnd = last + u32[at + COUNTS + 1] * 2;
     const treeEnd = landEnd + u32[at + COUNTS + 2] * 2;
     this.lightUniforms(this.land, f32, at);
+    gl.uniform1f(this.land.at('u_flat'), detail.flatFar ? 1 : 0);
     gl.disable(gl.CULL_FACE);
     gl.bindVertexArray(this.farVao);
     for (let i = last; i < landEnd; i += 2) {

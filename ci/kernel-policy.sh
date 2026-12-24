@@ -68,7 +68,20 @@ hits=$(grep -rn '#\[no_mangle\]' $SRC 2>/dev/null | grep -v '/lib.rs:' || true)
 hits=$(grep -rln 'unsafe' $SRC 2>/dev/null | grep -v '/lib.rs$' || true)
 [ -n "$hits" ] && report "R6: unsafe outside lib.rs (ENGINE §8)" "$hits"
 
+# R7 — No dead table data: every Mat field the laws claim to obey must be
+# read outside blocks.rs. A field nobody reads is a law nobody enforces —
+# melt/boil were exactly that until S1 (DECISIONS D19). The compiler's
+# "fields never read" warning is the same fact from the other side; this
+# rule keeps it true even for pub fields, which the compiler cannot flag.
+# The field list is derived from the struct, so a future dead field fails
+# here automatically.
+FIELDS=$(sed -n '/pub struct Mat/,/^}/p' $SRC/blocks.rs | grep -oE 'pub [a-z_]+:' | sed 's/pub //; s/://')
+for f in $FIELDS; do
+  hits=$(grep -rn "\.$f\b" $SRC 2>/dev/null | grep -v '/blocks.rs:' || true)
+  [ -z "$hits" ] && report "R7: Mat field .$f is never read outside blocks.rs (D19)" "field .$f"
+done
+
 if [ "$fail" -eq 0 ]; then
-  echo "KERNEL POLICY OK (R1-R6)"
+  echo "KERNEL POLICY OK (R1-R7)"
 fi
 exit $fail

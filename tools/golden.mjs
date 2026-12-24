@@ -36,7 +36,10 @@ function wasmHash() {
     if (typeof ex.hua_golden_hash !== 'function') {
       fail('wasm has no hua_golden_hash export — rebuild: npm run build:wasm');
     }
-    return BigInt(ex.hua_golden_hash(SEED)).toString(16).padStart(16, '0');
+    // u64 crosses as i64: JS sees a signed BigInt, so reinterpret unsigned —
+    // a hash with the top bit set would otherwise print negative and never
+    // match the native hex (found by S1's re-bootstrap, 2026-12-24).
+    return BigInt.asUintN(64, BigInt(ex.hua_golden_hash(SEED))).toString(16).padStart(16, '0');
   });
 }
 

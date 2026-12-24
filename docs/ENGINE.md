@@ -40,8 +40,12 @@ A layer may only import from below. The kernel never draws; the renderer never s
 
 ### 3.2 Material table
 
-One `Material` per block id (see [`GENESIS.md`](GENESIS.md) §2). `static MATERIALS: [Material; N]`.
-A new block is a new row — never a new code path.
+One `Mat` per block id (see [`GENESIS.md`](GENESIS.md) §2 for the fields as built).
+`static MATS: [Mat; N]` in `blocks.rs`. A new block is a new row — never a new code
+path: the sim dispatches on the row's `kind`, and phase change, heat sources, spawn
+temperatures and liquid pacing/spread are all read from the row ([`DECISIONS.md`](DECISIONS.md)
+D19). Policy R7 fails the build if any field stops being read, so the table cannot
+silently rot back into decoration.
 
 ## 4. Determinism
 
@@ -52,8 +56,9 @@ A new block is a new row — never a new code path.
 | Time is an argument | `tick: u64`; no `Instant::now`. |
 | Fixed tick | Simulation advances in whole ticks; rendering presents the last state. |
 | Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash (`tools/kernel-smoke.mjs`). |
-| Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrap (2026-12-24): `67a5db64c87343ac`. |
-| The rules above are grep-enforced | `ci/kernel-policy.sh`, rules R1–R6, run locally (`npm run check:policy`) and in CI ([`DECISIONS.md`](DECISIONS.md) D18). |
+| Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrapped 2026-12-24 at `67a5db64c87343ac`; re-bootstrapped the same day for S1
+(table-driven laws, [`DECISIONS.md`](DECISIONS.md) D19) at `d7181c2d705d9161`. |
+| The rules above are grep-enforced | `ci/kernel-policy.sh`, rules R1–R7 (R7: no dead `Mat` field), run locally (`npm run check:policy`) and in CI ([`DECISIONS.md`](DECISIONS.md) D18, D19). |
 
 **Floats, classified (2026-12-24, D18).** Only code that can change stored state must agree
 bit-for-bit across targets; everything else may differ in the last ulp harmlessly.

@@ -304,3 +304,23 @@ Performance, round three:
 - Gates all pass locally (`npm run gate`: typecheck, policy, wasm, kernel-smoke 85/85,
   perf-smoke, golden). First GitHub Actions run `51619671187`: **green**, both jobs — the
   golden hash agreed with the local bootstrap on a second machine.
+
+### 2026-12-24 (S1: the material table drives the laws)
+
+- Sophistication rung S1 ([`DECISIONS.md`](DECISIONS.md) D19): `melt`/`boil` were dead
+  fields (compiler-confirmed) while `phase()` hard-coded six transitions and heat
+  sources were a hard-coded match. Now phase change, `source_k`/`spawn_k`, liquid
+  `flow_period`/`spread`, dispatch `kind` and heat-capacity-weighted exchange are all
+  read from `Mat` rows; `process_water`+`process_lava` merge into one `process_liquid`;
+  `Mat::name` deleted. Ice/snow melt rows corrected 273→274 K (the shipped behaviour
+  and the laws panel always said 274; the row was stale).
+- Behaviour genuinely changes in one place, on purpose: water (capacity 255) now warms
+  about half as fast beside lava as stone (128) — kernel-smoke pins the ordering
+  (stone 1255 K vs water 917 K after 120 ticks; conductivity-only heat reversed it).
+  Everything else pinned by the 85 prior checks is unchanged: **87/87**.
+- Golden re-bootstrapped `67a5db64c87343ac` → `d7181c2d705d9161` (D18 protocol: same
+  commit, reason recorded). Policy gains R7 (derived field list; a synthetic dead
+  field fails the gate). Also fixed: `tools/golden.mjs` printed the u64 hash as signed
+  i64, so any future hash with the top bit set would have failed spuriously.
+- Gates all pass locally (`npm run gate`). First CI run for this commit: **unverified
+  until observed.**

@@ -20,25 +20,27 @@ What Hua takes from it:
 | **`@rustbin` supplies Rust from npm.** | Verified locally; the compiler of record. |
 | **Determinism rules** (seeded RNG, no hash order, time as argument). | [`ENGINE.md`](ENGINE.md) §4. |
 | **Trade bandwidth for ALU; no shadow maps; no post chain.** | [`PERFORMANCE.md`](PERFORMANCE.md). |
-| **Grade to the reference histogram, not to taste.** | [`ART-DIRECTION.md`](ART-DIRECTION.md) §2. |
+| **Grade to the reference histogram, not to taste.** | [`ART-DIRECTION.md`](ART-DIRECTION.md) §6. |
 | **A document may not describe a file as existing.** | This folder's house rule. |
 | **"A number that has not been measured is a hypothesis."** | [`BUILD-PLAN.md`](BUILD-PLAN.md) §3. |
+| **A pixel budget:** frame cost is nearly linear in pixels (from its old renderer, in git history). | `Renderer.setResolution`, [`PERFORMANCE.md`](PERFORMANCE.md) §2. |
+| **GPU frame timing without `gl.finish()`** (same source). | `web/src/gpu-timer.ts`, the `?fps` overlay. |
 
 What Hua does **not** take: its physics (unnecessary for a voxel game), its zero-UI doctrine (a
-browser game needs a hotbar), and its renderer (analytical reconstruction is a different paradigm
-from a voxel mesher).
+browser game needs a hotbar), and its renderer's drawing method (analytical reconstruction is a
+different paradigm from a voxel mesher).
 
-## 2. ArdaCraft — the visual reference
+## 2. ArdaCraft — the first visual reference (superseded)
 
 <https://modrinth.com/modpack/ardacraft/gallery> (gallery), <https://modrinth.com/modpack/ardacraft>
-(page). Read from the page text (the agent has no image vision):
+(page). Read from the page text only:
 
 - A Lord of the Rings Middle-earth recreation in Minecraft.
 - Content mods: **Conquest Reforged** (high-detail realistic blocks) and **Create**.
 - Shader: **Bliss**, edited for saturation and shading.
 - The look: warm, saturated, painterly, lush, lived-in.
 
-Translation into Hua: [`ART-DIRECTION.md`](ART-DIRECTION.md).
+Hua no longer follows it: see [`DECISIONS.md`](DECISIONS.md) D9 and [`ART-DIRECTION.md`](ART-DIRECTION.md).
 
 ## 3. Other references worth keeping
 

@@ -1,9 +1,21 @@
 // Save = seed + tick + player + the deltas of modified chunks. The world is
 // regenerated from the seed; only what the player changed is stored.
 
-use crate::world::{Chunk, World, CHUNK_VOL};
+use crate::blocks::BLOCK_COUNT;
+use crate::world::{lidx, Chunk, World, CHUNK, CHUNK_VOL, WCX, WCZ, WORLD_H};
+use std::collections::BTreeMap;
 
-const MAGIC: &[u8; 4] = b"HUA1";
+// HUA3: the landforms changed, so deltas saved against older worldgen are void.
+const MAGIC: &[u8; 4] = b"HUA3";
+const HEADER: usize = 40;
+/// A chunk's coordinates, then its cells.
+const RECORD: usize = 12 + CHUNK_VOL * 2;
+
+// A saved cell: id in the low byte, then five bits of age or pressure, whether
+// the laws were still at work on it, one spare, and whether hands shaped it.
+const AGE: u16 = 0x1f00;
+const AWAKE: u16 = 0x2000;
+const HAND: u16 = 0x8000;
 
 impl World {
     pub fn save(&self) -> Vec<u8> {
@@ -23,14 +35,32 @@ impl World {
                 modified.push(self.slot_coords(s));
             }
         }
+        // What is falling, flowing or burning must still be doing so on return.
+        let mut awake: BTreeMap<usize, [u64; CHUNK_VOL / 64]> = BTreeMap::new();
+        for &(x, y, z) in self.queued.iter().chain(self.hot.iter()) {
+            if let Some(s) = slot_index(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)) {
+                let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
+                awake.entry(s).or_insert([0; CHUNK_VOL / 64])[i / 64] |= 1 << (i % 64);
+            }
+        }
+
         out.extend_from_slice(&(modified.len() as u32).to_le_bytes());
         for (cx, cy, cz) in modified {
             out.extend_from_slice(&cx.to_le_bytes());
             out.extend_from_slice(&cy.to_le_bytes());
             out.extend_from_slice(&cz.to_le_bytes());
             let c = self.chunk(cx, cy, cz).unwrap();
+            let woke = slot_index(cx, cy, cz).and_then(|s| awake.get(&s));
             for i in 0..CHUNK_VOL {
-                out.extend_from_slice(&c.blocks[i].to_le_bytes());
+                let bit = |set: &[u64]| set[i / 64] >> (i % 64) & 1 == 1;
+                let mut cell = c.blocks[i] | ((c.data[i] as u16) << 8 & AGE);
+                if woke.is_some_and(|w| bit(w)) {
+                    cell |= AWAKE;
+                }
+                if bit(&c.shaped) {
+                    cell |= HAND;
+                }
+                out.extend_from_slice(&cell.to_le_bytes());
             }
         }
         out
@@ -50,55 +80,75 @@ impl World {
         )
     }
 
-    /// Load a save. Returns true on success.
+    /// Load a save. Returns true on success; a save that does not read whole
+    /// leaves the world as it was.
     pub fn load(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 40 || &bytes[0..4] != MAGIC {
+        if bytes.len() < HEADER || &bytes[0..4] != MAGIC {
             return false;
         }
-        let seed = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as u64;
-        let tick = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        let px = i32::from_le_bytes(bytes[16..20].try_into().unwrap());
-        let pz = i32::from_le_bytes(bytes[20..24].try_into().unwrap());
-        let sx = i32::from_le_bytes(bytes[24..28].try_into().unwrap());
-        let sy = i32::from_le_bytes(bytes[28..32].try_into().unwrap());
-        let sz = i32::from_le_bytes(bytes[32..36].try_into().unwrap());
-        let count = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+        let word = |b: &[u8], at: usize| i32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let count = word(bytes, 36) as u32 as usize;
+        if (bytes.len() - HEADER) / RECORD < count {
+            return false;
+        }
+        let records = bytes[HEADER..HEADER + count * RECORD].chunks_exact(RECORD);
+        // Every cell must be of a kind this world knows.
+        if !records.clone().all(|r| r[12..].chunks_exact(2).all(|cell| (cell[0] as usize) < BLOCK_COUNT)) {
+            return false;
+        }
+        // The player and spawn must lie inside the world: respawning at a torn
+        // header's y of two billion leaves the player fall-less in the sky.
+        let (px, pz) = (word(bytes, 16), word(bytes, 20));
+        let spawn = (word(bytes, 24), word(bytes, 28), word(bytes, 32));
+        let (bx, bz) = (WCX * CHUNK / 2, WCZ * CHUNK / 2);
+        let inside = |x: i32, z: i32, xlim: i32, zlim: i32| x >= -xlim && x < xlim && z >= -zlim && z < zlim;
+        if !inside(px, pz, bx, bz) || !inside(spawn.0, spawn.2, bx, bz) || !(0..WORLD_H).contains(&spawn.1) {
+            return false;
+        }
 
-        self.seed = seed;
-        self.tick = tick;
+        self.seed = word(bytes, 4) as u32 as u64;
+        self.tick = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         self.px = px;
         self.pz = pz;
-        self.spawn = (sx, sy, sz);
+        self.spawn = spawn;
         for s in 0..self.chunks.len() {
             self.chunks[s] = None;
             self.modified[s] = false;
             self.dirty[s] = false;
+            self.stale[s] = false;
+            self.relit[s] = false;
         }
         self.queued.clear();
         self.hot.clear();
+        self.shape_land();
 
-        let mut off = 40;
-        for _ in 0..count {
-            if off + 12 > bytes.len() {
-                return false;
-            }
-            let cx = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-            let cy = i32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
-            let cz = i32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
-            off += 12;
+        for record in records {
+            let (cx, cy, cz) = (word(record, 0), word(record, 4), word(record, 8));
+            // Records from elsewhere in a torn save are skipped whole, awake
+            // cells and all, rather than queued at their bogus coordinates.
+            let Some(s) = slot_index(cx, cy, cz) else { continue };
             let mut c = Chunk::new();
-            if off + CHUNK_VOL * 2 > bytes.len() {
-                return false;
+            for (i, cell) in record[12..].chunks_exact(2).enumerate() {
+                let cell = u16::from_le_bytes([cell[0], cell[1]]);
+                c.blocks[i] = cell & 0xff;
+                c.data[i] = ((cell & AGE) >> 8) as u8;
+                c.shaped[i / 64] |= ((cell & HAND != 0) as u64) << (i % 64);
+                c.temp[i] = crate::world::block_default_temp(c.blocks[i]);
+                if cell & AWAKE != 0 {
+                    let (lx, ly, lz) = (i as i32 % CHUNK, i as i32 / (CHUNK * CHUNK), i as i32 / CHUNK % CHUNK);
+                    self.enqueue(cx * CHUNK + lx, cy * CHUNK + ly, cz * CHUNK + lz);
+                }
             }
-            for i in 0..CHUNK_VOL {
-                c.blocks[i] = u16::from_le_bytes([bytes[off + i * 2], bytes[off + i * 2 + 1]]);
-            }
-            off += CHUNK_VOL * 2;
             self.ensure_chunk(cx, cy, cz);
-            let slot = slot_index(cx, cy, cz);
-            if let Some(s) = slot {
-                self.chunks[s] = Some(c);
-                self.modified[s] = true;
+            c.find_emitters();
+            self.chunks[s] = Some(c);
+            self.modified[s] = true;
+        }
+        for cz in -(crate::world::WCZ / 2)..crate::world::WCZ / 2 {
+            for cx in -(crate::world::WCX / 2)..crate::world::WCX / 2 {
+                if (0..crate::world::WCY).any(|cy| slot_index(cx, cy, cz).is_some_and(|s| self.modified[s])) {
+                    self.shade_column(cx, cz);
+                }
             }
         }
         self.compute_light_all();

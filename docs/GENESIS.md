@@ -41,7 +41,7 @@ be tuned, each with a unit):
 | `melt_point` / `boil_point` | K (phase change) | 273 / 373 |
 | `emissive` | 0..15 light level | 0 |
 | `opacity` | 0..15 light attenuation | 0 (transparent) |
-| `colour` | base albedo for the procedural atlas | #3a6ea5 |
+| `colour` | pigment, owned by the client (`web/src/matter.ts`) | #86a9aa |
 
 The **authored budget** is roughly 20–40 block rows and a rule set of similar size. Everything the
 player can see, mine, burn, flood or grow is a *consequence* of that table.
@@ -69,7 +69,8 @@ grow. An outcome that fails to emerge is a bug in the kit, not a missing asset.
 ## 4. What is refused (named, not faked)
 
 - **Per-recipe crafting trees.** No `if (wood && stone) → sword`. Consequences come from physics.
-- **Scripted events.** No "a tree grows here because we placed it".
+- **Scripted events.** No "a tree grows here because we placed it". The composed first view
+  ([`DECISIONS.md`](DECISIONS.md) D15) is terrain laid down by worldgen, not an event.
 - **Decorative blocks.** Every block has properties and participates (Law 9).
 - **Full scientific realism.** Chemistry is an abstraction that preserves the *relationships* that
   matter to gameplay, not the Schrödinger equation.

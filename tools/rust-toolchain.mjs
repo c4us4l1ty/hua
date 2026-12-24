@@ -16,8 +16,23 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const PREFIX = path.join(ROOT, '.rustbin');
 
 export const RUST_VERSION = '1.88.0';
-const RUSTC_PKG = `@rustbin/rustc-${RUST_VERSION}-x86_64-unknown-linux-gnu`;
-const CARGO_PKG = `@rustbin/cargo-${RUST_VERSION}-x86_64-unknown-linux-gnu`;
+// Host triple -> @rustbin package triple (the names follow rustup's). Anything else
+// fails loudly here instead of installing binaries this host cannot execute.
+const HOST_TRIPLES = {
+  'linux-x64': 'x86_64-unknown-linux-gnu',
+  'linux-arm64': 'aarch64-unknown-linux-gnu',
+  'darwin-x64': 'x86_64-apple-darwin',
+  'darwin-arm64': 'aarch64-apple-darwin',
+};
+const hostTriple = HOST_TRIPLES[`${process.platform}-${process.arch}`];
+if (!hostTriple) {
+  throw new Error(
+    `rust-toolchain: unsupported host ${process.platform}/${process.arch}. ` +
+    'Install Rust from https://rustup.rs and put cargo on PATH, or build on x86_64/arm64 Linux or macOS.',
+  );
+}
+const RUSTC_PKG = `@rustbin/rustc-${RUST_VERSION}-${hostTriple}`;
+const CARGO_PKG = `@rustbin/cargo-${RUST_VERSION}-${hostTriple}`;
 const STD_WASM_PKG = `@rustbin/rust-std-${RUST_VERSION}-wasm32-unknown-unknown`;
 const PKGS = [RUSTC_PKG, CARGO_PKG, STD_WASM_PKG];
 

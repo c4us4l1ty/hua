@@ -1,6 +1,13 @@
-// Procedural sound effects via WebAudio — synthesized noise+tone recipes per
-// material family, zero audio assets. Initialised lazily on the first user
-// gesture (the enter button) per autoplay policies.
+// Procedural sound via WebAudio, zero audio assets; the kernel makes the samples
+// (synth.rs). Forming and dissolving matter plucks a string: each of the five
+// phases (五行) has its note of the pentatonic scale (宫 earth, 商 metal, 角 wood,
+// 徵 fire, 羽 water). Initialised lazily on the first user gesture (the enter
+// button) per autoplay policies.
+
+import { MATTER, Phase } from './matter';
+import { HuaKernel } from './wasm';
+
+const NOTE: Record<Phase, number> = { earth: 261.63, metal: 293.66, wood: 329.63, fire: 392.0, water: 440.0, none: 261.63 };
 
 type Category = 'stone' | 'wood' | 'dirt' | 'glass' | 'leaves' | 'ice' | 'generic';
 
@@ -22,6 +29,9 @@ export class Sfx {
   private master: GainNode | null = null;
   private noiseBuf: AudioBuffer | null = null;
   private lastPlay = new Map<string, number>();
+  private strings = new Map<number, AudioBuffer>();
+
+  constructor(private kernel: HuaKernel) {}
 
   init(): void {
     if (this.ctx) { void this.ctx.resume(); return; }
@@ -33,8 +43,8 @@ export class Sfx {
       this.master.connect(this.ctx.destination);
       const len = this.ctx.sampleRate;
       this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-      const data = this.noiseBuf.getChannelData(0);
-      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      this.synth(this.noiseBuf.getChannelData(0), (ptr, n) =>
+        this.kernel.ex.hua_synth_noise(this.kernel.seed, ptr, n));
     } catch {
       this.ctx = null;
     }
@@ -43,6 +53,16 @@ export class Sfx {
   setMuted(m: boolean): void {
     this.muted = m;
     if (this.master && this.ctx) this.master.gain.setValueAtTime(m ? 0 : 0.45, this.ctx.currentTime);
+  }
+
+  /** Fill `into` with samples made by the kernel. */
+  private synth(into: Float32Array, make: (ptr: number, n: number) => void): void {
+    const { ex } = this.kernel;
+    const bytes = into.length * 4;
+    const ptr = ex.hua_alloc(bytes);
+    make(ptr, into.length);
+    into.set(this.kernel.heap.f32.subarray(ptr >>> 2, (ptr >>> 2) + into.length));
+    ex.hua_free(ptr, bytes);
   }
 
   private throttle(name: string, ms: number): boolean {
@@ -87,6 +107,34 @@ export class Sfx {
     o.stop(t + dur + 0.02);
   }
 
+  /** A guqin-like pluck (Karplus–Strong), rendered once per pitch. */
+  private pluck(freq: number, gain: number, delay = 0): void {
+    if (!this.ctx || !this.master) return;
+    let buf = this.strings.get(freq);
+    if (!buf) {
+      const rate = this.ctx.sampleRate;
+      buf = this.ctx.createBuffer(1, Math.floor(rate * 1.6), rate);
+      const seed = (this.kernel.seed ^ Math.round(freq * 100)) >>> 0;
+      this.synth(buf.getChannelData(0), (ptr, n) => this.kernel.ex.hua_synth_pluck(seed, rate, freq, ptr, n));
+      this.strings.set(freq, buf);
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const g = this.ctx.createGain();
+    g.gain.value = gain;
+    src.connect(g);
+    g.connect(this.master);
+    src.start(this.ctx.currentTime + delay);
+  }
+
+  /** The notes of what was and what is, then the octave: a new inscription. */
+  discovery(from: number, to: number): void {
+    if (!this.ctx || this.muted || !this.throttle('discovery', 400)) return;
+    this.pluck(NOTE[MATTER[from].phase], 0.5);
+    this.pluck(NOTE[MATTER[to].phase], 0.5, 0.17);
+    this.pluck(NOTE[MATTER[to].phase] * 2, 0.45, 0.4);
+  }
+
   breakBlock(id: number): void {
     if (!this.ctx || this.muted || !this.throttle('break', 50)) return;
     switch (category(id)) {
@@ -116,19 +164,13 @@ export class Sfx {
       default:
         this.noiseHit(600, 'lowpass', 0.14, 0.4);
     }
+    this.pluck(NOTE[MATTER[id]?.phase ?? 'none'] / 2, 0.22);
   }
 
   placeBlock(id: number): void {
     if (!this.ctx || this.muted || !this.throttle('place', 50)) return;
-    const cat = category(id);
-    if (cat === 'wood' || cat === 'stone') {
-      this.noiseHit(cat === 'wood' ? 800 : 650, 'bandpass', 0.07, 0.3, undefined, 1.1);
-      this.tone(cat === 'wood' ? 170 : 130, 0.07, 0.18, 'triangle', 90);
-    } else if (cat === 'glass') {
-      this.tone(3600, 0.1, 0.06);
-    } else {
-      this.noiseHit(450, 'lowpass', 0.08, 0.24);
-    }
+    this.noiseHit(450, 'lowpass', 0.07, 0.18);
+    this.pluck(NOTE[MATTER[id]?.phase ?? 'none'], 0.4);
   }
 
   step(id: number): void {

@@ -12,7 +12,7 @@ the loser is corrected in the same commit. Do not add a reconciliation paragraph
 | Gameplay, loop, pillars, block ladder | [`GAME-DESIGN.md`](GAME-DESIGN.md) |
 | Renderer, mesher, simulation, ABI | [`ENGINE.md`](ENGINE.md) |
 | All performance claims and budgets | [`PERFORMANCE.md`](PERFORMANCE.md) |
-| The look: palette, light ratios, atlas | [`ART-DIRECTION.md`](ART-DIRECTION.md) |
+| The look: the reference, light, air and materials | [`ART-DIRECTION.md`](ART-DIRECTION.md) |
 | Process, toolchain, schedule | [`BUILD-PLAN.md`](BUILD-PLAN.md) |
 | Provenance of ideas | [`REFERENCE.md`](REFERENCE.md) |
 | Disagreements | this file |
@@ -24,19 +24,27 @@ the loser is corrected in the same commit. Do not add a reconciliation paragraph
 | D1 | **Rust is the simulation language.** The kernel is `wasm32-unknown-unknown`. | Determinism, `no_std`-style discipline, auditable source; the user's explicit request; odderon's precedent. |
 | D2 | **Zero external crates.** | `crates.io` is unreachable from the sandbox (verified). The JS boundary is hand-written. Also odderon's position. |
 | D3 | **Local compile via `@rustbin` is the compiler of record.** | Verified 2026-12-22: `rustc 1.88.0`, `cargo 1.88.0`, `rust-std` for `wasm32-unknown-unknown`; a module was built and executed in Node. |
-| D4 | **The renderer is TypeScript + raw WebGL2, no engine.** | A voxel renderer needs ~4 shaders; a scene graph is dead weight. No `three.js`. |
-| D5 | **Zero binary assets; the texture atlas is generated at boot.** | Potato memory budget; odderon's R1; also avoids licence risk. |
+| D4 | **The renderer is raw WebGL2, no engine**, with the calls made from TypeScript. | A voxel renderer needs ~4 shaders; a scene graph is dead weight. No `three.js`. |
+| D5 | **Zero binary assets; textures are generated at boot.** Brush characters are committed as SVG path text. | Potato memory budget; odderon's R1. `paint.rs`; `glyphs.ts` is generated from Ma Shan Zheng (OFL 1.1, licence shipped in `web/public/`). |
 | D6 | **The slice is the scope.** The full vision is not attempted. | Three days; the ladder in [`GAME-DESIGN.md`](GAME-DESIGN.md) §2 is the scope. |
 | D7 | **Outcomes are never authored.** Trees grow; fire spreads; water flows. | The thesis. An outcome that fails to emerge is a bug in the kit. |
 | D8 | **The wasm artifact is build output and is git-ignored.** | A checkout rebuilds it with `npm run rust:install && npm run build:wasm`. |
+| D9 | **The look follows the user's reference image**: a hazy, low-sun voxel valley with spruce, blue ridges and a snow range. The words stay Hua's own (brush characters, the 化书). | The user supplied the image on 2026-12-22. It replaces a painted look the agent had proposed, which was never confirmed. |
+| D10 | **The kernel never makes matter from nothing.** A cell that moved or changed gets no further laws from its old id; flame heats no hotter than 900 K. | Before the fix 100 steam condensed into 124 water and a flame turned stone to lava; `tools/kernel-smoke.mjs` now checks both. |
+| D11 | **Natural land is rounded; what the player places or digs keeps its cut edges** until a law moves or remakes it. | Smoke tests: a placed block is 0.87 wide against 0.37 as land; a dug hole is 0.89 deep against a 0.49 dimple. |
+| D12 | **Saves are format HUA3.** Saves from the first build are rejected; temperatures reset on load. | The landforms changed, so old deltas no longer fit. `save.rs`. |
+| D13 | **No screen passes. Edges are multisampled**, and leaves and flame use alpha-to-coverage — except on the baseline GPUs (PERFORMANCE §0), where multisampling is off. | Without it foliage edges shimmer. It is about 30% of a phone frame on the software rasterizer; a potato device reported 20 fps with it on, and at the resolutions those chips run there is little edge left to save. |
+| D14 | **Beyond the walkable square lies a drawn backdrop** with no blocks and no laws: ridges, forests and a snow range, 1152 blocks each way. | The reference's depth does not fit in 256 × 256 blocks, and the player is held inside them. `far.rs`. See §4. |
+| D15 | **The first view is composed**: worldgen plants seven spruces, one of them great, and a worn track at the arrival. Elsewhere land and trees come from the seeded rules. | So the game opens on the reference's composition. Laws treat these trees as any other wood. `world.rs`. |
+| D16 | **Rust does the computing; TypeScript drives the browser.** The player, streaming, culling and draw order, the day's light, particles, textures and sound samples are in the kernel. | The user's instruction of 2026-12-22. Same draw calls at 8 viewpoints and same 4,000-step walks as the TypeScript it replaced; boot painting 109 → 37 ms. [`ENGINE.md`](ENGINE.md) §8. |
 
 ## 3. Decisions closed 2026-12-22 (user selection)
 
 | # | Question | Decision | Evidence |
 | --- | --- | --- | --- |
-| **Q1** | **Stack.** | **A — Rust core + TypeScript/WebGL2.** Rust kernel (worldgen, materials, simulation, meshing) → `wasm32-unknown-unknown`; TS + raw WebGL2 renderer/UI/input; zero external crates; one-way pointer+length boundary. | User selected `rust_ts`. Toolchain verified locally. |
+| **Q1** | **Stack.** | **A — Rust core + TypeScript/WebGL2.** Rust kernel → `wasm32-unknown-unknown`; TS for the browser (raw WebGL2 calls, UI, input, audio, storage; D16); zero external crates; one-way pointer boundary. | User selected `rust_ts`. Toolchain verified locally. |
 | **Q2** | **Scope.** | **Full slice H0–H9.** Worldgen, FPS controls, mining/building, fire/water/heat/phase/gravity, plant growth, day/night, saving, mobile + menus. | User selected `full`. |
-| **Q3** | **Art.** | **Cool painterly, procedural atlas.** Procedural atlas generated at boot; slate-blue atmosphere, deep green life, one warm accent; baked AO + fog; zero binary assets. | User selected `painterly`; reference frame measured (see [`ART-DIRECTION.md`](ART-DIRECTION.md) §0). |
+| **Q3** | **Art.** | **Painterly**, muted; zero binary assets. Now defined by the reference image (D9). | User selected `painterly`, then supplied the reference. |
 | **Q4** | **CI.** | **Local `@rustbin` only, for now.** No GitHub Actions gate during the 3-day window; revisit after the slice ships. | User selected `local`. |
 | **Q5** | **Save location.** | **IndexedDB** for chunks/world, **localStorage** for settings. | Chosen by the agent (minor); recorded for completeness. |
 
@@ -51,10 +59,14 @@ the loser is corrected in the same commit. Do not add a reconciliation paragraph
 ## 4. Contradictions left open on purpose
 
 - **"DLSS5-level graphics" vs Intel UHD.** DLSS requires RTX; it is not attainable on the baseline.
-  The honest target is the ArdaCraft *look* (warm painterly) at 60 fps, reached with baked AO, a
-  procedural atlas and a small grade. Recorded rather than pretended.
+  The honest target is the reference's soft, hazy look: baked shadows and AO, light and haze per
+  vertex, textures generated at boot, no screen passes. **60 fps on the baseline hardware is
+  unmeasured, and the look costs several times the first build's frame time**
+  ([`PERFORMANCE.md`](PERFORMANCE.md) §7). Recorded rather than pretended.
 - **Full simulation vs three days.** The vision is a multi-year project; the slice is ~1 % of it.
   The slice is what ships; the vision is what guides it.
+- **"Nothing drawn is inert" (law 9) vs the backdrop (D14).** The far ridges are drawn and no law
+  touches them. They are out of reach, so this changes no play, but it is an exception to the law.
 
 ## 5. Adding to this page
 

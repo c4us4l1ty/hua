@@ -1,110 +1,70 @@
 # Hua — art direction
 
-Status: **the visual target.** Doctrine, not measurement. Any number here is a calibration target,
-not a claim about a build.
+Status: **the look as built** (2026-12-22). Numbers here are settings in the code, or measurements
+that say how they were taken.
 
 ## 0. The reference
 
-The user's reference is the **ArdaCraft** modpack gallery. Read from its own page, ArdaCraft is a
-Lord of the Rings Middle-earth recreation built on two content mods and a shader:
+The target is one image the user supplied: a hazy, low-sun voxel valley. A great dark spruce stands
+at the left with pale dead limbs and warm light through its boughs. A few spruces stand on a grassy
+knoll, over dense bushy grass. Blue forested ridges step away behind, with sunlit tan cliffs, mist
+in the valley and a snow range at the end, under a clear gradient sky. The light is soft, muted and
+filmic. The image itself is not committed (§4).
 
-- **Conquest Reforged** — high-detail, realistic block models and textures.
-- **Bliss shader** (edited for saturation and shading) — warm, soft, painterly light.
-- Lush, lived-in landscapes; a *warm* key against a *cool* sky; depth haze.
+The world takes that look. The words stay Hua's own: brush characters for matter, and the 化书, the
+*Book of Transformations*, named for 谭峭's work.
 
-So the target is **"warm painterly realism"**: earthy, saturated, sunlit, with soft shadows and
-atmosphere — not flat cartoony voxel colours, and not a photoreal path tracer.
+## 1. The rules of the look
 
-**The attached reference, measured (not eyeballed).** The user supplied a gallery frame
-(`image-1.png`, 349×185). Its histogram and palette, computed with Pillow:
+| Rule | What it means | Where |
+| --- | --- | --- |
+| **One low sun** | It never climbs above 36°, so shadows are long all day. Ridges and trees cast them from horizons baked into each mesh. | `sky.rs`, `shade.rs` |
+| **Air turns distance blue** | Haze starts 18 blocks out and thickens over about 100. Past 260 it greys, so near ridges read blue and the range slate. Mist pools low down. | `AIR` in `shaders.ts` |
+| **Warm light, cool shade** | Sky light is blue, the sun gold. Boughs facing the sun turn yellow-green and glow when you look towards it. | `TERRAIN_VS` |
+| **Spruce** | Needle boughs as cards that face the camera; the great spruce in tiers, with weathered grey limbs. | `mesh.rs`, `paint.rs` |
+| **Grass in tussocks** | Short turf with a tall clump in every few tufts, and some dry straw. | `mesh.rs`, `GRASS_VS` |
+| **Nature is rounded, craft is sharp** | Natural land is smoothed. What the player places or digs keeps its edges until a law moves or remakes it. | `mesh.rs` |
+| **Grain up close** | 16 texels to a block, sharp when near. | `paint.rs` |
+| **A country past the edge** | Forested ridges and a snow range stand beyond the walkable square. | `far.rs` |
+| **A quiet interface** | A dark glass bar, brush characters, and the book. | `ui.ts`, `index.html` |
 
-| Metric | Value |
-| --- | --- |
-| mean luma | 0.358 |
-| p25 / p50 / p95 | 0.149 / 0.305 / 0.732 |
-| dark < 0.15 | 25.3 % |
-| hot > 0.85 | 0.0 % |
-| mean saturation | 0.424 |
-| warm / cool | 29 / 71 |
-
-Dominant palette: slate blue-greys (`#415774`, `#8fa8c0`, `#a0b5c8`, `#afbfcd`, `#8299b3`) and deep
-forest greens (`#1b3419`, `#0d230e`, `#08140f`, `#2b3a2d`, `#162619`, `#34483f`).
-
-So the target frame is **cool, low-key and muted**: a slate-blue sky and stone, deep green
-vegetation, no blown highlights, moderate saturation. This is the *moody* end of ArdaCraft, not the
-warm-sunlit end. The art direction therefore targets **cool atmospheric perspective + deep green
-life + one warm accent (the sun/fire)** — see §2. (The agent has no image vision; this table is the
-evidence, and a person should still review the first visual pass against the gallery.)
-
-**The honest translation.** We cannot ship Conquest Reforged textures or Bliss (binary assets, GPU
-cost, licence). The look is reached instead by the four levers odderon's art direction names, in
-this order:
-
-1. **Light ratios** — warm sun vs cool sky fill.
-2. **Value structure** — warm where the sun lands, cool where it does not.
-3. **Palette** — earthy, near-neutral albedos; one warm accent.
-4. **Atmosphere** — distance haze and a structured sky.
-
-## 1. The zero-asset rule (R1)
-
-**No binary image assets in the repository.** No `.png/.jpg/.webp/.dds/.ktx/.obj/.fbx/.gltf/.glb`.
-Every surface is a function of its material and its UV.
-
-The texture atlas is **generated at boot** on a `<canvas>`: a grid of 16×16 tiles, one per material,
-each painted procedurally (base colour + value noise + a material-specific pattern: plank lines for
-wood, speckle for stone, grain for sand, mottle for leaves). One 1024² RGBA texture total, uploaded
-once.
-
-This is not a compromise; it is the same capability odderon names: a per-pixel synthesised response
-is draw-independent, zero-resampling and exactly tileable.
+**Refused:** photo textures, shadow maps, SSAO, bloom, TAA, screen passes.
 
 ## 2. Light
 
-Odderon's calibration targets (from its art direction, kept as doctrine):
+Sun, sky light and ambient occlusion are settled per vertex; fire and molten stone glow. The sky,
+air and sun colours are keyed for day, dusk and night (`main.ts`). By night the light is a cold
+moon on the same path.
 
-| Term | Day value | Meaning |
-| --- | --- | --- |
-| `sun` | warm, ~5500 K, raking | The key light; elevation clamped for a good rake. |
-| `skyFill` | `(0.425, 0.495, 0.742)` | Hemispherical blue; the fill on shaded verticals. |
-| `groundFill` | `(0.24, 0.20, 0.15)` | Warm bounce from below. |
-| `ambient` | `mix(0.66, 1.0, shadowVis)` | Shade is dimmer, never black. |
+## 3. The first view
 
-Rules learned the hard way (worth not re-learning):
+Worldgen composes the arrival after the reference: a great spruce, six more spruces and a worn
+track on a meadow shoulder above the river ([`DECISIONS.md`](DECISIONS.md) D15). Everything else
+follows from the seeded rules.
 
-- The fill is **less blue than the sky**; a fully saturated fill turns every shaded surface navy.
-- A large shaded-vertical bounce **flattens** the scene.
-- Match the **histogram**, not the mean. The measured reference: mean 0.358, p25 0.149, p95 0.732,
-  25.3 % dark, **0 % hot**, saturation 0.424, cool-dominant. Matching the mean while carrying dark
-  pixels produces pastel product renders.
-- **Cool-dominant with one warm accent.** Slate-blue atmosphere and deep green life; the sun (and
-  fire/lava) supply the only warm notes. Three warm accents is a bazaar.
-- **Muted albedos.** The reference's palette is near-neutral blue-greys and dark greens; saturated
-  albedos under a warm key turn the world into a cartoon.
+## 4. The zero-asset rule (R1)
 
-## 3. Sky and atmosphere
+No binary image, model or font files in the repository.
 
-- An analytic sky: a gradient + a sun/moon disc + a simple cloud deck (a couple of noise octaves).
-  Rendered as a full-screen pass at reduced resolution.
-- Distance haze (fog) tinted toward the sky colour; far terrain recedes instead of glowing.
-- Day/night: the sun and moon orbit; the sky, fog and ambient all follow; lava, fire and the sun are
-  the night's light sources.
+- Textures are generated at boot on a `<canvas>`: a 256² ground grain, a 512² sheet of boughs,
+  plants and flame, and a 256² cloud field.
+- Brush characters are SVG path data in `web/src/glyphs.ts`, generated by
+  `tools/make-glyphs.mjs` from the Ma Shan Zheng font. The font is OFL 1.1, and its licence ships
+  as `web/public/OFL-MaShanZheng.txt`.
 
-## 4. What the kit costs
+## 5. What it costs
 
-- One terrain shader (vertex colour = baked AO + light; one atlas fetch).
-- One sky shader.
-- One water/transparent shader.
-- One particle shader (points).
-- No shadow maps, no SSAO, no bloom, no TAA. The grade is a couple of constants.
+This look costs several times the frame time of the first build on the software rasterizer. The
+measurements and the levers are in [`PERFORMANCE.md`](PERFORMANCE.md) §7.
 
-## 5. How to iterate
+## 6. How to iterate
 
-Capture the same fixed view (fixed seed, fixed time of day) and diff its histogram against the
-reference targets above. A change in the table is a change in the renderer. Never tune a constant
-until a pixel count clears a threshold — derive it from the target distribution.
+Capture the same views (fixed seed, fixed time of day) before and after a change, and look at them
+beside the reference, by day, dusk and night.
 
-## 6. Honest limit
+Known gaps against the reference:
 
-The agent producing this build has **no image-vision capability**, so the reference was read from
-its page text, not eyeballed. The art direction is therefore specified as ratios and palette, and
-the first visual pass must be reviewed by a person against the ArdaCraft gallery.
+- On the nearer ridges the far firs read as separate flat shapes, not one soft forest.
+- Foreground grass is thinner and spikier than the reference's bushy tufts.
+- Flames look flat.
+- Under a dense grove it is very dim.

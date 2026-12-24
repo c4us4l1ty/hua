@@ -3,123 +3,182 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1016" />
+  <meta name="theme-color" content="#829dba" />
   <title>化 Hua — the world that answers</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23355483'/%3E%3Cpath d='M1 13 6 5l3 5 2-3 4 6Z' fill='%23e8eef6'/%3E%3C/svg%3E" />
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      --glass: rgba(14,20,28,.60); --edge: rgba(214,228,245,.16); --ink: #eaf0f7; --soft: #a7b7ca;
+      --accent: #e9bd7a;
+    }
     * { box-sizing: border-box; }
-    html, body { margin: 0; height: 100%; overflow: hidden; background: #06090d;
-      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      color: #dfe6ee; touch-action: none; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #829dba; color: var(--ink); touch-action: none;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
     #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; }
     #gl:focus { outline: none; }
 
-    #overlay { position: fixed; inset: 0; z-index: 5; }
+    /* brush characters drawn from web/src/glyphs.ts */
+    svg.g { width: 1em; height: 1em; fill: currentColor; display: block; flex: 0 0 auto; }
+    [data-glyph] { display: inline-flex; font-style: normal; }
+
+    .glass { background: var(--glass); border: 1px solid var(--edge); border-radius: 10px;
+      box-shadow: 0 8px 28px rgba(4,10,18,.28); -webkit-backdrop-filter: blur(9px); backdrop-filter: blur(9px); }
+
+    /* ---------------------------------------------- the title, over the view */
+    #overlay { position: fixed; inset: 0; z-index: 20; display: flex; cursor: pointer;
+      background: linear-gradient(90deg, rgba(8,14,22,.55), rgba(8,14,22,0) 58%); }
     #overlay.hidden { display: none; }
-    #overlay .inner {
-      position: absolute; inset: 0; display: flex; flex-direction: column;
-      align-items: center; justify-content: center; gap: 14px;
-      background: radial-gradient(120% 120% at 50% 30%, #1a2432 0%, #06090d 70%);
-      text-align: center; padding: 24px; cursor: pointer;
+    .card { display: flex; flex-direction: column; width: min(410px, calc(100vw - 32px));
+      margin: 14px 0 14px clamp(16px, 6vw, 96px); min-height: 0; }
+    .sheet { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: flex-start;
+      gap: clamp(10px, 2.4vh, 20px); padding: clamp(14px, 3vh, 28px) 6px; text-shadow: 0 1px 12px rgba(4,10,18,.7); }
+    .sheet > * { flex: 0 0 auto; margin-block: 0; }
+    .sheet > :first-child { margin-top: auto; }
+    .sheet > :last-child { margin-bottom: auto; }
+    .title { display: flex; align-items: center; gap: 16px; }
+    .title .big { font-size: clamp(72px, 15vh, 128px); }
+    .title h1 { margin: 0; font-weight: 300; font-size: 40px; letter-spacing: .28em; text-transform: uppercase; }
+    .verse { display: flex; gap: 16px; font-size: 24px; color: var(--ink); opacity: 0.88; }
+    .sheet p { max-width: 36ch; line-height: 1.6; font-size: 15px; color: var(--ink); }
+    #enter-btn { display: flex; align-items: center; gap: 12px; padding: 12px 22px 12px 16px; cursor: pointer;
+      background: var(--ink); color: #15202e; border: 0; border-radius: 999px; font: inherit; font-size: 16px;
+      font-weight: 600; box-shadow: 0 6px 20px rgba(4,10,18,.35); }
+    #enter-btn [data-glyph] { font-size: 26px; }
+    #enter-btn:disabled { opacity: .6; cursor: wait; }
+    .keys { display: flex; flex-wrap: wrap; gap: 4px 13px; font-size: 12px; color: var(--soft); max-width: 40ch; }
+    .keys b { color: var(--ink); font-weight: 600; }
+
+    #overlay:not(.hidden) ~ #hud { visibility: hidden; }
+    @media (max-width: 560px) { .card { margin-inline: auto; width: calc(100vw - 40px); } }
+    @media (pointer: coarse) { .keys { display: none; } }
+    @media (max-height: 660px) {
+      .sheet { gap: 8px; padding-block: 8px; }
+      .title .big { font-size: 64px; }
+      .title h1 { font-size: 28px; }
+      .verse { font-size: 18px; }
+      .sheet p { font-size: 13px; line-height: 1.45; }
+      #enter-btn { padding-block: 7px; font-size: 14px; }
+      .keys { font-size: 11px; }
     }
-    #overlay h1 { margin: 0; font-size: clamp(28px, 7vw, 64px); letter-spacing: .08em; font-weight: 600; }
-    #overlay h1 span { opacity: .45; font-weight: 300; }
-    #overlay p { margin: 0; opacity: .62; max-width: 44ch; line-height: 1.5; font-size: 14px; }
-    #overlay .cta { margin-top: 6px; padding: 11px 22px; border: 1px solid #44607e; border-radius: 8px;
-      background: #12202f; font-size: 14px; color: #dfe6ee; font-family: inherit; cursor: pointer; }
-    #overlay .cta:disabled { opacity: .45; cursor: wait; }
-    #overlay kbd { background: #0d1621; border: 1px solid #2b3b4d; border-radius: 4px;
-      padding: 1px 6px; font-size: 12px; font-family: inherit; }
-    #overlay .keys { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: center;
-      opacity: .5; font-size: 12px; margin-top: 8px; }
 
+    /* ---------------------------------------------- in the world */
     #hud { position: fixed; inset: 0; z-index: 10; pointer-events: none; }
-    #crosshair { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px;
-      transform: translate(-50%, -50%); opacity: .55; }
-    #crosshair:before, #crosshair:after { content: ""; position: absolute; background: #fff; }
-    #crosshair:before { left: 50%; top: 0; width: 1.5px; height: 100%; transform: translateX(-50%); }
-    #crosshair:after { top: 50%; left: 0; height: 1.5px; width: 100%; transform: translateY(-50%); }
+    #crosshair { position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; transform: translate(-50%, -50%);
+      border-radius: 50%; background: rgba(255,255,255,.9); box-shadow: 0 0 0 1px rgba(0,0,0,.45); }
 
-    #hotbar { position: absolute; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%);
-      display: flex; gap: 5px; padding: 5px; background: rgba(6,10,15,.55);
-      border: 1px solid rgba(120,150,180,.16); border-radius: 10px; pointer-events: auto;
-      max-width: calc(100vw - 16px); overflow-x: auto; }
-    .slot { flex: 0 0 auto; width: 56px; height: 52px; border-radius: 7px; border: 1px solid transparent;
-      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-      background: rgba(255,255,255,.03); cursor: pointer; }
-    .slot.sel { border-color: #8fb6d8; background: rgba(143,182,216,.14); }
-    .slot .swatch { width: 20px; height: 20px; border-radius: 4px; border: 1px solid rgba(0,0,0,.4); }
-    .slot .label { font-size: 9px; opacity: .6; text-transform: capitalize; }
+    #palette { position: absolute; left: 50%; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%);
+      display: flex; gap: 2px; padding: 4px; max-width: calc(100vw - 12px); overflow-x: auto; pointer-events: auto; }
+    .slot { flex: 0 0 auto; width: 46px; padding: 6px 0 4px; display: flex; flex-direction: column; align-items: center; gap: 2px;
+      cursor: pointer; font: inherit; color: var(--ink); background: transparent; border: 1px solid transparent; border-radius: 7px; }
+    .slot svg.g { font-size: 22px; }
+    .slot small { font-size: 9px; color: var(--soft); white-space: nowrap; }
+    .slot::after { content: ""; width: 22px; height: 3px; border-radius: 2px; background: var(--swatch); }
+    .slot.sel { background: rgba(234,240,247,.16); border-color: rgba(234,240,247,.55); }
+    .slot.sel small { color: var(--ink); }
 
-    #debug { position: absolute; top: 8px; left: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 11.5px; line-height: 1.45; opacity: .55; white-space: pre; }
+    #inscription { position: absolute; right: 12px; bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+      width: min(268px, calc(100vw - 24px)); padding: 11px 13px; display: flex; gap: 11px; opacity: 0; transition: opacity .15s; }
+    #inscription.show { opacity: 1; }
+    #inscription .great { font-size: 52px; }
+    #inscription div { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; line-height: 1.4; }
+    #inscription b { font-size: 15px; font-weight: 600; }
+    #inscription .state { font-size: 11px; color: var(--soft); }
 
-    #inspector { position: absolute; right: 12px; bottom: calc(96px + env(safe-area-inset-bottom, 0px));
-      max-width: min(280px, calc(100vw - 24px)); background: rgba(8,13,20,.78);
-      border: 1px solid rgba(140,175,205,.25); border-radius: 9px; padding: 9px 12px;
-      font-size: 12px; line-height: 1.5; white-space: pre-line; display: none; pointer-events: none; }
-    #inspector .nm { font-size: 13px; font-weight: 600; letter-spacing: .03em; }
-    #palette-label { position: absolute; left: 50%; bottom: calc(84px + env(safe-area-inset-bottom, 0px));
-      transform: translateX(-50%); font-size: 9.5px; letter-spacing: .28em; opacity: .4; pointer-events: none; }
+    .line { display: grid; grid-template-columns: auto auto auto 1fr; align-items: center; column-gap: 9px; }
+    .line > svg.g { font-size: 30px; }
+    .line .by { display: flex; flex-direction: column; align-items: center; color: var(--accent); line-height: .8; }
+    .line .by svg.g { font-size: 15px; margin-bottom: 2px; }
+    .line .arrow { position: relative; width: 22px; height: 1.5px; margin: 3px 0; background: currentColor; }
+    .line .arrow::after { content: ""; position: absolute; right: 0; top: -2.5px; width: 6px; height: 6px;
+      border: solid currentColor; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+    .line .gloss { font-size: 12px; line-height: 1.35; color: var(--soft); text-align: left; }
 
-    #toast { position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
-      background: rgba(10,16,24,.85); border: 1px solid rgba(120,150,180,.2); padding: 7px 14px;
-      border-radius: 8px; font-size: 12.5px; opacity: 0; transition: opacity .2s; }
+    #discovery { position: absolute; top: 56px; left: 50%; transform: translate(-50%, -8px); width: min(370px, calc(100vw - 24px));
+      padding: 9px 14px 11px; border-left: 3px solid var(--accent); opacity: 0; transition: opacity .25s, transform .25s; }
+    #discovery.show { opacity: 1; transform: translate(-50%, 0); }
+    #discovery .new { display: flex; align-items: center; margin-bottom: 6px; font-size: 11px; letter-spacing: .1em; color: var(--accent); }
+    #discovery .new svg.g { font-size: 17px; margin-left: 3px; }
+
+    #toast { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); width: max-content;
+      max-width: calc(100vw - 24px); padding: 6px 14px; font-size: 13px; opacity: 0; transition: opacity .2s; }
     #toast.show { opacity: 1; }
 
-    #laws { position: absolute; top: 44px; right: 12px; width: min(320px, calc(100vw - 24px));
-      background: rgba(8,13,20,.88); border: 1px solid rgba(140,175,205,.30); border-radius: 10px;
-      padding: 12px 14px; font-size: 12.5px; line-height: 1.55; display: none; cursor: pointer; }
-    #laws.show { display: block; }
-    #laws h2 { margin: 0 0 6px; font-size: 14px; font-weight: 600; letter-spacing: .04em; }
-    #laws h2 span { opacity: .45; }
-    #laws p { margin: 4px 0; opacity: .85; }
-    #laws .foot { margin-top: 8px; opacity: .55; font-style: italic; }
+    .panel { position: absolute; top: 14px; right: 12px; width: min(350px, calc(100vw - 24px)); max-height: calc(100vh - 200px);
+      overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px; display: none; cursor: pointer; }
+    .panel.show { display: block; pointer-events: auto; }
+    .panel h2 { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+    .panel h2 [data-glyph] { font-size: 25px; color: var(--accent); }
+    .panel p { margin: 6px 0; font-size: 13px; line-height: 1.5; }
+    .panel .foot { margin-top: 10px; font-style: italic; color: var(--soft); font-size: 12px; }
+    #book-list { display: flex; flex-direction: column; gap: 9px; margin-top: 8px; }
+
+    #debug { position: absolute; top: 8px; left: 10px; display: none; white-space: pre; padding: 6px 9px;
+      font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #fff; background: rgba(20,16,12,.55); }
+    #debug.show { display: block; }
 
     #touch { position: absolute; inset: 0; pointer-events: none; display: none; }
     @media (pointer: coarse) { #touch { display: block; } }
-    #stick { position: absolute; left: 22px; bottom: calc(88px + env(safe-area-inset-bottom, 0px)); width: 112px; height: 112px; border-radius: 50%;
-      border: 1px solid rgba(140,175,205,.35); background: rgba(12,20,30,.35); }
-    #stick-knob { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; border-radius: 50%;
-      background: rgba(180,205,230,.35); border: 1px solid rgba(200,225,250,.5);
-      transform: translate(-50%, -50%); }
-    .tbtn { position: absolute; pointer-events: auto; width: 58px; height: 58px; border-radius: 50%;
-      background: rgba(12,20,30,.5); border: 1px solid rgba(140,175,205,.28); color: #dbe6f2;
-      display: flex; align-items: center; justify-content: center; font-size: 11px;
-      -webkit-user-select: none; user-select: none; }
-    #btn-jump { right: 20px; bottom: 96px; }
-    #btn-break { right: 92px; bottom: 34px; }
-    #btn-place { right: 20px; bottom: 22px; }
-    #btn-fly { right: 92px; bottom: 150px; }
-    #btn-save { left: 20px; top: 20px; width: 46px; height: 46px; font-size: 10px; }
-    #btn-laws { left: 20px; top: 76px; width: 46px; height: 46px; font-size: 10px; }
+    #stick { position: absolute; left: 22px; bottom: calc(96px + env(safe-area-inset-bottom, 0px)); width: 112px; height: 112px;
+      border-radius: 50%; border: 1.5px solid rgba(234,240,247,.45); background: rgba(14,20,28,.28); }
+    #stick-knob { position: absolute; left: 50%; top: 50%; width: 46px; height: 46px; border-radius: 50%;
+      background: rgba(234,240,247,.55); transform: translate(-50%, -50%); }
+    .tbtn { position: absolute; pointer-events: auto; width: 56px; height: 56px; border-radius: 50%; font-size: 25px;
+      display: flex; align-items: center; justify-content: center; color: var(--ink);
+      background: var(--glass); border: 1px solid var(--edge); -webkit-user-select: none; user-select: none; }
+    #btn-jump { right: 18px; bottom: 164px; }
+    #btn-fly { right: 86px; bottom: 164px; }
+    #btn-break { right: 86px; bottom: 98px; }
+    #btn-place { right: 18px; bottom: 98px; }
+    #btn-book, #btn-laws, #btn-save { left: 14px; width: 44px; height: 44px; font-size: 19px; }
+    #btn-book { top: 14px; }
+    #btn-laws { top: 66px; }
+    #btn-save { top: 118px; }
+    .tbtn { flex-direction: column; gap: 1px; line-height: 1; }
+    .tbtn small { font-size: 9px; color: var(--soft); }
+    #btn-book small, #btn-laws small, #btn-save small { font-size: 8px; }
+    @media (pointer: coarse) { #inscription { bottom: 232px; } #debug { left: 68px; } }
+    /* upright phones: keep messages clear of the buttons down the left edge */
+    @media (pointer: coarse) and (max-width: 560px) {
+      #discovery { left: 68px; right: 10px; width: auto; transform: translateY(-8px); }
+      #discovery.show { transform: none; }
+      #toast { max-width: calc(100vw - 136px); }
+    }
 
-    #fatal { position: fixed; inset: 0; z-index: 50; display: none; align-items: center;
-      justify-content: center; background: #06090d; color: #e6b4b4; font-size: 14px;
-      text-align: center; padding: 24px; line-height: 1.6; }
+    #fatal { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center;
+      background: #15202e; color: var(--ink); font-size: 15px; text-align: center; padding: 24px; line-height: 1.6; }
   </style>
 </head>
 <body>
   <canvas id="gl" tabindex="0" aria-label="Hua game canvas"></canvas>
 
   <div id="overlay">
-    <div class="inner" id="overlay-inner">
-      <h1><span>化</span> Hua</h1>
-      <p>A finite set of physical laws, an unbounded world. The developer wrote the rules; you discover the consequences.</p>
-      <button id="enter-btn" class="cta" type="button" disabled>Loading world…</button>
-      <div class="keys">
-        <span><kbd>W A S D</kbd> move</span>
-        <span><kbd>Mouse</kbd> look (drag if lock is unavailable)</span>
-        <span><kbd>Space</kbd> jump</span>
-        <span><kbd>Shift</kbd> sprint / fly down</span>
-        <span><kbd>F</kbd> fly</span>
-        <span><kbd>Click</kbd> unmake</span>
-        <span><kbd>Right-click</kbd> form</span>
-        <span><kbd>1–9</kbd> pick</span>
-        <span><kbd>R</kbd> respawn</span>
-        <span><kbd>L</kbd> the laws</span>
-        <span><kbd>M</kbd> mute</span>
-        <span><kbd>E</kbd> save</span>
+    <div class="card">
+      <div class="sheet" id="overlay-inner">
+        <div class="title">
+          <i class="big" data-glyph="化"></i>
+          <h1>Hua</h1>
+        </div>
+        <div class="verse" aria-label="虚化神，神化气，气化形 — 谭峭《化书》">
+          <i data-glyph="虚化神"></i><i data-glyph="神化气"></i><i data-glyph="气化形"></i>
+        </div>
+        <p>Void becomes spirit, spirit becomes breath, breath becomes form. A finite set of laws and an open land: make things meet, and write down what they become.</p>
+        <button id="enter-btn" type="button" disabled><i data-glyph="入"></i><span id="enter-label">Raising the hills…</span></button>
+        <div class="keys">
+          <span><b>WASD</b> walk</span>
+          <span><b>Mouse</b> look</span>
+          <span><b>Space</b> jump</span>
+          <span><b>Shift</b> hurry / descend</span>
+          <span><b>F</b> fly</span>
+          <span><b>Click</b> unmake</span>
+          <span><b>Right-click</b> form</span>
+          <span><b>1–9 0 - =</b> or wheel, choose matter</span>
+          <span><b>B</b> the book</span>
+          <span><b>L</b> the laws</span>
+          <span><b>R</b> return</span>
+          <span><b>M</b> sound</span>
+          <span><b>E</b> save</span>
+          <span><b>`</b> numbers</span>
+        </div>
       </div>
     </div>
   </div>
@@ -127,31 +186,39 @@
   <div id="hud">
     <div id="crosshair"></div>
     <div id="debug"></div>
-    <div id="inspector"></div>
-    <div id="laws" title="Close">
-      <h2><span>化</span> Hua — the laws so far</h2>
-      <p>The world rests at <b>293 K</b>. Heat spreads cell to cell, faster through conductive matter.</p>
-      <p>Water freezes at <b>270 K</b> and melts at 274 K. It boils at <b>373 K</b>; steam condenses below 368 K.</p>
-      <p>Stone melts at <b>1500 K</b>. Lava resolidifies below 1150 K. Water meeting lava makes stone and steam.</p>
-      <p>Dry, flammable things catch fire at <b>520 K</b> beside flame or lava — then burn out to ash.</p>
-      <p>Plants grow only in light (≥ 8) with soil or water beside them. Sand and gravel fall. Everything else is these rules, compounding.</p>
-      <p class="foot">Observe → hypothesize → experiment → discover. (L or tap to close)</p>
+    <div id="inscription" class="glass"></div>
+    <div id="toast" class="glass"></div>
+    <div id="discovery" class="glass"></div>
+    <div id="book" class="glass panel" title="Close">
+      <h2><i data-glyph="化书"></i> Book of Transformations</h2>
+      <p id="book-count"></p>
+      <div id="book-list"></div>
+      <p class="foot">Only what the world itself has done is written here. B or tap to close.</p>
     </div>
-    <div id="toast"></div>
-    <div id="palette-label">MATTER</div>
-    <div id="hotbar"></div>
+    <div id="laws" class="glass panel" title="Close">
+      <h2><i data-glyph="法"></i> The laws so far</h2>
+      <p>The world rests at <b>293 K</b>. Heat spreads cell to cell, faster through conductive matter.</p>
+      <p>Water boils at <b>373 K</b>; steam condenses below 368 K. Ice and snow melt above <b>274 K</b>, and nothing here is cold enough to make more.</p>
+      <p>Molten stone holds <b>1300 K</b>. Where water meets it there is stone and steam. Stone would melt at 1500 K, hotter than anything here.</p>
+      <p>What can burn catches fire beside flame or molten stone, then burns out to nothing, or to ash.</p>
+      <p>Plants grow only in light (8 or more) with soil or water beside them. Sand, gravel and ash fall. Everything else is these rules, compounding.</p>
+      <p class="foot">Observe, guess, try, discover. L or tap to close.</p>
+    </div>
+    <div id="palette" class="glass"></div>
     <div id="touch">
       <div id="stick"><div id="stick-knob"></div></div>
-      <div class="tbtn" id="btn-jump">JUMP</div>
-      <div class="tbtn" id="btn-break">BREAK</div>
-      <div class="tbtn" id="btn-place">PLACE</div>
-      <div class="tbtn" id="btn-fly">FLY</div>
-      <div class="tbtn" id="btn-save">SAVE</div>
-      <div class="tbtn" id="btn-laws">LAWS</div>
+      <div class="tbtn" id="btn-jump" aria-label="Jump"><i data-glyph="跃"></i><small>jump</small></div>
+      <div class="tbtn" id="btn-fly" aria-label="Fly"><i data-glyph="飞"></i><small>fly</small></div>
+      <div class="tbtn" id="btn-break" aria-label="Unmake"><i data-glyph="消"></i><small>unmake</small></div>
+      <div class="tbtn" id="btn-place" aria-label="Form"><i data-glyph="生"></i><small>form</small></div>
+      <div class="tbtn" id="btn-book" aria-label="Book of Transformations"><i data-glyph="书"></i><small>book</small></div>
+      <div class="tbtn" id="btn-laws" aria-label="The laws"><i data-glyph="法"></i><small>laws</small></div>
+      <div class="tbtn" id="btn-save" aria-label="Save"><i data-glyph="存"></i><small>save</small></div>
     </div>
   </div>
 
   <div id="fatal"></div>
 
-  <script type="module" src="/src/main.ts"></script></body>
+  <script type="module" src="/src/main.ts"></script>
+</body>
 </html>

@@ -1,19 +1,33 @@
-// Hua kernel — the simulation and world state, compiled to wasm32-unknown-unknown.
+// Hua kernel — everything that computes, compiled to wasm32-unknown-unknown: the
+// world and its laws, meshes, light and saves, the player, the camera and what it
+// sees, particles, textures and sounds. TypeScript only drives the browser.
 //
-// The JS boundary is a flat C ABI: TypeScript calls Rust, Rust returns scalars or
-// writes into a caller-provided buffer. No callbacks, no objects, no external crates.
+// The JS boundary is a flat C ABI: TypeScript calls Rust, Rust returns scalars,
+// writes into a caller-provided buffer, or hands back a pointer into its own
+// memory that is valid until the next call. No callbacks, no external crates.
 
 mod blocks;
+mod far;
 mod mesh;
 mod noise;
+mod paint;
+mod particles;
+mod player;
 mod save;
+mod shade;
 mod sim;
+mod sky;
+mod synth;
+mod view;
 mod world;
 
 use blocks::MATS;
+use particles::Particles;
+use player::Player;
 use std::alloc::{alloc, dealloc, Layout};
 use std::slice;
-use world::{World, CHUNK, WCY, WCX, WCZ, WORLD_H};
+use view::{Detail, View};
+use world::{slot_of, World, CHUNK, WCY, WCX, WCZ, WORLD_H};
 
 const VERSION: i32 = 1;
 
@@ -75,52 +89,6 @@ pub extern "C" fn hua_world_chunks_y() -> i32 {
 #[no_mangle]
 pub extern "C" fn hua_block_count() -> i32 {
     blocks::BLOCK_COUNT as i32
-}
-
-#[no_mangle]
-pub extern "C" fn hua_block_colors(ptr: *mut u8, n: i32) {
-    if ptr.is_null() {
-        return;
-    }
-    let n = (n as usize).min(blocks::BLOCK_COUNT);
-    unsafe {
-        let s = slice::from_raw_parts_mut(ptr, n * 3);
-        for i in 0..n {
-            s[i * 3] = MATS[i].color[0];
-            s[i * 3 + 1] = MATS[i].color[1];
-            s[i * 3 + 2] = MATS[i].color[2];
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn hua_block_tiles(ptr: *mut u8, n: i32) {
-    if ptr.is_null() {
-        return;
-    }
-    let n = (n as usize).min(blocks::BLOCK_COUNT);
-    unsafe {
-        let s = slice::from_raw_parts_mut(ptr, n * 3);
-        for i in 0..n {
-            s[i * 3] = MATS[i].tile_top;
-            s[i * 3 + 1] = MATS[i].tile_side;
-            s[i * 3 + 2] = MATS[i].tile_bottom;
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn hua_block_emissive(ptr: *mut u8, n: i32) {
-    if ptr.is_null() {
-        return;
-    }
-    let n = (n as usize).min(blocks::BLOCK_COUNT);
-    unsafe {
-        let s = slice::from_raw_parts_mut(ptr, n);
-        for i in 0..n {
-            s[i] = MATS[i].emissive;
-        }
-    }
 }
 
 /// One flag byte per block: 1 solid, 2 opaque, 4 blend, 8 liquid, 16 gravity, 32 plant.
@@ -219,6 +187,16 @@ pub extern "C" fn hua_set_block(w: *mut World, x: i32, y: i32, z: i32, id: u16) 
     }
 }
 
+/// `hua_set_block` for the player's own hand, placing or digging (id 0):
+/// natural matter keeps its cut edges.
+#[no_mangle]
+pub extern "C" fn hua_place_block(w: *mut World, x: i32, y: i32, z: i32, id: u16) -> u16 {
+    match unsafe { w.as_mut() } {
+        Some(w) => w.place_block(x, y, z, id),
+        None => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn hua_get_light(w: *mut World, x: i32, y: i32, z: i32) -> u8 {
     match unsafe { w.as_ref() } {
@@ -245,18 +223,14 @@ pub extern "C" fn hua_ensure_chunk(w: *mut World, cx: i32, cy: i32, cz: i32) {
 #[no_mangle]
 pub extern "C" fn hua_relight(w: *mut World, cx: i32, cy: i32, cz: i32) {
     if let Some(w) = unsafe { w.as_mut() } {
-        w.ensure_chunk(cx, cy, cz);
-        w.compute_light_chunk(cx, cy, cz);
-        if let Some(s) = slot_index_pub(cx, cy, cz) {
-            w.dirty[s] = true;
-        }
+        w.relight(cx, cy, cz);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn hua_chunk_dirty(w: *mut World, cx: i32, cy: i32, cz: i32) -> i32 {
     match unsafe { w.as_ref() } {
-        Some(w) => match slot_index_pub(cx, cy, cz) {
+        Some(w) => match slot_of(cx, cy, cz) {
             Some(s) => w.dirty[s] as i32,
             None => 0,
         },
@@ -267,7 +241,7 @@ pub extern "C" fn hua_chunk_dirty(w: *mut World, cx: i32, cy: i32, cz: i32) -> i
 #[no_mangle]
 pub extern "C" fn hua_clear_dirty(w: *mut World, cx: i32, cy: i32, cz: i32) {
     if let Some(w) = unsafe { w.as_mut() } {
-        if let Some(s) = slot_index_pub(cx, cy, cz) {
+        if let Some(s) = slot_of(cx, cy, cz) {
             w.dirty[s] = false;
         }
     }
@@ -282,6 +256,25 @@ pub extern "C" fn hua_tick(w: *mut World, n: u32) {
     }
 }
 
+/// Drain witnessed transformations into `out` as 6 i32 each
+/// (x, y, z, from, to, cause). Returns how many were written.
+#[no_mangle]
+pub extern "C" fn hua_take_events(w: *mut World, out: *mut i32, max: u32) -> u32 {
+    let w = match unsafe { w.as_mut() } {
+        Some(w) => w,
+        None => return 0,
+    };
+    if out.is_null() {
+        return 0;
+    }
+    let n = w.events.len().min(max as usize);
+    let out = unsafe { slice::from_raw_parts_mut(out, n * 6) };
+    for (row, e) in out.chunks_exact_mut(6).zip(w.events.drain(..n)) {
+        row.copy_from_slice(&[e.x, e.y, e.z, e.from as i32, e.to as i32, e.cause as i32]);
+    }
+    n as u32
+}
+
 // ------------------------------------------------------------ meshing
 
 /// Mesh a chunk into `out`. Returns the required byte count. If `cap` is smaller,
@@ -293,6 +286,7 @@ pub extern "C" fn hua_mesh_chunk(w: *mut World, cx: i32, cy: i32, cz: i32, out: 
         None => return 0,
     };
     w.ensure_chunk(cx, cy, cz);
+    w.settle_light(cx, cy, cz);
     let data = mesh::mesh_chunk(w, cx, cy, cz);
     let n = data.len();
     if !out.is_null() {
@@ -300,6 +294,23 @@ pub extern "C" fn hua_mesh_chunk(w: *mut World, cx: i32, cy: i32, cz: i32, out: 
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), out, m);
         }
+    }
+    n
+}
+
+/// Build the far field (see far.rs) into `out`. Returns the required byte count;
+/// only `cap` bytes are written if it is more, and the caller retries.
+#[no_mangle]
+pub extern "C" fn hua_far_mesh(w: *mut World, out: *mut u8, cap: usize) -> usize {
+    let w = match unsafe { w.as_ref() } {
+        Some(w) => w,
+        None => return 0,
+    };
+    let data = far::far_mesh(w);
+    let n = data.len();
+    if !out.is_null() {
+        let m = n.min(cap);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), out, m) };
     }
     n
 }
@@ -355,12 +366,239 @@ pub extern "C" fn hua_world_hash(w: *mut World) -> u64 {
     h
 }
 
-#[inline]
-fn slot_index_pub(cx: i32, cy: i32, cz: i32) -> Option<usize> {
-    let lx = cx + WCX / 2;
-    let lz = cz + WCZ / 2;
-    if lx < 0 || lx >= WCX || lz < 0 || lz >= WCZ || cy < 0 || cy >= WCY {
-        return None;
+// ------------------------------------------------------------ player
+
+#[no_mangle]
+pub extern "C" fn hua_player_new(w: *mut World) -> *mut Player {
+    match unsafe { w.as_ref() } {
+        Some(w) => Box::into_raw(Box::new(Player::new(w))),
+        None => std::ptr::null_mut(),
     }
-    Some(((lz as usize) * (WCX as usize) + (lx as usize)) * (WCY as usize) + (cy as usize))
+}
+
+/// [x, y, z, vx, vy, vz, yaw, pitch, on ground, flying] as f64.
+#[no_mangle]
+pub extern "C" fn hua_player_state(p: *mut Player) -> *const f64 {
+    let Some(p) = (unsafe { p.as_mut() }) else { return std::ptr::null() };
+    let flags = [p.on_ground as u8 as f64, p.fly as u8 as f64];
+    p.out_state[..3].copy_from_slice(&p.pos);
+    p.out_state[3..6].copy_from_slice(&p.vel);
+    p.out_state[6..8].copy_from_slice(&[p.yaw, p.pitch]);
+    p.out_state[8..].copy_from_slice(&flags);
+    p.out_state.as_ptr()
+}
+
+/// Put the player somewhere, at rest.
+#[no_mangle]
+pub extern "C" fn hua_player_set(p: *mut Player, x: f64, y: f64, z: f64, yaw: f64, pitch: f64, fly: i32) {
+    if let Some(p) = unsafe { p.as_mut() } {
+        p.pos = [x, y, z];
+        p.vel = [0.0; 3];
+        (p.yaw, p.pitch, p.fly) = (yaw, pitch, fly != 0);
+    }
+}
+
+/// Move one frame. `keys` are bits (player.rs). Returns [events, block landed
+/// on, block stepped on].
+#[no_mangle]
+pub extern "C" fn hua_player_step(
+    p: *mut Player, w: *mut World, keys: u32, look_dx: f64, look_dy: f64, dt: f64,
+) -> *const i32 {
+    let (Some(p), Some(w)) = (unsafe { p.as_mut() }, unsafe { w.as_ref() }) else { return std::ptr::null() };
+    p.step(w, keys, look_dx, look_dy, dt);
+    p.out.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn hua_player_unstick(p: *mut Player, w: *mut World) {
+    if let (Some(p), Some(w)) = (unsafe { p.as_mut() }, unsafe { w.as_ref() }) {
+        p.unstick(w);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hua_player_respawn(p: *mut Player, w: *mut World) {
+    if let (Some(p), Some(w)) = (unsafe { p.as_mut() }, unsafe { w.as_ref() }) {
+        p.respawn(w);
+    }
+}
+
+/// Switch flight on or off; returns whether now flying.
+#[no_mangle]
+pub extern "C" fn hua_player_toggle_fly(p: *mut Player) -> i32 {
+    let Some(p) = (unsafe { p.as_mut() }) else { return 0 };
+    p.fly = !p.fly;
+    if p.fly {
+        p.vel[1] = 0.0;
+    }
+    p.fly as i32
+}
+
+/// Answer with [x, y, z, a, b, c] for the client, or null.
+fn answer(p: &mut Player, hit: Option<([i32; 3], [i32; 3])>) -> *const i32 {
+    match hit {
+        Some((at, rest)) => {
+            p.out[..3].copy_from_slice(&at);
+            p.out[3..].copy_from_slice(&rest);
+            p.out.as_ptr()
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// The cell aimed at and the face it was entered by: [x, y, z, nx, ny, nz].
+#[no_mangle]
+pub extern "C" fn hua_player_aim(p: *mut Player, w: *mut World) -> *const i32 {
+    let (Some(p), Some(w)) = (unsafe { p.as_mut() }, unsafe { w.as_ref() }) else { return std::ptr::null() };
+    let hit = p.aim(w);
+    answer(p, hit)
+}
+
+/// Break what is aimed at: [x, y, z, what was there], or null.
+#[no_mangle]
+pub extern "C" fn hua_player_dig(p: *mut Player, w: *mut World) -> *const i32 {
+    let (Some(p), Some(w)) = (unsafe { p.as_mut() }, unsafe { w.as_mut() }) else { return std::ptr::null() };
+    let done = p.dig(w).map(|(at, id)| (at, [id as i32, 0, 0]));
+    answer(p, done)
+}
+
+/// Set `id` against the face aimed at: [x, y, z, id], or null.
+#[no_mangle]
+pub extern "C" fn hua_player_place(p: *mut Player, w: *mut World, id: u16) -> *const i32 {
+    let (Some(p), Some(w)) = (unsafe { p.as_mut() }, unsafe { w.as_mut() }) else { return std::ptr::null() };
+    let done = p.place(w, id).map(|(at, id)| (at, [id as i32, 0, 0]));
+    answer(p, done)
+}
+
+// ------------------------------------------------------------ view
+
+#[no_mangle]
+pub extern "C" fn hua_view_new() -> *mut View {
+    Box::into_raw(Box::new(View::new()))
+}
+
+/// Mesh the next chunk needed within `reach`. Returns [slot, origin x, y, z,
+/// mesh pointer, mesh length], or null when nothing is left to do.
+#[no_mangle]
+pub extern "C" fn hua_view_stream(v: *mut View, w: *mut World, x: f64, z: f64, reach: i32) -> *const u32 {
+    let (Some(v), Some(w)) = (unsafe { v.as_mut() }, unsafe { w.as_mut() }) else { return std::ptr::null() };
+    if v.stream(w, x, z, reach) {
+        v.streamed.as_ptr()
+    } else {
+        std::ptr::null()
+    }
+}
+
+/// Drop chunks out of reach: [count, slots...].
+#[no_mangle]
+pub extern "C" fn hua_view_evict(v: *mut View, x: f64, z: f64, reach: i32) -> *const u32 {
+    let Some(v) = (unsafe { v.as_mut() }) else { return std::ptr::null() };
+    v.evict(x, z, reach);
+    v.evicted.as_ptr()
+}
+
+/// Paint a texture (paint.rs): 0 grain, 1 sprites, 2 cloud. Read `hua_view_len`
+/// bytes and release once uploaded.
+#[no_mangle]
+pub extern "C" fn hua_view_texture(v: *mut View, seed: u32, which: u32) -> *const u8 {
+    let Some(v) = (unsafe { v.as_mut() }) else { return std::ptr::null() };
+    v.paint(seed, which);
+    v.asset.as_ptr()
+}
+
+/// Build the far land (far.rs gives its layout); release it once uploaded.
+#[no_mangle]
+pub extern "C" fn hua_view_far(v: *mut View, w: *mut World) -> *const u8 {
+    let (Some(v), Some(w)) = (unsafe { v.as_mut() }, unsafe { w.as_ref() }) else { return std::ptr::null() };
+    v.build_far(w);
+    v.asset.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn hua_view_len(v: *const View) -> usize {
+    unsafe { v.as_ref() }.map_or(0, |v| v.asset.len())
+}
+
+#[no_mangle]
+pub extern "C" fn hua_view_release(v: *mut View) {
+    if let Some(v) = unsafe { v.as_mut() } {
+        v.asset = Vec::new();
+    }
+}
+
+/// Describe the next frame (view.rs gives the layout).
+#[no_mangle]
+pub extern "C" fn hua_view_frame(
+    v: *mut View, p: *const Player, width: f64, height: f64, tod: f64, reach: i32, grass: f64, forest: i32,
+) -> *const u32 {
+    let (Some(v), Some(p)) = (unsafe { v.as_mut() }, unsafe { p.as_ref() }) else { return std::ptr::null() };
+    v.frame(p, width, height, tod, &Detail { reach, grass, forest: forest != 0 });
+    v.frame.as_ptr()
+}
+
+// ------------------------------------------------------------ particles
+
+#[no_mangle]
+pub extern "C" fn hua_particles_new(seed: u32) -> *mut Particles {
+    Box::into_raw(Box::new(Particles::new(seed as u64)))
+}
+
+#[no_mangle]
+pub extern "C" fn hua_particles_burst(
+    ps: *mut Particles, kind: u32, x: f32, y: f32, z: f32, r: f32, g: f32, b: f32,
+) {
+    if let Some(ps) = unsafe { ps.as_mut() } {
+        ps.burst(kind, [x, y, z], [r, g, b]);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hua_particles_smoulder(ps: *mut Particles, w: *mut World, x: i32, y: i32, z: i32) {
+    if let (Some(ps), Some(w)) = (unsafe { ps.as_mut() }, unsafe { w.as_ref() }) {
+        ps.smoulder(w, [x, y, z]);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hua_particles_update(ps: *mut Particles, dt: f32) {
+    if let Some(ps) = unsafe { ps.as_mut() } {
+        ps.update(dt);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hua_particles_count(ps: *const Particles) -> u32 {
+    unsafe { ps.as_ref() }.map_or(0, |p| p.count as u32)
+}
+
+/// Positions (xyz), colours (rgba) and sizes, each `particles::MAX` long.
+#[no_mangle]
+pub extern "C" fn hua_particles_pos(ps: *const Particles) -> *const f32 {
+    unsafe { ps.as_ref() }.map_or(std::ptr::null(), |p| p.pos.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn hua_particles_color(ps: *const Particles) -> *const f32 {
+    unsafe { ps.as_ref() }.map_or(std::ptr::null(), |p| p.color.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn hua_particles_size(ps: *const Particles) -> *const f32 {
+    unsafe { ps.as_ref() }.map_or(std::ptr::null(), |p| p.size.as_ptr())
+}
+
+// ------------------------------------------------------------ sound
+
+#[no_mangle]
+pub extern "C" fn hua_synth_noise(seed: u32, out: *mut f32, n: usize) {
+    if !out.is_null() {
+        synth::noise(seed as u64, unsafe { slice::from_raw_parts_mut(out, n) });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hua_synth_pluck(seed: u32, rate: f32, freq: f32, out: *mut f32, n: usize) {
+    if !out.is_null() {
+        synth::pluck(seed as u64, rate, freq, unsafe { slice::from_raw_parts_mut(out, n) });
+    }
 }

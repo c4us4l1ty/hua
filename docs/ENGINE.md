@@ -12,16 +12,17 @@ Status: **plan.** The technical layer under [`GENESIS.md`](GENESIS.md) and
 | No `wasm-bindgen` | The JS boundary is hand-written `extern "C"` functions over wasm linear memory. |
 | Determinism (Law 8) | Seeded RNG; integer tick; no `HashMap` iteration in the kernel; no wall clock. |
 | Potato-first (Law 6) | Only the active bubble simulates; mesh only dirty chunks. |
-| Zero binary assets (R1) | The atlas is generated at boot; no textures shipped. |
+| Zero binary assets (R1) | Textures are generated at boot; none are shipped. |
 
 ## 2. The dependency graph
 
 ```
 L0 math · rng · noise · blocks · material table
  └─ L1 world · chunk store · clock · save/load
-     └─ L2 worldgen · mesher
+     └─ L2 worldgen · mesher · far field · paintings · sounds
          └─ L3 simulation (heat · fire · flow · gravity · growth)
-             └─ L4 ABI (C-ABI exports)
+             └─ L4 play: player · view (streaming, culling, sky) · particles
+                 └─ L5 ABI (C-ABI exports)
 web/ (TS) is a separate tree; it imports only the ABI.
 ```
 
@@ -31,21 +32,10 @@ A layer may only import from below. The kernel never draws; the renderer never s
 
 ### 3.1 World and chunks
 
-- World height **128**; chunk footprint **16 × 16**; chunk height **16** → 8 chunk-columns tall.
-- A chunk is a struct of flat arrays (no per-block objects):
-
-```rust
-pub struct Chunk {
-    pub blocks: [u16; 16*16*16],   // block id, 0 = air
-    pub light:  [u8;  16*16*16],   // 0..15
-    pub temp:   [i16; 16*16*16],   // temperature in K, offset by 1024
-    pub data:   [u8;  16*16*16],   // per-id payload (water level, fire age, growth stage, …)
-    pub dirty:  bool,
-}
-```
-
-- The world is a fixed-capacity map from `ChunkPos` to `Chunk`, indexed by a deterministic hash of
-  the coordinates (no address-ordered iteration). Resident radius is a runtime setting.
+- **256 × 256** blocks, **96** tall: 16 × 16 columns of 6 chunks of 16³ (`world.rs`).
+- A chunk is flat arrays (no per-block objects): block id, light, temperature, a per-id byte, and
+  one bit per cell for matter the player shaped by hand.
+- A column is generated and lit the first time it is needed, and stays resident.
 - Block ids are `u16`; air is 0. The material table is a `static` array of `Material` rows.
 
 ### 3.2 Material table
@@ -67,36 +57,37 @@ Post-slice, this becomes a golden hash (native vs wasm) as in odderon.
 
 ## 5. Worldgen
 
-Deterministic from the seed, in this order:
+As built (`world.rs`, `noise.rs`). Deterministic from the seed:
 
-1. **Heightmap** — value/fBm noise over the chunk footprint; continents, hills, plains, oceans.
-2. **Strata** — stone below, dirt, sand near water, bedrock at the bottom.
-3. **Caves** — 3-D noise threshold; carved air.
-4. **Ores** — noise-seeded veins by depth band.
-5. **Water** — fill below sea level.
-6. **Flora** — trees and plants by biome + moisture + light, grown from the growth rule (not placed).
+1. **Relief:** a river valley winding west to east, a long ridge to the south and a range to the
+   north whose faces step into cliff bands, with spurs and a headland.
+2. **The arrival:** a spot on the southern ridge, shaped into a meadow, with the composed first
+   view ([`DECISIONS.md`](DECISIONS.md) D15).
+3. **Columns:** bedrock, stone, dirt; turf, sand or gravel on top; bare rock where a drop
+   exposes a face; caves kept underground; ore by depth; water to sea level 34.
+4. **Trees:** spruces on a jittered 4-block grid, thinned by moisture, broadleaf in low groves;
+   none on steep ground.
 
-A chunk is generated on demand when it enters the resident radius; generation is pure from
-`(seed, chunk pos)`.
+A column is generated purely from `(seed, column)`.
 
-## 6. Mesher
+## 6. Mesher and far field
 
-Per chunk, on demand, into an interleaved vertex buffer:
+As built; the layouts are documented at the top of `mesh.rs` (vertex 20 B, grass tuft 12 B) and
+`far.rs`.
 
-```
-[ px, py, pz,  nx, ny, nz,  u, v,  r, g, b, a ]   // 12 × f32 = 48 B/vertex
-```
-
-1. For each non-air cell, for each of the 6 faces: if the neighbour is air or transparent (and not
-   the same transparent block), emit a quad (4 vertices, 6 indices).
-2. **UV** from the material's atlas tile and the face direction.
-3. **Colour** = baked AO × light level × material tint.
-4. **AO**: for each vertex, sample side1/side2/corner occupancy and apply the standard 0..3 darkening.
-5. **Light**: combine skylight (per-column flood from above) and block light (BFS from emissive
-   cells within a radius), 4 bits each.
-
-Output is written into a caller-provided buffer (see §8) and uploaded with one `gl.bufferData` per
-chunk. Transparent blocks (water) go into a second buffer/pass.
+- Per chunk, from a 20³ neighbour cache: exposed faces, with baked skylight, ambient occlusion,
+  fire and lava glow, and the sun's horizons (`shade.rs`) per vertex.
+- Light is two values a cell. Daylight is full above each column's highest opaque block and
+  spreads two cells into covered space; fire and lava light loses a level with each block. Both
+  cross chunk borders, and are worked out when a mesh first needs them.
+- Natural matter is rounded (surface nets); collision and picking keep the plain grid. Crafted
+  matter, matter set down by hand and holes dug by hand keep their edges.
+- Foliage, plants, flame and vapour are cards that face the camera; turf grows tufts.
+- Solid indices list whole surfaces first, then cut-outs, so only the cut-out shader discards.
+  Water, glass and vapour go in a second, blended buffer.
+- **The far field** is built once per world: a coarse heightfield with a flat tree standing for
+  each tree. Inside the walkable square it mirrors the voxels, column by column; beyond it is
+  backdrop (D14).
 
 **Reserve lever:** greedy meshing (merge coplanar same-material faces) if per-face misses budget.
 
@@ -109,71 +100,75 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | --- | --- | --- |
 | **Gravity** | granular solids (sand, gravel) | If the cell below is air or liquid, move down. |
 | **Flow** | water, lava | Move down; else spread sideways up to N cells. Lava is slower and hotter. |
-| **Heat** | `temp[]` | Double-buffered diffusion: `T' = T + k·Σ(Tn − T)`; sources add, space/sky removes. |
-| **Phase** | block id + temp | Cross `boil_point` → steam; cross `melt_point` → liquid; cool → solid. |
+| **Heat** | `temp[]` | Each pair of neighbours trades a share of their difference and every cell takes the sum, so no side is favoured. Trades under 0.5 K are dropped. Fire and lava hold their heat. |
+| **Phase** | block id + temp | Water boils at 373 K; steam condenses at 368; ice and snow melt at 274; stone melts at 1500 and lava sets at 1150. |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage | Given light + water + soil, advance a stage; at the last stage, spread a seed. |
 
-The active bubble is the set of chunks within `SIM_RADIUS` of the player; everything else is frozen.
+A tick works through a list, not the world: cells that changed and their neighbours, warm cells,
+and the few blocks round the player. Whatever runs on a clock (lava, fire, steam, young plants)
+puts itself back on the list, so it carries on wherever the player goes. The rest is at rest.
 This is the hierarchical-simulation principle: *compute the right things at the right resolution.*
 
 ## 8. The JS↔WASM boundary
 
-The kernel exports a flat C ABI. No callbacks; TS calls Rust, Rust returns scalars or writes into a
-caller buffer.
+**Rust computes; TypeScript drives the browser.** The kernel holds the world and its laws, meshes,
+light and saves, the player (`player.rs`), what the camera sees (`view.rs`: streaming, culling,
+draw order and the light of the hour), particles, textures and sound samples. `web/` issues the
+WebGL2 calls and owns the page, input, WebAudio playback and storage.
+
+The boundary is a flat C ABI (`lib.rs`) with no callbacks. TypeScript calls Rust; Rust answers with
+a scalar, writes into a caller's buffer, or returns a pointer into its own memory that is valid
+until the next call.
 
 ```rust
-#[no_mangle] pub extern "C" fn hua_alloc(n: usize) -> *mut u8;
-#[no_mangle] pub extern "C" fn hua_free(p: *mut u8, n: usize);
-#[no_mangle] pub extern "C" fn hua_world_new(seed: u32) -> *mut World;   // opaque
-#[no_mangle] pub extern "C" fn hua_world_free(w: *mut World);
-#[no_mangle] pub extern "C" fn hua_tick(w: *mut World, ticks: u32);
-#[no_mangle] pub extern "C" fn hua_get_block(w: *mut World, x: i32, y: i32, z: i32) -> u16;
-#[no_mangle] pub extern "C" fn hua_set_block(w: *mut World, x: i32, y: i32, z: i32, id: u16);
-#[no_mangle] pub extern "C" fn hua_mesh_chunk(w: *mut World, cx: i32, cy: i32, cz: i32,
-                                              out: *mut u8, cap: usize) -> usize;
-#[no_mangle] pub extern "C" fn hua_save(w: *mut World, out: *mut u8, cap: usize) -> usize;
-#[no_mangle] pub extern "C" fn hua_load(w: *mut World, ptr: *const u8, len: usize);
-#[no_mangle] pub extern "C" fn hua_world_hash(w: *mut World) -> u64;
+hua_player_step(p, w, keys, look_dx, look_dy, dt) -> *const i32  // landed, stepped or splashed
+hua_view_stream(v, w, x, z, reach) -> *const u32                 // next mesh to upload, or null
+hua_view_frame(v, p, width, height, tod, reach, grass, forest) -> *const u32  // what to draw
 ```
 
-Pattern for buffers:
+A frame is one block of words: matrices, camera and light, then the chunks to draw, nearest first,
+and the far land's runs (layout at the top of `view.rs`). Meshes and textures go to the GPU straight
+from wasm memory:
 
 ```
-ptr = hua_alloc(cap)
-len = hua_mesh_chunk(w, cx, cy, cz, ptr, cap)
-view = new Uint8Array(wasm.memory.buffer, ptr, len)   // create immediately
-copy = view.slice()                                    // detach from wasm memory
-gl.bufferData(gl.ARRAY_BUFFER, copy, gl.STATIC_DRAW)
-hua_free(ptr, cap)
+gl.bufferData(gl.ARRAY_BUFFER, heap.u8, gl.STATIC_DRAW, offset, length)
 ```
 
-Because `hua_alloc` may grow wasm memory (detaching old `ArrayBuffer`s), the view is created
-immediately after the call that returns the pointer and before any other allocation.
+A call that allocates may grow wasm memory and detach the old views, so a view is taken after the
+call that returns its pointer (`HuaKernel.heap` renews them).
 
 ## 9. Renderer (web/)
 
-- **One terrain shader**: interleaved attribute layout above; samples the atlas; applies fog and a
-  small grade; outputs sRGB-ish colour.
-- **One sky shader**: full-screen; gradient + sun/moon + cloud deck.
-- **One water shader**: transparent pass, simple animated normal/foam.
-- **One particle shader**: GL points.
-- **Camera**: perspective; frustum; chunk AABB culling.
-- **Atlas**: generated at boot on a canvas; one 1024² texture; NEAREST filtering (crisp texels) with
-  a small margin to avoid bleeding.
+As built; all GLSL is in `web/src/shaders.ts`.
+
+- One light and one air: sun, shadow and haze are settled per vertex.
+- **Order:** voxel surfaces nearest first, cut-outs (alpha-to-coverage), grass (thinned with
+  distance), the far field wherever no voxel column is drawn, the sky where nothing covered it,
+  water/glass/vapour far to near, then particles. No screen pass.
+- **Textures:** painted at boot by `paint.rs` (ground grain, sprite sheet, cloud), mipmapped,
+  nearest-filtered up close.
+- **Camera:** perspective; chunks and far tiles outside the frustum are skipped (`view.rs`).
+- Multisampled default framebuffer.
 
 ## 10. Player and input
 
-- AABB (0.6 × 1.8 × 0.6) with swept collision against the voxel grid, axis by axis.
-- Walk, jump, gravity; creative fly on double-tap.
-- Voxel raycast (Amanatides–Woo DDA) up to ~6 m for break/place.
+- AABB (0.6 × 1.8 × 0.6) with swept collision against the voxel grid, axis by axis (`player.rs`).
+- Walk, jump, swim, gravity, a one-block step up; creative fly on F or its button.
+- Voxel raycast (Amanatides–Woo DDA) up to 6 m for break/place.
 - Pointer Lock on desktop; touch joystick + look-drag + buttons on mobile.
 
 ## 11. Persistence
 
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
-- Stored in IndexedDB; the world is reconstructed by regenerating from the seed and applying deltas,
-  which keeps saves small and exact.
+- Format `HUA3`, stored in IndexedDB (localStorage if that fails); the world is reconstructed by
+  regenerating from the seed and applying deltas, which keeps saves small and exact.
+- A cell is 16 bits: its id, its age or pressure, whether the laws were still at work on it (so
+  falling and burning resume), and whether hands shaped it.
+- A save that does not read whole is refused and the world left as it was: cut short, of unknown
+  matter, or with its player or spawn outside the world. Setting matter of an unknown kind is
+  refused the same way. The page sets such a save aside before writing a new one, and says so at
+  boot when storage will not answer at all.
 - A save is a reading of the state, not a dump of it — the same principle as odderon's kilobyte saves.
 
 ## 12. Tests (what proves the engine)

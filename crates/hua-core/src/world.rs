@@ -5,6 +5,7 @@
 
 use crate::blocks::*;
 use crate::noise::*;
+use crate::sim::Event;
 
 pub const CHUNK: i32 = 16;
 pub const CHUNK_VOL: usize = (CHUNK * CHUNK * CHUNK) as usize;
@@ -27,9 +28,16 @@ pub fn lidx(lx: usize, ly: usize, lz: usize) -> usize {
 #[derive(Clone)]
 pub struct Chunk {
     pub blocks: Vec<u16>,
+    /// Skylight 0..15.
     pub light: Vec<u8>,
+    /// Light cast by fire and lava 0..15, kept apart so it can stay warm at night.
+    pub glow: Vec<u8>,
     pub temp: Vec<i16>,
     pub data: Vec<u8>,
+    /// One bit per cell: matter set down by hand, which keeps a true edge.
+    pub shaped: [u64; CHUNK_VOL / 64],
+    /// The cells that give light (fire and lava), so none need searching for.
+    pub emitters: Vec<u16>,
 }
 
 impl Chunk {
@@ -37,10 +45,27 @@ impl Chunk {
         Chunk {
             blocks: vec![0; CHUNK_VOL],
             light: vec![0; CHUNK_VOL],
+            glow: vec![0; CHUNK_VOL],
             temp: vec![AMBIENT_K; CHUNK_VOL],
             data: vec![0; CHUNK_VOL],
+            shaped: [0; CHUNK_VOL / 64],
+            emitters: Vec::new(),
         }
     }
+
+    /// Call after writing `blocks` directly.
+    pub fn find_emitters(&mut self) {
+        let lit = |&(_, &id): &(usize, &u16)| MATS[id as usize].emissive > 0;
+        self.emitters = self.blocks.iter().enumerate().filter(lit).map(|(i, _)| i as u16).collect();
+    }
+}
+
+/// A tree the land grows: where its trunk stands and how tall it is.
+#[derive(Clone, Copy)]
+pub struct Tree {
+    pub ground: i32,
+    pub height: i32,
+    pub broad: bool,
 }
 
 pub struct World {
@@ -48,19 +73,32 @@ pub struct World {
     pub tick: u64,
     pub chunks: Vec<Option<Chunk>>,
     pub dirty: Vec<bool>,
+    /// Chunks whose light must be recomputed before it is drawn.
+    pub stale: Vec<bool>,
+    /// Chunks of which only the light has changed: redrawn when there is time.
+    pub relit: Vec<bool>,
     pub modified: Vec<bool>,
     pub moved: Vec<u32>,
     pub px: i32,
     pub pz: i32,
     pub spawn: (i32, i32, i32),
+    /// The column the player arrives in, and the meadow's height there; both
+    /// follow from the seed.
+    pub arrival: (i32, i32),
+    pub knoll: f32,
+    /// Per column, one above its highest shade-casting cell (see `shade.rs`).
+    pub shade: Vec<u8>,
     /// Cells that may change next tick (event-driven, not a full-grid tick).
     pub queued: std::collections::BTreeSet<(i32, i32, i32)>,
     /// Cells whose temperature is above ambient.
     pub hot: std::collections::BTreeSet<(i32, i32, i32)>,
+    /// Transformations witnessed near the player, waiting for the client.
+    pub events: Vec<Event>,
 }
 
+/// The index of a chunk within the world, or None outside it.
 #[inline]
-fn slot_of(cx: i32, cy: i32, cz: i32) -> Option<usize> {
+pub fn slot_of(cx: i32, cy: i32, cz: i32) -> Option<usize> {
     if cx < -HALF_X || cx >= HALF_X || cz < -HALF_Z || cz >= HALF_Z || cy < 0 || cy >= WCY {
         return None;
     }
@@ -78,26 +116,44 @@ impl World {
             tick: 0,
             chunks: (0..n).map(|_| None).collect(),
             dirty: vec![false; n],
+            stale: vec![false; n],
+            relit: vec![false; n],
             modified: vec![false; n],
             moved: vec![0; n],
             px: 0,
             pz: 0,
             spawn: (0, 40, 0),
+            arrival: (0, 0),
+            knoll: 0.0,
+            shade: Vec::new(),
             queued: std::collections::BTreeSet::new(),
             hot: std::collections::BTreeSet::new(),
+            events: Vec::new(),
         };
-        // Generate the spawn area and find a spawn point.
+        // Shape the land for this seed, then generate the arrival area.
+        w.shape_land();
+        let (ax, az) = w.arrival;
         for cy in 0..WCY {
             for cz in -1..=1 {
                 for cx in -1..=1 {
-                    w.ensure_chunk(cx, cy, cz);
+                    w.ensure_chunk(ax.div_euclid(CHUNK) + cx, cy, az.div_euclid(CHUNK) + cz);
                 }
             }
         }
-        let h = w.height_at(0, 0);
-        w.spawn = (0, h + 1, 0);
+        w.spawn = (ax, w.height_at(ax, az) + 1, az);
         w.compute_light_all();
         w
+    }
+
+    /// Everything that follows from the seed alone: where the player arrives,
+    /// and the shade every column will cast.
+    pub fn shape_land(&mut self) {
+        // The search for the arrival must see the land without its meadow.
+        self.arrival = (i32::MIN / 2, 0);
+        let (ax, az) = self.find_arrival();
+        self.knoll = self.relief(ax as f32, az as f32);
+        self.arrival = (ax, az);
+        self.init_shade();
     }
 
     // ------------------------------------------------------------ accessors
@@ -118,16 +174,52 @@ impl World {
         slot_of(cx, cy, cz)
     }
 
-    /// Generate a chunk if it is not resident, and light it. Safe to call repeatedly.
+    /// Make a chunk resident. The whole column is generated at once and lit from
+    /// the top down, because a chunk's daylight depends on everything above it.
     pub fn ensure_chunk(&mut self, cx: i32, cy: i32, cz: i32) {
-        if let Some(s) = slot_of(cx, cy, cz) {
-            if self.chunks[s].is_none() {
-                let c = self.generate_chunk(cx, cy, cz);
+        match slot_of(cx, cy, cz) {
+            Some(s) if self.chunks[s].is_none() => {}
+            _ => return,
+        }
+        let fresh: Vec<usize> = self
+            .generate_column(cx, cz)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(y, mut c)| {
+                let s = slot_of(cx, y as i32, cz)?;
+                if self.chunks[s].is_some() {
+                    return None;
+                }
+                c.find_emitters();
                 self.chunks[s] = Some(c);
-                // A fresh chunk must mesh lit or it renders black. Neighbours that
-                // arrive later do not re-light this one — acceptable at slice scale.
-                self.compute_light_chunk(cx, cy, cz);
+                Some(y)
+            })
+            .collect();
+        self.shade_column(cx, cz);
+        // Daylight now; the rest once the neighbours are here (`settle_light`).
+        for &y in fresh.iter().rev() {
+            self.daybreak(cx, y as i32, cz);
+        }
+        // Columns lit before this one arrived have not seen its light.
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if (dx, dz) != (0, 0) {
+                    for cy in 0..WCY {
+                        if let Some(s) = slot_of(cx + dx, cy, cz + dz) {
+                            self.stale[s] = self.chunks[s].is_some();
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    /// Recompute one chunk's light and mark it for remeshing.
+    pub fn relight(&mut self, cx: i32, cy: i32, cz: i32) {
+        self.ensure_chunk(cx, cy, cz);
+        self.compute_light_chunk(cx, cy, cz);
+        if let Some(s) = slot_of(cx, cy, cz) {
+            self.dirty[s] = true;
         }
     }
 
@@ -153,8 +245,18 @@ impl World {
 
     #[inline]
     pub fn get_light(&self, x: i32, y: i32, z: i32) -> u8 {
-        if y < 0 || y >= WORLD_H {
-            return 0;
+        let (sky, glow) = self.sky_glow(x, y, z);
+        sky.max(glow)
+    }
+
+    /// (daylight, fire-and-lava light) at a cell.
+    #[inline]
+    pub fn sky_glow(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        if y >= WORLD_H {
+            return (15, 0);
+        }
+        if y < 0 {
+            return (0, 0);
         }
         let cx = x.div_euclid(CHUNK);
         let cy = y.div_euclid(CHUNK);
@@ -163,8 +265,11 @@ impl World {
         let ly = y.rem_euclid(CHUNK) as usize;
         let lz = z.rem_euclid(CHUNK) as usize;
         match self.chunk(cx, cy, cz) {
-            Some(c) => c.light[lidx(lx, ly, lz)],
-            None => 0,
+            Some(c) => {
+                let i = lidx(lx, ly, lz);
+                (c.light[i], c.glow[i])
+            }
+            None => (15, 0),
         }
     }
 
@@ -191,6 +296,11 @@ impl World {
         if y < 0 || y >= WORLD_H {
             return AIR;
         }
+        // An unknown kind is refused outright: the cell is only written once its
+        // kind is known to the tables below (and everywhere else it can appear).
+        if (id as usize) >= BLOCK_COUNT {
+            return AIR;
+        }
         let cx = x.div_euclid(CHUNK);
         let cy = y.div_euclid(CHUNK);
         let cz = z.div_euclid(CHUNK);
@@ -209,30 +319,65 @@ impl World {
             };
             let old = chunk.blocks[idx];
             chunk.blocks[idx] = id;
-            // Temperature initialisation for the new block.
+            let (lit, lights) = (MATS[old as usize].emissive > 0, MATS[id as usize].emissive > 0);
+            if lit && !lights {
+                chunk.emitters.retain(|&i| i != idx as u16);
+            } else if lights && !lit {
+                chunk.emitters.push(idx as u16);
+            }
+            // Whatever a law moves or remakes takes nature's shape again.
+            chunk.shaped[idx / 64] &= !(1 << (idx % 64));
+            // What was there does not carry over: neither age, nor the pressure
+            // of a flow, nor its temperature.
+            chunk.data[idx] = 0;
             chunk.temp[idx] = block_default_temp(id);
             old
         };
-        self.dirty[s] = true;
         self.modified[s] = true;
-        // Neighbour chunks need a remesh if we touched a boundary face.
-        if lx == 0 {
-            self.mark_dirty(cx - 1, cy, cz);
+        if self.note_shade(x, y, z) {
+            // Shadows are settled in the mesh and reach east and west.
+            for dx in [-CHUNK, CHUNK] {
+                for below in 0..=cy {
+                    self.mark_dirty((x + dx).div_euclid(CHUNK), below, cz);
+                }
+            }
         }
-        if lx == CHUNK - 1 {
-            self.mark_dirty(cx + 1, cy, cz);
+        // A mesh reads cells up to two away (corner smoothing and normals), and
+        // daylight falls down the whole column.
+        for dy in [-2, 0, 2] {
+            for dz in [-2, 0, 2] {
+                for dx in [-2, 0, 2] {
+                    self.mark_dirty(
+                        (x + dx).div_euclid(CHUNK),
+                        (y + dy).div_euclid(CHUNK),
+                        (z + dz).div_euclid(CHUNK),
+                    );
+                }
+            }
         }
-        if ly == 0 {
-            self.mark_dirty(cx, cy - 1, cz);
+        if MATS[old as usize].opaque != MATS[id as usize].opaque {
+            // daylight below, and what spreads sideways from it
+            for below in 0..cy {
+                self.mark_dirty(cx, below, cz);
+                for dz in [-2, 0, 2] {
+                    for dx in [-2, 0, 2] {
+                        self.mark_relit((x + dx).div_euclid(CHUNK), below, (z + dz).div_euclid(CHUNK));
+                    }
+                }
+            }
         }
-        if ly == CHUNK - 1 {
-            self.mark_dirty(cx, cy + 1, cz);
-        }
-        if lz == 0 {
-            self.mark_dirty(cx, cy, cz - 1);
-        }
-        if lz == CHUNK - 1 {
-            self.mark_dirty(cx, cy, cz + 1);
+        // Firelight carries further than a mesh reads.
+        let fire = MATS[old as usize].emissive.max(MATS[id as usize].emissive);
+        let reach = if fire > 0 {
+            fire
+        } else if light_transmits(old) != light_transmits(id) {
+            let near = neighbors6(x, y, z).into_iter().chain([(x, y, z)]);
+            near.map(|(x, y, z)| self.sky_glow(x, y, z).1).max().unwrap_or(0)
+        } else {
+            0
+        };
+        if reach > 2 {
+            self.mark_within(x, y, z, reach as i32);
         }
         // Wake the simulation: the changed cell and its neighbours may react
         // (flow, fall, ignite, grow) wherever they are — not only near the
@@ -244,10 +389,66 @@ impl World {
         old
     }
 
+    /// Change a cell by hand: set matter down, or dig it out (`id` = AIR).
+    /// Where natural matter is concerned the cut edges are drawn as they are,
+    /// where untouched land is drawn smooth.
+    pub fn place_block(&mut self, x: i32, y: i32, z: i32, id: u16) -> u16 {
+        let old = self.set_block(x, y, z, id);
+        let shapes_land = is_natural(if id == AIR { old } else { id });
+        if shapes_land && self.get_block(x, y, z) == id {
+            if let Some(s) = self.slot_of_self(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)) {
+                if let Some(c) = self.chunks[s].as_mut() {
+                    let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
+                    c.shaped[i / 64] |= 1 << (i % 64);
+                }
+            }
+        }
+        old
+    }
+
+    pub fn shaped(&self, x: i32, y: i32, z: i32) -> bool {
+        if y < 0 || y >= WORLD_H {
+            return false;
+        }
+        let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
+        match self.chunk(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)) {
+            Some(c) => c.shaped[i / 64] >> (i % 64) & 1 == 1,
+            None => false,
+        }
+    }
+
     #[inline]
     fn mark_dirty(&mut self, cx: i32, cy: i32, cz: i32) {
         if let Some(s) = slot_of(cx, cy, cz) {
             self.dirty[s] = true;
+            self.stale[s] = true;
+        }
+    }
+
+    fn mark_relit(&mut self, cx: i32, cy: i32, cz: i32) {
+        if let Some(s) = slot_of(cx, cy, cz) {
+            self.relit[s] = true;
+            self.stale[s] = true;
+        }
+    }
+
+    /// Mark as relit every chunk within `d` steps of a cell (d < CHUNK).
+    fn mark_within(&mut self, x: i32, y: i32, z: i32, d: i32) {
+        let (cx, cy, cz) = (x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK));
+        // steps from the cell to the chunk `o` along one axis
+        let away = |v: i32, o: i32| match o {
+            -1 => v.rem_euclid(CHUNK) + 1,
+            0 => 0,
+            _ => CHUNK - v.rem_euclid(CHUNK),
+        };
+        for oy in -1..=1 {
+            for oz in -1..=1 {
+                for ox in -1..=1 {
+                    if away(x, ox) + away(y, oy) + away(z, oz) <= d {
+                        self.mark_relit(cx + ox, cy + oy, cz + oz);
+                    }
+                }
+            }
         }
     }
 
@@ -257,16 +458,76 @@ impl World {
     }
 
     // ------------------------------------------------------------ worldgen
+    /// The river's z at this x: the valley winds from west to east.
+    pub fn river_z(&self, x: f32) -> f32 {
+        (fbm2(self.seed ^ 0x5151, x * 0.013, 0.37, 3, 2.0, 0.5) - 0.5) * 64.0 - 6.0
+    }
+
+    /// The land's shape before rounding to blocks: a river valley, a long ridge
+    /// to the south where the player arrives, and a range to the north whose
+    /// faces break into cliff bands.
+    pub fn relief(&self, x: f32, z: f32) -> f32 {
+        let s = self.seed;
+        let sea = SEA as f32;
+        let river = self.river_z(x);
+        let d = z - river;
+        let north = smooth(4.0, 58.0, -d);
+        let south = smooth(4.0, 44.0, d);
+        let hills = fbm2(s ^ 0x1111, x * 0.024, z * 0.024, 4, 2.0, 0.5) - 0.5;
+        let spurs = ridged(s ^ 0x6161, x * 0.017, z * 0.021, 4);
+        // A saddle in the northern range keeps the far snow in sight.
+        let saddle = 1.0 - 0.62 * dome(x + 30.0, 56.0);
+        let mut h = sea + 1.6 + hills * 5.0;
+        h += south * (21.0 + hills * 18.0) - smooth(60.0, 118.0, d) * 13.0;
+        h += north * (8.0 + spurs * 34.0 + hills * 12.0) * saddle;
+        // A headland on the east side of the valley, steep towards the river.
+        let head = smooth(24.0, 46.0, x + hills * 14.0) * smooth(13.0, 21.0, -d + hills * 9.0);
+        h += head * (15.0 + spurs * 9.0);
+        // Rock bands: stretches of the slopes step into cliffs.
+        let band = smooth(0.46, 0.58, fbm2(s ^ 0x2222, x * 0.031, z * 0.031, 2, 2.0, 0.5))
+            .max(head * 0.9)
+            * (north + south * 0.45).min(1.0);
+        let t = h / 8.0;
+        let step = (t.floor() + smooth(0.34, 0.66, t - t.floor())) * 8.0;
+        h += (step - h) * band * 0.9;
+        // The river cuts its own bed.
+        let bed = 1.0 - smooth(2.5, 9.0, d.abs() + hills * 5.0);
+        h + (sea - 3.0 - h) * bed
+    }
+
+    /// The relief with the arrival's meadow shaped into it: a shoulder of the
+    /// ridge that slopes gently north and east before it drops to the river.
+    pub fn land(&self, x: f32, z: f32) -> f32 {
+        let h = self.relief(x, z);
+        let (ax, az) = (self.arrival.0 as f32, self.arrival.1 as f32);
+        let (dx, dz) = (x - ax, z - az);
+        let reach = ((dx * dx) / 1.6 + (dz + 7.0) * (dz + 7.0)).sqrt();
+        if reach >= 27.0 {
+            return h;
+        }
+        let ripple = fbm2(self.seed ^ 0x1212, x * 0.09, z * 0.09, 3, 2.0, 0.5) - 0.5;
+        let meadow = self.knoll - (-dz).max(0.0) * 0.17 - (dx - 2.0).max(0.0) * 0.32 + ripple * 2.4;
+        h + (meadow - h) * (1.0 - smooth(15.0, 27.0, reach))
+    }
+
+    /// Terrain surface height (the topmost solid block).
     pub fn height_at(&self, x: i32, z: i32) -> i32 {
-        let s = 0.045;
-        let base = fbm2(self.seed ^ 0x1111, x as f32 * s, z as f32 * s, 4, 2.0, 0.5);
-        let hill = fbm2(self.seed ^ 0x2222, x as f32 * 0.012, z as f32 * 0.012, 3, 2.0, 0.5);
-        let h = 18.0 + base * 30.0 + hill * 20.0;
-        h.round() as i32
+        (self.land(x as f32, z as f32).round() as i32).clamp(4, 90)
+    }
+
+    /// Where the great spruce of the first view stands.
+    pub fn great_tree(&self) -> (i32, i32) {
+        (self.arrival.0 - 11, self.arrival.1 - 10)
     }
 
     fn moisture(&self, x: i32, z: i32) -> f32 {
-        fbm2(self.seed ^ 0x3333, x as f32 * 0.011, z as f32 * 0.011, 3, 2.0, 0.5)
+        fbm2(self.seed ^ 0x3333, x as f32 * 0.027, z as f32 * 0.027, 3, 2.0, 0.5)
+    }
+
+    /// Low groves where the trees are broadleaf rather than spruce.
+    pub fn broadleaf(&self, x: i32, z: i32) -> bool {
+        fbm2(self.seed ^ 0x3b3b, x as f32 * 0.04, z as f32 * 0.04, 2, 2.0, 0.5) > 0.60
+            && self.height_at(x, z) < SEA + 10
     }
 
     fn cave(&self, x: i32, y: i32, z: i32) -> f32 {
@@ -280,29 +541,52 @@ impl World {
         fbm3(self.seed ^ salt, x as f32 * 0.16, y as f32 * 0.16, z as f32 * 0.16, 1, 2.0, 0.5) > threshold
     }
 
-    fn column_block(&self, x: i32, y: i32, z: i32) -> u16 {
-        let h = self.height_at(x, z);
+    /// What lies on top of a column of height `h` whose lowest neighbouring
+    /// surface is `low`.
+    pub fn surface_block(&self, x: i32, z: i32, h: i32, low: i32) -> u16 {
+        if h <= SEA + 1 {
+            return if hash01(self.seed ^ 0x8889, x, h, z) < 0.3 { GRAVEL } else { SAND };
+        }
+        if h - low >= 3 {
+            return STONE;
+        }
+        // A worn track leads off past the big tree, and stone shows through the turf.
+        let (dx, dz) = ((x - self.arrival.0) as f32, (z - self.arrival.1) as f32);
+        let track = dx + 3.0 + (-dz - 1.0) * 0.55 + (dz * 0.45).sin() * 1.2;
+        if track.abs() < 1.2 && (-14.0..=3.0).contains(&dz) {
+            let wear = hash01(self.seed ^ 0x8a8a, x, h, z);
+            if wear < 0.8 {
+                return if wear < 0.06 { GRAVEL } else { DIRT };
+            }
+        }
+        if fbm2(self.seed ^ 0x5a5a, x as f32 * 0.11, z as f32 * 0.11, 2, 2.0, 0.5) > 0.75 {
+            return STONE;
+        }
+        GRASS
+    }
+
+    /// The block at height `y` of a column whose surface is `h` and whose lowest
+    /// neighbouring surface is `low`. Faces exposed by a drop are bare rock.
+    fn column_block(&self, x: i32, y: i32, z: i32, h: i32, low: i32) -> u16 {
         if y == 0 {
             return BEDROCK;
         }
         if y > h {
             return if y <= SEA { WATER } else { AIR };
         }
-        // Caves carve below the surface but never through the top or the bedrock.
-        if y > 1 && y < h - 1 && self.cave(x, y, z) > 0.64 {
+        // Caves stay underground: carved through a thin crest they leave holes
+        // and floating stones, and the peaks are meant to read as one mass.
+        if y > 1 && y < h.min(SEA + 3) - 3 && self.cave(x, y, z) > 0.64 {
             return AIR;
         }
         if y == h {
-            if h <= SEA + 1 {
-                return SAND;
-            }
-            if h > 74 {
-                return SNOW;
-            }
-            return GRASS;
+            return self.surface_block(x, z, h, low);
         }
         if y > h - 4 {
-            return if h <= SEA + 2 { SAND } else { DIRT };
+            if h <= SEA + 2 {
+                return SAND;
+            }
+            return if y > low { STONE } else { DIRT };
         }
         if self.ore(x, y, z, 0x5555, 0.74, 62) {
             return COAL;
@@ -319,142 +603,221 @@ impl World {
         STONE
     }
 
-    fn tree_at(&self, x: i32, z: i32) -> Option<(i32, i32)> {
-        let h = self.height_at(x, z);
-        if h <= SEA + 1 || h > 72 {
-            return None;
+    /// Where the player arrives: a high point of the southern ridge from which
+    /// the ground falls away northward, over the valley to the far range.
+    pub fn find_arrival(&self) -> (i32, i32) {
+        let axis = self.river_z(0.0) as i32;
+        let mut best = (0, axis + 46);
+        let mut score = f32::MIN;
+        for dz in 34..=64 {
+            for x in [0, -6, 6, -12, 12] {
+                let z = axis + dz;
+                let h = self.height_at(x, z) as f32;
+                // How far the ground ahead rises above the line of sight.
+                let mut blocked = 0.0f32;
+                for k in (3..=42).step_by(3) {
+                    let ahead = self.height_at(x, z - k) as f32;
+                    blocked = blocked.max(ahead - (h + 1.2 - k as f32 * 0.16));
+                }
+                let flat = (self.height_at(x + 2, z) - self.height_at(x - 2, z)).abs() as f32;
+                let v = h - blocked * 3.0 - flat * 2.0 - (x as f32).abs() * 0.1;
+                if h < 72.0 && v > score {
+                    score = v;
+                    best = (x, z);
+                }
+            }
         }
-        if self.moisture(x, z) < 0.45 {
-            return None;
-        }
-        let r = hash01(self.seed ^ 0x9999, x, 0, z);
-        if r > 0.02 {
-            return None;
-        }
-        let th = 4 + (hash01(self.seed ^ 0x999a, x, 0, z) * 3.0) as i32;
-        Some((h, th))
+        best
     }
 
-    fn grow_trees(&self, chunk: &mut Chunk, cx: i32, cy: i32, cz: i32) {
+    /// The tree rooted at this column, if any: one candidate per 4×4 cell.
+    pub fn tree_at(&self, x: i32, z: i32) -> Option<Tree> {
+        // The first entry of VIEW below is the one `great_tree` names.
+        let (ax, az) = self.arrival;
+        // The trees of the first view: a great spruce at the left, a stand ahead.
+        const VIEW: [(i32, i32, i32); 7] = [
+            (-11, -10, 17), (-2, -17, 11), (1, -21, 9), (-5, -23, 8),
+            (15, -15, 7), (19, -24, 9), (-14, -3, 10),
+        ];
+        for (dx, dz, height) in VIEW {
+            if (x, z) == (ax + dx, az + dz) {
+                let h = self.height_at(x, z);
+                return (h > SEA + 1 && h < 76).then_some(Tree { ground: h, height, broad: false });
+            }
+        }
+        let (cx, cz) = (x.div_euclid(4), z.div_euclid(4));
+        let roll = hash3(self.seed ^ 0x9999, cx, 0, cz);
+        if x != cx * 4 + (roll % 3) as i32 || z != cz * 4 + (roll >> 8) as i32 % 3 {
+            return None;
+        }
+        // A clearing at the arrival, open towards the valley.
+        let (dx, dz) = (x - ax, z - az);
+        let wedge = if dx < 0 { 5 - dz / 2 } else { 9 - dz };
+        if dx * dx + dz * dz < 110 || (dz < 0 && dz > -52 && dx.abs() < wedge) {
+            return None;
+        }
+        let density = smooth(0.34, 0.50, self.moisture(x, z)) * 0.92 + 0.06;
+        if ((roll >> 16) & 0xffff) as f32 / 65535.0 > density {
+            return None;
+        }
+        let h = self.height_at(x, z);
+        if h <= SEA + 1 {
+            return None;
+        }
+        let steep = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|&(dx, dz)| h - self.height_at(x + dx, z + dz) >= 4);
+        if steep {
+            return None;
+        }
+        let broad = self.broadleaf(x, z);
+        let vary = (roll >> 40) as i32 & 0xff;
+        let height = if broad { 4 + vary % 3 } else { 6 + vary % 6 };
+        Some(Tree { ground: h, height, broad })
+    }
+
+    /// Stamp every tree whose crown can reach this chunk, each exactly once.
+    fn grow_trees(&self, chunk: &mut Chunk, cx: i32, cy: i32, cz: i32, roots: &[(i32, i32, Tree)]) {
+        let base = (cx * CHUNK, cy * CHUNK, cz * CHUNK);
+        for &(x, z, t) in roots {
+            if t.ground + t.height + 4 < base.1 || t.ground >= base.1 + CHUNK {
+                continue;
+            }
+            if t.broad {
+                self.stamp_broadleaf(chunk, base, x, t.ground, z, t.height);
+            } else {
+                self.stamp_spruce(chunk, base, x, t.ground, z, t.height);
+            }
+        }
+    }
+
+    /// Tiers of boughs that narrow to a spire, around a trunk that stops well
+    /// inside the crown so it never pokes out of the top.
+    fn stamp_spruce(&self, chunk: &mut Chunk, base: (i32, i32, i32), x: i32, g: i32, z: i32, th: i32) {
+        for i in 1..=th - 4 {
+            put(chunk, base, x, g + i, z, LOG);
+        }
+        if th >= 15 {
+            // a flared foot for the great one
+            for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+                for i in -1..=1 {
+                    put(chunk, base, x + dx, g + i, z + dz, LOG);
+                }
+            }
+        }
+        // The great one's crown starts high, over its bare dead limbs, and its
+        // lower boughs are thin enough to see sky through.
+        let first = if th >= 15 { 7 } else { 2 + th / 7 };
+        let open = if th >= 15 { 0.4 } else { 0.0 };
+        let widest = (1.3 + th as f32 * 0.16).min(4.2);
+        for i in first..=th {
+            let t = (i - first) as f32 / (th - first + 1) as f32;
+            let mut r = widest * (1.0 - t) + 0.45;
+            if th >= 15 {
+                // the great one carries its boughs in tiers, with sky between
+                if (i - first) % 3 != 0 {
+                    r *= 0.3;
+                }
+            } else if (i - first) % 2 == 1 {
+                r *= 0.62;
+            }
+            if i < th - 1 {
+                r = r.max(if th >= 15 && (i - first) % 3 != 0 { 0.5 } else { 1.05 });
+            }
+            let ri = r as i32 + 1;
+            for dz in -ri..=ri {
+                for dx in -ri..=ri {
+                    let spread = if th >= 15 { 2.0 } else { 0.8 };
+                    let ragged = (hash01(self.seed ^ 0x99b0, x + dx, g + i, z + dz) - 0.5) * spread;
+                    let gap = t < 0.8 && hash01(self.seed ^ 0x99b1, x + dx, g + i, z + dz) < open;
+                    if (dx, dz) != (0, 0) && !gap && ((dx * dx + dz * dz) as f32).sqrt() <= r + ragged {
+                        put(chunk, base, x + dx, g + i, z + dz, LEAVES);
+                    }
+                }
+            }
+        }
+        for i in (th - 3).max(1)..=th + 2 {
+            put(chunk, base, x, g + i, z, LEAVES);
+        }
+    }
+
+    /// A short trunk inside a round, ragged crown.
+    fn stamp_broadleaf(&self, chunk: &mut Chunk, base: (i32, i32, i32), x: i32, g: i32, z: i32, th: i32) {
+        for i in 1..=th {
+            put(chunk, base, x, g + i, z, LOG);
+        }
+        for dy in -1i32..=2 {
+            for dz in -3i32..=3 {
+                for dx in -3i32..=3 {
+                    let v = dy as f32 - 0.5;
+                    let d = (dx * dx + dz * dz) as f32 / 7.3 + v * v / 2.6;
+                    let y = g + th + dy;
+                    if d <= 1.0 && hash01(self.seed ^ 0x99c0, x + dx, y, z + dz) < 0.82 {
+                        put(chunk, base, x + dx, y, z + dz, LEAVES);
+                    }
+                }
+            }
+        }
+    }
+
+    fn generate_column(&self, cx: i32, cz: i32) -> Vec<Chunk> {
         let base_x = cx * CHUNK;
-        let base_y = cy * CHUNK;
         let base_z = cz * CHUNK;
-        for lz in 0..16i32 {
-            for lx in 0..16i32 {
-                for dz in -2..=2i32 {
-                    for dx in -2..=2i32 {
-                        let ox = base_x + lx + dx;
-                        let oz = base_z + lz + dz;
-                        if let Some((ground, th)) = self.tree_at(ox, oz) {
-                            self.stamp_tree(chunk, ox, ground, th, oz, base_x, base_y, base_z);
+        // Surface heights with a one-cell apron, for cliff detection.
+        let mut heights = [[0i32; 18]; 18];
+        for (j, row) in heights.iter_mut().enumerate() {
+            for (i, h) in row.iter_mut().enumerate() {
+                *h = self.height_at(base_x + i as i32 - 1, base_z + j as i32 - 1);
+            }
+        }
+        let mut roots = Vec::new();
+        for z in base_z - 5..base_z + CHUNK + 5 {
+            for x in base_x - 5..base_x + CHUNK + 5 {
+                if let Some(t) = self.tree_at(x, z) {
+                    roots.push((x, z, t));
+                }
+            }
+        }
+        (0..WCY)
+            .map(|cy| {
+                let mut c = Chunk::new();
+                let base_y = cy * CHUNK;
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        let h = heights[lz + 1][lx + 1];
+                        let low = heights[lz][lx + 1]
+                            .min(heights[lz + 2][lx + 1])
+                            .min(heights[lz + 1][lx])
+                            .min(heights[lz + 1][lx + 2]);
+                        for ly in 0..16usize {
+                            let x = base_x + lx as i32;
+                            let y = base_y + ly as i32;
+                            let z = base_z + lz as i32;
+                            c.blocks[lidx(lx, ly, lz)] = self.column_block(x, y, z, h, low);
                         }
                     }
                 }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stamp_tree(
-        &self,
-        chunk: &mut Chunk,
-        ox: i32,
-        ground: i32,
-        th: i32,
-        oz: i32,
-        base_x: i32,
-        base_y: i32,
-        base_z: i32,
-    ) {
-        // Trunk.
-        for i in 1..=th {
-            let y = ground + i;
-            self.put_if_inside(chunk, ox, y, oz, LOG, base_x, base_y, base_z);
-        }
-        // Leaf blob.
-        let top = ground + th;
-        for dy in -2..=1i32 {
-            let r: i32 = if dy >= 0 { 1 } else { 2 };
-            for ddx in -r..=r {
-                for ddz in -r..=r {
-                    if ddx == 0 && ddz == 0 && dy < 0 {
-                        continue;
-                    }
-                    if ddx.abs() == r && ddz.abs() == r && r == 2 {
-                        continue; // trim corners
-                    }
-                    let y = top + dy;
-                    let id = self.get_block(ox + ddx, y, oz + ddz);
-                    if id == AIR {
-                        self.put_if_inside(chunk, ox + ddx, y, oz + ddz, LEAVES, base_x, base_y, base_z);
+                self.grow_trees(&mut c, cx, cy, cz, &roots);
+                // Lava pools in deep caves.
+                for ly in 0..16i32 {
+                    for lz in 0..16i32 {
+                        for lx in 0..16i32 {
+                            let (x, y, z) = (base_x + lx, base_y + ly, base_z + lz);
+                            let i = lidx(lx as usize, ly as usize, lz as usize);
+                            if c.blocks[i] == AIR && y < 12 && hash01(self.seed ^ 0xaaaa, x, y, z) < 0.02 {
+                                c.blocks[i] = LAVA;
+                                c.temp[i] = block_default_temp(LAVA);
+                            }
+                        }
                     }
                 }
-            }
-        }
-    }
-
-    #[inline]
-    fn put_if_inside(
-        &self,
-        chunk: &mut Chunk,
-        x: i32,
-        y: i32,
-        z: i32,
-        id: u16,
-        base_x: i32,
-        base_y: i32,
-        base_z: i32,
-    ) {
-        if x < base_x || x >= base_x + CHUNK || z < base_z || z >= base_z + CHUNK || y < base_y || y >= base_y + CHUNK
-        {
-            return;
-        }
-        let idx = lidx(
-            (x - base_x) as usize,
-            (y - base_y) as usize,
-            (z - base_z) as usize,
-        );
-        chunk.blocks[idx] = id;
-    }
-
-    fn generate_chunk(&self, cx: i32, cy: i32, cz: i32) -> Chunk {
-        let mut c = Chunk::new();
-        let base_x = cx * CHUNK;
-        let base_y = cy * CHUNK;
-        let base_z = cz * CHUNK;
-        for ly in 0..16i32 {
-            for lz in 0..16i32 {
-                for lx in 0..16i32 {
-                    let x = base_x + lx;
-                    let y = base_y + ly;
-                    let z = base_z + lz;
-                    let idx = lidx(lx as usize, ly as usize, lz as usize);
-                    c.blocks[idx] = self.column_block(x, y, z);
-                }
-            }
-        }
-        self.grow_trees(&mut c, cx, cy, cz);
-        // Lava pools in deep caves.
-        for ly in 0..16i32 {
-            for lz in 0..16i32 {
-                for lx in 0..16i32 {
-                    let x = base_x + lx;
-                    let y = base_y + ly;
-                    let z = base_z + lz;
-                    let idx = lidx(lx as usize, ly as usize, lz as usize);
-                    if c.blocks[idx] == AIR && y < 12 && hash01(self.seed ^ 0xaaaa, x, y, z) < 0.02 {
-                        c.blocks[idx] = LAVA;
-                    }
-                }
-            }
-        }
-        for i in 0..CHUNK_VOL {
-            c.temp[i] = AMBIENT_K;
-        }
-        c
+                c
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------ lighting
+    /// Daylight every resident chunk, leaving firelight to `settle_light`.
     pub fn compute_light_all(&mut self) {
         // Relight only resident chunks. Generating the whole world here would cost
         // seconds at startup/load; chunks light themselves when they generate.
@@ -462,185 +825,219 @@ impl World {
             for cz in -HALF_Z..HALF_Z {
                 for cx in -HALF_X..HALF_X {
                     if slot_of(cx, cy, cz).map_or(false, |s| self.chunks[s].is_some()) {
-                        self.compute_light_chunk(cx, cy, cz);
+                        self.daybreak(cx, cy, cz);
                     }
                 }
             }
         }
     }
 
-    /// Recompute the light for one chunk. Expensive; call only for dirty chunks.
+    /// Give a chunk its daylight and leave it to be settled.
+    fn daybreak(&mut self, cx: i32, cy: i32, cz: i32) {
+        let Some(s) = slot_of(cx, cy, cz) else { return };
+        let light = self.daylight(cx, cy, cz);
+        if let Some(c) = self.chunks[s].as_mut() {
+            c.light = light;
+            self.stale[s] = true;
+        }
+    }
+
+    /// Bring up to date all the light a mesh of this chunk reads.
+    pub fn settle_light(&mut self, cx: i32, cy: i32, cz: i32) {
+        for ny in cy - 1..=cy + 1 {
+            for nz in cz - 1..=cz + 1 {
+                for nx in cx - 1..=cx + 1 {
+                    if slot_of(nx, ny, nz).is_some_and(|s| self.stale[s]) {
+                        self.compute_light_chunk(nx, ny, nz);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recompute the light for one chunk: daylight, and the glow of fire and
+    /// lava. Both cross chunk edges, so the neighbouring columns should be here.
     pub fn compute_light_chunk(&mut self, cx: i32, cy: i32, cz: i32) {
         let s = match slot_of(cx, cy, cz) {
-            Some(s) => s,
-            None => return,
+            Some(s) if self.chunks[s].is_some() => s,
+            _ => return,
         };
-        if self.chunks[s].is_none() {
-            return;
+        let light = self.daylight(cx, cy, cz);
+        let glow = self.firelight(cx, cy, cz);
+        if let Some(c) = self.chunks[s].as_mut() {
+            c.light = light;
+            c.glow = glow;
         }
-        let base_x = cx * CHUNK;
-        let base_y = cy * CHUNK;
-        let base_z = cz * CHUNK;
-
-        // Highest opaque block per column. Scan resident chunks directly with
-        // local indexing instead of a world-space get_block per cell (the old
-        // scan cost dominated chunk generation on slow CPUs). Absent chunks
-        // read as air, exactly as get_block reports them, and an opaque top
-        // below this chunk only means "sky everywhere here" — the MIN case.
-        let mut top = [[i32::MIN; 16]; 16];
-        for lz in 0..16usize {
-            for lx in 0..16usize {
-                let mut t = i32::MIN;
-                'above: for cy2 in (cy + 1..WCY).rev() {
-                    if let Some(s2) = slot_of(cx, cy2, cz) {
-                        if let Some(c2) = &self.chunks[s2] {
-                            for ly in (0..16usize).rev() {
-                                if MATS[c2.blocks[lidx(lx, ly, lz)] as usize].opaque {
-                                    t = cy2 * CHUNK + ly as i32;
-                                    break 'above;
-                                }
-                            }
-                        }
-                    }
-                }
-                if t == i32::MIN {
-                    if let Some(c0) = &self.chunks[s] {
-                        for ly in (0..16usize).rev() {
-                            if MATS[c0.blocks[lidx(lx, ly, lz)] as usize].opaque {
-                                t = base_y + ly as i32;
-                                break;
-                            }
-                        }
-                    }
-                }
-                top[lx][lz] = t;
-            }
-        }
-
-        // Sky light: full above the highest opaque block, zero at or below it.
-        {
-            let c = self.chunks[s].as_mut().unwrap();
-            for ly in 0..16usize {
-                for lz in 0..16usize {
-                    for lx in 0..16usize {
-                        let y = base_y + ly as i32;
-                        let sky = if y > top[lx][lz] { 15 } else { 0 };
-                        c.light[lidx(lx, ly, lz)] = if sky > 0 { sky } else { 0 };
-                    }
-                }
-            }
-        }
-
-        // Block light: bounded relaxation inside this chunk only. Light entering
-        // from a neighbouring chunk arrives through the bleed passes below.
-        // Keeping the search local is what bounds the work — a neighbour's
-        // ungenerated light reads 0, so a world-space flood would re-seed itself
-        // forever. Cells only re-expand on an improvement, so the queue is capped
-        // at 15 entries per cell.
-        let src = self.chunks[s].as_ref().unwrap();
-        let mut best = src.light.clone();
-        let mut q: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(64);
-        for ly in 0..CHUNK as usize {
-            for lz in 0..CHUNK as usize {
-                for lx in 0..CHUNK as usize {
-                    let id = src.blocks[lidx(lx, ly, lz)];
-                    let e = MATS[id as usize].emissive;
-                    if e > 0 {
-                        best[lidx(lx, ly, lz)] = e;
-                        q.push((lx as u8, ly as u8, lz as u8, e));
-                    }
-                }
-            }
-        }
-        let blocks = src.blocks.clone();
-        let mut head = 0;
-        while head < q.len() {
-            let (lx, ly, lz, l) = q[head];
-            head += 1;
-            if l <= 1 {
-                continue;
-            }
-            for (dx, dy, dz) in NEIGHBORS_LOCAL {
-                let nx = lx as i32 + dx;
-                let ny = ly as i32 + dy;
-                let nz = lz as i32 + dz;
-                if nx < 0 || nx > 15 || ny < 0 || ny > 15 || nz < 0 || nz > 15 {
-                    continue;
-                }
-                let ni = lidx(nx as usize, ny as usize, nz as usize);
-                if !light_transmits(blocks[ni]) {
-                    continue;
-                }
-                let nl = l - 1;
-                if nl > best[ni] {
-                    best[ni] = nl;
-                    q.push((nx as u8, ny as u8, nz as u8, nl));
-                }
-            }
-        }
-        let c = self.chunks[s].as_mut().unwrap();
-        for i in 0..CHUNK_VOL {
-            if best[i] > c.light[i] {
-                c.light[i] = best[i];
-            }
-        }
-
-        // A couple of horizontal bleed passes soften cave mouths and overhangs.
-        for _ in 0..2 {
-            let snapshot: Vec<u8> = self.chunks[s].as_ref().unwrap().light.clone();
-            let c = self.chunks[s].as_mut().unwrap();
-            for ly in 0..16usize {
-                for lz in 0..16usize {
-                    for lx in 0..16usize {
-                        let i = lidx(lx, ly, lz);
-                        let id = c.blocks[i];
-                        if MATS[id as usize].opaque {
-                            continue;
-                        }
-                        let mut best = c.light[i];
-                        for (dx, dy, dz) in [
-                            (1i32, 0i32, 0i32),
-                            (-1, 0, 0),
-                            (0, 1, 0),
-                            (0, -1, 0),
-                            (0, 0, 1),
-                            (0, 0, -1),
-                        ] {
-                            let nx = lx as i32 + dx;
-                            let ny = ly as i32 + dy;
-                            let nz = lz as i32 + dz;
-                            if nx < 0 || nx > 15 || ny < 0 || ny > 15 || nz < 0 || nz > 15 {
-                                continue;
-                            }
-                            let j = lidx(nx as usize, ny as usize, nz as usize);
-                            let v = snapshot[j].saturating_sub(1);
-                            if v > best {
-                                best = v;
-                            }
-                        }
-                        c.light[i] = best;
-                    }
-                }
-            }
-        }
+        self.stale[s] = false;
     }
 
-    #[inline]
-    fn set_light(&mut self, x: i32, y: i32, z: i32, l: u8) {
-        if y < 0 || y >= WORLD_H {
-            return;
-        }
-        let cx = x.div_euclid(CHUNK);
-        let cy = y.div_euclid(CHUNK);
-        let cz = z.div_euclid(CHUNK);
-        let lx = x.rem_euclid(CHUNK) as usize;
-        let ly = y.rem_euclid(CHUNK) as usize;
-        let lz = z.rem_euclid(CHUNK) as usize;
-        if let Some(s) = slot_of(cx, cy, cz) {
-            if let Some(c) = self.chunks[s].as_mut() {
-                c.light[lidx(lx, ly, lz)] = l;
+    /// Full above the highest opaque block of each column and none below, then
+    /// two passes of spreading into cave mouths and under overhangs. Worked out
+    /// two cells past the chunk, so the spreading leaves no seam.
+    fn daylight(&self, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
+        const APRON: usize = 2;
+        const SIDE: usize = 16 + 2 * APRON;
+        let base = [cx, cy, cz].map(|c| c * CHUNK - APRON as i32);
+        // the nine columns round this one
+        let columns: [[Option<&Chunk>; WCY as usize]; 9] = std::array::from_fn(|i| {
+            std::array::from_fn(|ky| self.chunk(cx + i as i32 % 3 - 1, ky as i32, cz + i as i32 / 3 - 1))
+        });
+        let solid = |x: usize, z: usize, y: i32| -> bool {
+            if y < 0 {
+                return true;
+            }
+            let (gx, gz) = ((x + 16 - APRON) / 16, (z + 16 - APRON) / 16);
+            let (lx, lz) = ((x + 16 - APRON) % 16, (z + 16 - APRON) % 16);
+            match columns[gz * 3 + gx][(y / CHUNK) as usize] {
+                Some(c) => MATS[c.blocks[lidx(lx, (y % CHUNK) as usize, lz)] as usize].opaque,
+                None => true,
+            }
+        };
+        // Each column's highest opaque cell, looked for no lower than this box.
+        // Columns that are not here count as closed: they give no light.
+        let mut top = [i32::MAX; SIDE * SIDE];
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                let (gx, gz) = ((x + 16 - APRON) / 16, (z + 16 - APRON) / 16);
+                if columns[gz * 3 + gx][0].is_some() {
+                    let mut y = self.shade_top(base[0] + x as i32, base[2] + z as i32) - 1;
+                    while y >= base[1] && !solid(x, z, y) {
+                        y -= 1;
+                    }
+                    top[z * SIDE + x] = y;
+                }
             }
         }
+        // Open sky throughout, or buried with no daylight near: nothing to spread.
+        let inner = APRON..SIDE - APRON;
+        if inner.clone().all(|z| top[z * SIDE..][inner.clone()].iter().all(|&t| t < cy * CHUNK)) {
+            return vec![15; CHUNK_VOL];
+        }
+        if top.iter().all(|&t| t >= base[1] + SIDE as i32 - 1) {
+            return vec![0; CHUNK_VOL];
+        }
+
+        let at = |x: usize, y: usize, z: usize| (y * SIDE + z) * SIDE + x;
+        let mut light = vec![0u8; SIDE * SIDE * SIDE];
+        let mut open = vec![false; SIDE * SIDE * SIDE];
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                for y in 0..SIDE {
+                    let world = base[1] + y as i32;
+                    if world > top[z * SIDE + x] {
+                        light[at(x, y, z)] = 15;
+                    } else {
+                        open[at(x, y, z)] = world < WORLD_H && !solid(x, z, world);
+                    }
+                }
+            }
+        }
+        let (row, layer) = (SIDE, SIDE * SIDE);
+        for pass in 1..=APRON {
+            let from = light.clone();
+            for y in pass..SIDE - pass {
+                for z in pass..SIDE - pass {
+                    for x in pass..SIDE - pass {
+                        let i = at(x, y, z);
+                        if open[i] {
+                            let beside = [i - 1, i + 1, i - row, i + row, i - layer, i + layer]
+                                .into_iter()
+                                .map(|j| from[j])
+                                .max()
+                                .unwrap_or(0);
+                            light[i] = light[i].max(beside.saturating_sub(1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = vec![0u8; CHUNK_VOL];
+        for ly in 0..16 {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    out[lidx(lx, ly, lz)] = light[at(lx + APRON, ly + APRON, lz + APRON)];
+                }
+            }
+        }
+        out
+    }
+
+    /// The glow of every fire and lava near enough to reach into the chunk,
+    /// flooding through whatever lies between.
+    fn firelight(&self, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
+        const R: i32 = 14; // no source reaches further
+        const SIDE: i32 = CHUNK + 2 * R;
+        let at = |p: [i32; 3]| ((p[1] * SIDE + p[2]) * SIDE + p[0]) as usize;
+        // steps from a cell of the box to the chunk inside it
+        let away = |p: [i32; 3]| {
+            let gap = |v: i32| (R - v).max(v - (R + CHUNK - 1)).max(0);
+            gap(p[0]) + gap(p[1]) + gap(p[2])
+        };
+        let near: [Option<&Chunk>; 27] = std::array::from_fn(|i| {
+            let i = i as i32;
+            self.chunk(cx + i % 3 - 1, cy + i / 9 - 1, cz + i / 3 % 3 - 1)
+        });
+        let mut out = vec![0u8; CHUNK_VOL];
+
+        // one queue for each level, brightest first
+        let mut queues: [Vec<[i32; 3]>; 16] = Default::default();
+        let mut lit = false;
+        for (n, c) in near.iter().enumerate() {
+            let Some(c) = c else { continue };
+            let n = n as i32;
+            let corner = [n % 3 - 1, n / 9 - 1, n / 3 % 3 - 1].map(|d| R + d * CHUNK);
+            for &i in &c.emitters {
+                let e = MATS[c.blocks[i as usize] as usize].emissive;
+                let i = i as i32;
+                let p = [corner[0] + i % 16, corner[1] + i / 256, corner[2] + i / 16 % 16];
+                if away(p) < e as i32 {
+                    queues[e as usize].push(p);
+                    lit = true;
+                }
+            }
+        }
+        if !lit {
+            return out;
+        }
+        let mut best = vec![0u8; (SIDE * SIDE * SIDE) as usize];
+        for level in (1..16).rev() {
+            for &p in &queues[level] {
+                best[at(p)] = best[at(p)].max(level as u8);
+            }
+        }
+        // Cells outside the loaded world are open air, as `get_block` reads them.
+        let transmits = |p: [i32; 3]| {
+            let [x, y, z] = p.map(|v| (v - R + CHUNK) as usize);
+            match near[(y / 16) * 9 + (z / 16) * 3 + x / 16] {
+                Some(c) => light_transmits(c.blocks[lidx(x % 16, y % 16, z % 16)]),
+                None => cy * CHUNK + (p[1] - R) >= 0,
+            }
+        };
+        for level in (2..16).rev() {
+            while let Some(p) = queues[level].pop() {
+                if best[at(p)] != level as u8 {
+                    continue;
+                }
+                let next = level as u8 - 1;
+                for (dx, dy, dz) in NEIGHBORS_LOCAL {
+                    let n = [p[0] + dx, p[1] + dy, p[2] + dz];
+                    // only onward where it can still reach the chunk
+                    if away(n) >= next as i32 || best[at(n)] >= next || !transmits(n) {
+                        continue;
+                    }
+                    best[at(n)] = next;
+                    queues[next as usize].push(n);
+                }
+            }
+        }
+        for ly in 0..16 {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    out[lidx(lx, ly, lz)] = best[at([R + lx as i32, R + ly as i32, R + lz as i32])];
+                }
+            }
+        }
+        out
     }
 }
 
@@ -667,10 +1064,37 @@ pub fn neighbors6(x: i32, y: i32, z: i32) -> [(i32, i32, i32); 6] {
 }
 
 #[inline]
+pub fn smooth(a: f32, b: f32, v: f32) -> f32 {
+    let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A rounded bump of half-width `r` around zero.
+fn dome(v: f32, r: f32) -> f32 {
+    let k = (1.0 - (v / r) * (v / r)).max(0.0);
+    k * k
+}
+
+/// Write a tree block if it falls inside this chunk. Trunks push through leaves;
+/// leaves only fill air.
+fn put(chunk: &mut Chunk, base: (i32, i32, i32), x: i32, y: i32, z: i32, id: u16) {
+    let (lx, ly, lz) = (x - base.0, y - base.1, z - base.2);
+    if !(0..CHUNK).contains(&lx) || !(0..CHUNK).contains(&ly) || !(0..CHUNK).contains(&lz) {
+        return;
+    }
+    let i = lidx(lx as usize, ly as usize, lz as usize);
+    if chunk.blocks[i] == AIR || (id == LOG && chunk.blocks[i] == LEAVES) {
+        chunk.blocks[i] = id;
+    }
+}
+
+#[inline]
 pub fn block_default_temp(id: u16) -> i16 {
     match id {
         LAVA => 1300,
         FIRE => 900,
+        // above the boil, so it lives a while before it cools and falls
+        STEAM => 400,
         _ => AMBIENT_K,
     }
 }

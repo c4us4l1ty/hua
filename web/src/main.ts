@@ -1,19 +1,23 @@
-// Hua — entry point. Loads the kernel, builds the atlas, runs the loop.
+// Hua — entry point. Loads the kernel, makes the textures, runs the loop.
 
 import { HuaKernel } from './wasm';
-import { Atlas } from './atlas';
-import { Renderer, DayState } from './renderer';
-import { Player, raycast } from './player';
+import { Renderer, probeRendererName } from './renderer';
+import { Player, RayHit, FOOTSTEP, LANDED, SPLASH } from './player';
 import { InputManager } from './input';
-import { UI, BLOCK_NAMES, LAW_TEXT } from './ui';
+import { UI, Book, paintGlyphs } from './ui';
+import { MATTER } from './matter';
 import { Particles } from './particles';
 import { Sfx } from './audio';
-import { Vec3, clamp, lerp } from './math';
 
 const WASM_URL = 'hua_core.wasm';
 const DB_NAME = 'hua';
 const STORE = 'world';
-const SAVE_KEY = 'save';
+const SAVE_KEY = 'save2';
+/** Where a save the kernel would not open is set aside, not written over. */
+const UNOPENED_KEY = 'save2-unopened';
+/** Holds the latest save only while IndexedDB is refusing it. */
+const FALLBACK_KEY = 'hua-unsynced';
+const DAY_SECONDS = 240;
 
 function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -28,87 +32,80 @@ function showFatal(msg: string): void {
 }
 
 // ---------------------------------------------------------------- storage
+// Kept open: a save made as the page closes must start its write at once, with
+// no time to wait for a database to open.
+let database: IDBDatabase | undefined;
+
 async function idbOpen(): Promise<IDBDatabase> {
+  if (database) return database;
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 1);
     req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      database = req.result;
+      database.onclose = () => { database = undefined; };
+      resolve(database);
+    };
     req.onerror = () => reject(req.error);
   });
 }
 
-async function saveWorld(data: Uint8Array): Promise<void> {
+function idbPut(key: string, data: Uint8Array): Promise<void> {
+  const write = (db: IDBDatabase) => new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).put(data, key);
+    // Do not wait for the next turn of the event loop: a closing page has none.
+    tx.commit?.();
+    tx.oncomplete = () => resolve();
+    // A full disk aborts the transaction without firing `onerror`.
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  return database ? write(database) : idbOpen().then(write);
+}
+
+/** False if the browser would not keep it anywhere. */
+async function saveWorld(data: Uint8Array): Promise<boolean> {
   try {
-    const db = await idbOpen();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(data, SAVE_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    await idbPut(SAVE_KEY, data);
+    try { localStorage.removeItem(FALLBACK_KEY); } catch { /* storage is off */ }
+    return true;
   } catch {
-    try { localStorage.setItem('hua-save', Array.from(data).join(',')); } catch { /* ignore */ }
+    try {
+      localStorage.setItem(FALLBACK_KEY, Array.from(data).join(','));
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
+/** The saved world, or null if there is none. Rejects if it cannot tell. */
 async function loadWorld(): Promise<Uint8Array | null> {
+  // Present only if it is newer than what IndexedDB holds.
+  let ls: string | null = null;
+  try { ls = localStorage.getItem(FALLBACK_KEY); } catch { /* storage is off */ }
+  if (ls) return new Uint8Array(ls.split(',').map(Number));
+  let db: IDBDatabase;
   try {
-    const db = await idbOpen();
-    const out = await new Promise<Uint8Array | null>((resolve, reject) => {
-      const tx = db.transaction(STORE, 'readonly');
-      const req = tx.objectStore(STORE).get(SAVE_KEY);
-      req.onsuccess = () => resolve((req.result as Uint8Array) ?? null);
-      req.onerror = () => reject(req.error);
-    });
-    db.close();
-    if (out) return out;
-  } catch { /* fall through */ }
-  const ls = localStorage.getItem('hua-save');
-  if (ls) {
-    try { return new Uint8Array(ls.split(',').map(Number)); } catch { /* ignore */ }
+    db = await idbOpen();
+  } catch {
+    return null; // no database here, so nothing in it to write over
   }
-  return null;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readonly');
+    const req = tx.objectStore(STORE).get(SAVE_KEY);
+    req.onsuccess = () => resolve((req.result as Uint8Array) ?? null);
+    req.onerror = () => reject(req.error);
+  });
 }
 
-/** A blocked/slow IndexedDB must never hold the game loop hostage. */
-function loadWorldSoon(ms = 1200): Promise<Uint8Array | null> {
-  const timeout = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), ms));
-  return Promise.race([loadWorld().catch(() => null), timeout]);
-}
-
-// ---------------------------------------------------------------- day/night
-const DAY_SUN = [1.05, 0.98, 0.86] as Vec3;
-const DAY_AMBIENT = [0.36, 0.43, 0.56] as Vec3;
-const DAY_TOP = [0.20, 0.38, 0.66] as Vec3;
-const DAY_HORIZON = [0.60, 0.69, 0.79] as Vec3;
-const DAY_GROUND = [0.20, 0.18, 0.15] as Vec3;
-const NIGHT_SUN = [0, 0, 0] as Vec3;
-const NIGHT_AMBIENT = [0.05, 0.07, 0.13] as Vec3;
-const NIGHT_TOP = [0.015, 0.025, 0.07] as Vec3;
-const NIGHT_HORIZON = [0.07, 0.09, 0.15] as Vec3;
-const NIGHT_GROUND = [0.015, 0.02, 0.03] as Vec3;
-
-function dayState(tod: number): DayState {
-  const a = (tod - 0.25) * Math.PI * 2;
-  const sun: Vec3 = [Math.cos(a), Math.sin(a), 0.28];
-  const len = Math.hypot(sun[0], sun[1], sun[2]) || 1;
-  sun[0] /= len; sun[1] /= len; sun[2] /= len;
-  const day = clamp(sun[1] * 1.6 + 0.25, 0, 1);
-  const mixv = (d: Vec3, n: Vec3): Vec3 => [
-    lerp(n[0], d[0], day), lerp(n[1], d[1], day), lerp(n[2], d[2], day),
-  ];
-  const horizon = mixv(DAY_HORIZON, NIGHT_HORIZON);
-  return {
-    night: 1 - day,
-    sunDir: sun,
-    sunColor: mixv(DAY_SUN, NIGHT_SUN),
-    skyAmbient: mixv(DAY_AMBIENT, NIGHT_AMBIENT),
-    skyTop: mixv(DAY_TOP, NIGHT_TOP),
-    skyHorizon: horizon,
-    ground: mixv(DAY_GROUND, NIGHT_GROUND),
-    fogColor: horizon,
-  };
+/**
+ * The saved world, null if there is none, or undefined if storage failed or has
+ * not answered in time: a blocked IndexedDB must not hold the game hostage.
+ */
+function loadWorldSoon(ms = 8000): Promise<Uint8Array | null | undefined> {
+  const late = new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), ms));
+  return Promise.race([loadWorld().catch(() => undefined), late]);
 }
 
 // ---------------------------------------------------------------- main
@@ -129,25 +126,43 @@ async function main(): Promise<void> {
     return;
   }
 
-  const colors = kernel.blockColors();
-  const tiles = kernel.blockTiles();
-  const flags = kernel.blockFlags();
-  const count = kernel.ex.hua_block_count();
-  const solid = new Uint8Array(count);
-  for (let i = 0; i < count; i++) solid[i] = flags[i] & 1;
+  paintGlyphs();
 
-  const atlas = new Atlas(colors, tiles, count);
-  const renderer = new Renderer(canvas, kernel, atlas);
-  const ui = new UI(colors, tiles, count);
-  const particles = new Particles();
-  const sfx = new Sfx();
-  const colorOf = (id: number): [number, number, number] =>
-    id < count ? [colors[id * 3] / 255, colors[id * 3 + 1] / 255, colors[id * 3 + 2] / 255] : [0.7, 0.7, 0.7];
+  // Restore before anything is painted or entered: a saved world brings its own
+  // seed (which paints the far ranges) and spawn.
+  const saved = await loadWorldSoon();
+  const restored = !!saved && kernel.load(saved);
+  // Never write over a world that was not read. Storage that never answered may
+  // hold one; one the kernel will not open is first set aside.
+  let canSave = saved !== undefined;
+  if (saved && !restored) {
+    canSave = await idbPut(UNOPENED_KEY, saved).then(() => true, () => false);
+  }
 
-  const spawn = kernel.spawn();
-  const player = new Player(spawn as unknown as Vec3);
+  const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  // The baseline chips (PERFORMANCE §0): Intel HD/UHD, Mali-G51-class, Adreno 5xx and
+  // software rasterizers, recognised by renderer name. On them multisampling costs
+  // about 30% of a frame (measured) and buys little at the resolutions they run, so
+  // the context is made without it; `?potato` forces the same path for testing.
+  const params = new URLSearchParams(location.search);
+  const gpuName = probeRendererName();
+  const potatoGpu = params.has('potato')
+    || /SwiftShader|Mali|PowerVR|Adreno\s*(?:\(TM\)\s*)?[1-5]\d\d|Intel\([^)]*\)\s*(HD|UHD)/i.test(gpuName);
+  const renderer = new Renderer(canvas, kernel, { antialias: !potatoGpu });
+  const ui = new UI();
+  const book = new Book($('book-list'), $('book-count'));
+  const particles = new Particles(kernel);
+  const sfx = new Sfx(kernel);
+  const colorOf = (id: number): [number, number, number] => {
+    const c = MATTER[id]?.color ?? [180, 180, 180];
+    return [c[0] / 255, c[1] / 255, c[2] / 255];
+  };
+
+  const player = new Player(kernel);
   const input = new InputManager(canvas);
   ui.onSelect = (i) => { input.currentSlot = i; };
+  // `?fps` shows the numbers on devices with no keyboard to ask for them.
+  if (new URLSearchParams(location.search).has('fps')) ui.toggleDebug();
 
   input.onLockChange = (locked, showOverlay) => {
     if (locked) overlay.classList.add('hidden');
@@ -171,33 +186,49 @@ async function main(): Promise<void> {
     if (!overlay.classList.contains('hidden')) enterGame();
   });
   enterBtn.disabled = false;
-  enterBtn.textContent = 'Click to play';
+  $('enter-label').textContent = 'Enter the valley';
 
-  // Restore a save if present, but never let storage stall startup.
-  const saved = await loadWorldSoon();
-  if (saved) {
-    if (kernel.load(saved)) {
-      const s = kernel.spawn();
-      player.pos = [s[0] + 0.5, s[1], s[2] + 0.5];
-      ui.toast('World restored');
-    }
-  }
-  player.ensureFree(kernel, solid);
+  if (restored) ui.toast('World restored');
+  else if (saved && canSave) ui.toast('Your saved world could not be opened. A copy is set aside.');
+  else if (!canSave) ui.toast(saved === undefined
+    ? 'Storage did not answer, so this visit will not be saved. Reload to try again.'
+    : 'Your saved world could not be opened, and no copy could be set aside either. This visit will not be saved.');
+  player.unstick();
 
-  const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
   // Quality levels, best first. Desktop starts at 0; touch devices start low
   // (Q5: view distance 3, DPR 1) and may climb to Q2 only with real headroom.
-  // Q6 is the potato floor (view distance 2) if even that is not enough.
+  // Q6-Q7 drop the far forests; Q8-Q9 are the potato floor (view distance 2,
+  // a third of a megapixel, and the far land drawn flat) if even that is not enough.
+  // Beyond the view distance the far land stands in, so lowering it costs little.
+  // `mp` caps the drawing buffer in megapixels, which matters on large screens.
   const Q_LEVELS = [
-    { rd: 5, dpr: 2 }, { rd: 4, dpr: 2 }, { rd: 4, dpr: 1.5 },
-    { rd: 3, dpr: 1.5 }, { rd: 3, dpr: 1.25 }, { rd: 3, dpr: 1 },
-    { rd: 2, dpr: 1 }, { rd: 2, dpr: 0.75 },
+    { rd: 5, dpr: 1.5, mp: 2.1, grass: 48, blades: 6, forest: true },
+    { rd: 4, dpr: 1.5, mp: 1.8, grass: 44, blades: 6, forest: true },
+    { rd: 4, dpr: 1.25, mp: 1.5, grass: 36, blades: 5, forest: true },
+    { rd: 3, dpr: 1.25, mp: 1.3, grass: 32, blades: 5, forest: true },
+    { rd: 3, dpr: 1.1, mp: 1.1, grass: 28, blades: 5, forest: true },
+    { rd: 3, dpr: 1, mp: 0.9, grass: 24, blades: 4, forest: true },
+    { rd: 2, dpr: 1, mp: 0.75, grass: 18, blades: 4, forest: false },
+    { rd: 2, dpr: 0.75, mp: 0.6, grass: 14, blades: 3, forest: false },
+    { rd: 2, dpr: 0.6, mp: 0.45, grass: 12, blades: 3, forest: false, flatFar: true },
+    { rd: 2, dpr: 0.5, mp: 0.35, grass: 8, blades: 2, forest: false, flatFar: true },
   ];
   let qLevel = coarsePointer ? 5 : 0;
-  const qBest = coarsePointer ? 2 : 0;
+  let qBest = coarsePointer ? 2 : 0;
+  if (potatoGpu && coarsePointer) { qLevel = 6; qBest = 4; }
+  else if (potatoGpu) { qLevel = 4; qBest = 2; }
+  let climbedAt = -Infinity;
   let renderDist = Q_LEVELS[qLevel].rd;
-  renderer.setDprCap(Q_LEVELS[qLevel].dpr);
-  let qualityCheckAt = 0;
+  let detail = { renderDist, ...Q_LEVELS[qLevel] };
+  const applyQuality = (): void => {
+    const q = Q_LEVELS[qLevel];
+    renderDist = q.rd;
+    detail = { renderDist, ...q };
+    renderer.setResolution(q.dpr, q.mp * 1e6);
+  };
+  applyQuality();
+  // The first seconds are spent streaming the land in; do not judge them.
+  let qualityCheckAt = performance.now() + 5000;
   let emaDt = 1 / 60;
   let goodChecks = 0;
   const SIM_DT = coarsePointer ? 1 / 10 : 1 / 12;
@@ -207,54 +238,33 @@ async function main(): Promise<void> {
   let fps = 0;
   let frames = 0;
   let fpsT = last;
-  let highlight: { x: number; y: number; z: number } | null = null;
+  let highlight: RayHit | null = null;
   let simTicks = 0;
   let simBroken = false;
   let lastError = '';
   let debugAt = 0;
-  let prevGround = false;
-  let prevFeetBlock = 0;
-  let stepTimer = 0;
 
   const doBreak = () => {
-    const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
-    if (!hit) return;
-    const id = kernel.getBlock(hit.x, hit.y, hit.z);
-    kernel.setBlock(hit.x, hit.y, hit.z, 0);
-    particles.breakBurst(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, colorOf(id));
-    sfx.breakBlock(id);
-    kernel.relight(
-      Math.floor(hit.x / 16), Math.floor(hit.y / 16), Math.floor(hit.z / 16),
-    );
+    const at = player.dig();
+    if (!at) return;
+    particles.breakBurst(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
+    sfx.breakBlock(at.id);
   };
   const doPlace = () => {
-    const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
-    if (!hit) return;
-    const x = hit.x + hit.nx, y = hit.y + hit.ny, z = hit.z + hit.nz;
-    // Do not place inside the player.
-    const px = player.pos; 
-    const inPlayer =
-      x + 1 > px[0] - 0.3 && x < px[0] + 0.3 &&
-      y + 1 > px[1] && y < px[1] + 1.8 &&
-      z + 1 > px[2] - 0.3 && z < px[2] + 0.3;
-    if (inPlayer) return;
-    const placed = ui.selectedBlock();
-    kernel.setBlock(x, y, z, placed);
-    particles.placePuff(x + 0.5, y + 0.5, z + 0.5, colorOf(placed));
-    sfx.placeBlock(placed);
-    kernel.relight(Math.floor(x / 16), Math.floor(y / 16), Math.floor(z / 16));
+    const at = player.place(ui.selectedBlock());
+    if (!at) return;
+    particles.placePuff(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
+    sfx.placeBlock(at.id);
   };
 
   input.onBreak = doBreak;
   input.onPlace = doPlace;
   input.onSelectSlot = (i) => ui.setSelected(i);
   input.onToggleFly = () => {
-    player.fly = !player.fly;
-    if (player.fly) player.vel[1] = 0;
-    ui.toast(player.fly ? 'Fly on' : 'Fly off');
+    ui.toast(player.toggleFly() ? 'Fly on' : 'Fly off');
   };
   input.onRespawn = () => {
-    player.respawn(kernel, solid);
+    player.respawn();
     ui.toast('Back at spawn');
   };
   input.onSave = () => doSave();
@@ -263,10 +273,15 @@ async function main(): Promise<void> {
     sfx.setMuted(!sfx.muted);
     ui.toast(sfx.muted ? 'Sound off' : 'Sound on');
   };
-  const lawsEl = $('laws');
-  const toggleLaws = (): void => { lawsEl.classList.toggle('show'); };
-  lawsEl.addEventListener('click', () => lawsEl.classList.remove('show'));
-  input.onToggleLaws = toggleLaws;
+  const panels = [$('book'), $('laws')];
+  const togglePanel = (panel: HTMLElement): void => {
+    const open = !panel.classList.contains('show');
+    for (const p of panels) p.classList.toggle('show', open && p === panel);
+  };
+  for (const p of panels) p.addEventListener('click', () => p.classList.remove('show'));
+  input.onToggleBook = () => togglePanel(panels[0]);
+  input.onToggleLaws = () => togglePanel(panels[1]);
+  input.onToggleDebug = () => ui.toggleDebug();
   ui.bindButtons({
     jump: () => input.setTouchJump(true),
     jumpUp: () => input.setTouchJump(false),
@@ -274,18 +289,43 @@ async function main(): Promise<void> {
     place: doPlace,
     fly: () => input.onToggleFly(),
     save: () => doSave(),
-    laws: toggleLaws,
+    laws: () => input.onToggleLaws(),
+    book: () => input.onToggleBook(),
   });
 
   const doSave = () => {
+    if (!canSave) {
+      ui.toast('Not saving: storage is unavailable, or your old world did not open. Reload to try again.');
+      return;
+    }
     const data = kernel.save();
-    saveWorld(data).then(() => ui.toast(`Saved ${(data.length / 1024).toFixed(0)} KB`));
+    saveWorld(data).then((kept) =>
+      ui.toast(kept ? `Saved ${(data.length / 1024).toFixed(0)} KB` : 'Could not save: the browser refused it.'));
+  };
+
+  const gpuText = (): string => {
+    if (!renderer.gpuTimer.supported) return 'n/a';
+    const ms = renderer.gpuTimer.median();
+    return ms === null ? '…' : `${ms.toFixed(1)} ms`;
+  };
+
+  /** Inscribe new kinds of change, and let each one leave a puff of its matter. */
+  const witness = (): void => {
+    const events = kernel.takeEvents();
+    for (let i = 0; i < events.length; i += 6) {
+      const [x, y, z, from, to, cause] = events.subarray(i, i + 6);
+      if (book.witness(from, to, cause)) {
+        ui.announce(Book.line(from, to, cause));
+        sfx.discovery(from, to);
+      }
+      if (i < 36) particles.placePuff(x + 0.5, y + 0.5, z + 0.5, colorOf(to || from));
+    }
   };
 
   // Warm up just the spawn neighbourhood (World::new already generated it);
   // the rest streams in over the next seconds under fog.
   kernel.setPlayer(player.pos[0] | 0, player.pos[2] | 0);
-  renderer.update(player.eye(), 1, 100000);
+  renderer.stream(player.pos[0], player.pos[2], 1, 100000);
 
   const frame = (now: number) => {
     // Schedule first: one bad frame must never kill input or the loop.
@@ -294,39 +334,19 @@ async function main(): Promise<void> {
     const dt = Math.min(rawDt, 0.1);
     last = now;
 
-    const vyBefore = player.vel[1];
     try {
-      player.update(kernel, solid, input.input, dt, flags);
-      // Landing dust + thud, footsteps, and splash on entering water.
-      const feetBlock = kernel.getBlock(
-        Math.floor(player.pos[0]), Math.floor(player.pos[1] + 0.3), Math.floor(player.pos[2]),
-      );
-      if (!prevGround && player.onGround && vyBefore < -7) {
-        const below = kernel.getBlock(
-          Math.floor(player.pos[0]), Math.floor(player.pos[1] - 0.6), Math.floor(player.pos[2]),
-        );
-        particles.landDust(player.pos[0], player.pos[1] + 0.1, player.pos[2], colorOf(below));
+      // Landing dust and thud, footsteps, and the splash of entering water.
+      const events = player.step(input.input, dt);
+      const [x, y, z] = player.pos;
+      if (events & LANDED) {
+        particles.landDust(x, y + 0.1, z, colorOf(player.landedOn));
         sfx.thud();
       }
-      const hSpeed = Math.hypot(player.vel[0], player.vel[2]);
-      if (player.onGround && hSpeed > 1.2) {
-        stepTimer -= dt;
-        if (stepTimer <= 0) {
-          stepTimer = 0.38;
-          const below = kernel.getBlock(
-            Math.floor(player.pos[0]), Math.floor(player.pos[1] - 0.4), Math.floor(player.pos[2]),
-          );
-          sfx.step(below);
-        }
-      } else {
-        stepTimer = 0;
-      }
-      if (feetBlock === 5 && prevFeetBlock !== 5) {
-        particles.splash(player.pos[0], player.pos[1] + 0.4, player.pos[2]);
+      if (events & FOOTSTEP) sfx.step(player.steppedOn);
+      if (events & SPLASH) {
+        particles.splash(x, y + 0.4, z);
         sfx.splash();
       }
-      prevGround = player.onGround;
-      prevFeetBlock = feetBlock;
     } catch (err) {
       lastError = `move: ${err instanceof Error ? err.message : String(err)}`;
       console.error('[hua] player update failed', err);
@@ -338,14 +358,13 @@ async function main(): Promise<void> {
       try {
         kernel.setPlayer(player.pos[0] | 0, player.pos[2] | 0);
         simAcc += dt;
-        let stepped = false;
         while (simAcc >= SIM_DT) {
           kernel.tick(1);
           simTicks++;
           simAcc -= SIM_DT;
-          stepped = true;
+          tod = (tod + SIM_DT / DAY_SECONDS) % 1;
         }
-        if (stepped) tod = (tod + dt / 240) % 1;
+        witness();
       } catch (err) {
         simBroken = true;
         lastError = `sim: ${err instanceof Error ? err.message : String(err)}`;
@@ -358,21 +377,13 @@ async function main(): Promise<void> {
       const budgetMs = coarsePointer
         ? (rawDt > 0.04 ? 1.5 : 3)
         : (rawDt > 0.05 ? 2 : 7);
-      renderer.update(player.eye(), renderDist, budgetMs);
-      renderer.evict(player.eye(), renderDist);
+      renderer.stream(player.pos[0], player.pos[2], renderDist, budgetMs);
 
-      const hit = raycast(kernel, solid, player.eye(), player.lookDir(), 6);
-      highlight = hit ? { x: hit.x, y: hit.y, z: hit.z } : null;
-      if (highlight) {
-        const hid = kernel.getBlock(highlight.x, highlight.y, highlight.z);
-        if (hid === 17 && Math.random() < 0.55) {
-          particles.ember(highlight.x + 0.5, highlight.y + 0.9, highlight.z + 0.5);
-        } else if (hid === 16 && Math.random() < 0.07) {
-          particles.ember(highlight.x + 0.5, highlight.y + 0.9, highlight.z + 0.5);
-        }
-      }
+      highlight = player.aim();
+      if (highlight) particles.smoulder(highlight.x, highlight.y, highlight.z);
 
-      renderer.render(player.eye(), player.yaw, player.pitch, dayState(tod), renderDist, highlight, particles);
+      renderer.timing = ui.debugShown;
+      renderer.render(player, tod, detail, now / 1000, highlight, particles);
     } catch (err) {
       lastError = `render: ${err instanceof Error ? err.message : String(err)}`;
       console.error('[hua] render failed this frame', err);
@@ -386,25 +397,30 @@ async function main(): Promise<void> {
     }
 
     // Adaptive quality (pre-decided lever order: view distance, then resolution).
-    // Steps down one level per ~2 s below ~43 fps; steps back up only after two
-    // consecutive checks above ~60 fps, and never above the device's starting
-    // ceiling (Q0 desktop, Q2 touch), so it settles instead of oscillating.
-    emaDt = emaDt * 0.95 + rawDt * 0.05;
+    // Checked every second after the streaming-in ends: one level down below
+    // ~43 fps, two below ~29 fps, so a potato device reaches its floor in
+    // seconds, not tens of seconds. Steps back up after two consecutive checks
+    // that hold 60 Hz, never above the device's starting ceiling (Q0 desktop,
+    // Q2 touch), and a climb that fails lowers the ceiling, so it settles
+    // instead of oscillating.
+    // `dt`, not `rawDt`: one long gap (a hidden tab) is not a slow device.
+    emaDt = emaDt * 0.95 + dt * 0.05;
     if (now >= qualityCheckAt) {
-      qualityCheckAt = now + 2000;
-      if (emaDt > 0.023 && qLevel < Q_LEVELS.length - 1) {
-        qLevel++;
+      qualityCheckAt = now + 1000;
+      const down = emaDt > 0.034 ? 2 : emaDt > 0.023 ? 1 : 0;
+      if (down && qLevel < Q_LEVELS.length - 1) {
+        qLevel = Math.min(Q_LEVELS.length - 1, qLevel + down);
         goodChecks = 0;
-        renderDist = Q_LEVELS[qLevel].rd;
-        renderer.setDprCap(Q_LEVELS[qLevel].dpr);
-        ui.toast(`Performance mode Q${qLevel}: view distance ${renderDist}, resolution ${Q_LEVELS[qLevel].dpr}×`);
-      } else if (emaDt < 0.0165 && qLevel > qBest) {
+        if (now - climbedAt < 8000) qBest = qLevel; // a climb that did not hold
+        applyQuality();
+        ui.toast(`Performance mode Q${qLevel}: view distance ${renderDist}, lower resolution`);
+      } else if (emaDt < 0.0175 && qLevel > qBest) {   // 60 Hz vsync is 16.7 ms
         goodChecks++;
         if (goodChecks >= 2) {
           goodChecks = 0;
+          climbedAt = now;
           qLevel--;
-          renderDist = Q_LEVELS[qLevel].rd;
-          renderer.setDprCap(Q_LEVELS[qLevel].dpr);
+          applyQuality();
         }
       } else {
         goodChecks = 0;
@@ -412,20 +428,17 @@ async function main(): Promise<void> {
     }
     if (now >= debugAt) {
       debugAt = now + 250;
-      // Inspector: observe the aimed material's live state and its law.
+      // Name the matter under the brush, its live state and its law.
       if (highlight) {
-        const iid = kernel.getBlock(highlight.x, highlight.y, highlight.z);
-        const iname = BLOCK_NAMES[iid] ?? `material ${iid}`;
-        const itemp = kernel.getTemp(highlight.x, highlight.y, highlight.z);
-        const ilight = kernel.getLight(highlight.x, highlight.y, highlight.z);
-        ui.setInspector(
-          `化 ${iname}\n${itemp} K · light ${ilight}\n${LAW_TEXT[iid] ?? ''}`,
-        );
+        const { x, y, z, nx, ny, nz } = highlight;
+        // Light is read on the face you are looking at; inside solid matter there is none.
+        ui.inscribe(kernel.getBlock(x, y, z), kernel.getTemp(x, y, z), kernel.getLight(x + nx, y + ny, z + nz));
       } else {
-        ui.setInspector(null);
+        ui.inscribe(null);
       }
       ui.setDebug(
-        `${fps.toFixed(0)} fps  |  ${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws\n` +
+        `${fps.toFixed(0)} fps  |  gpu ${gpuText()}  |  ${canvas.width}x${canvas.height}\n` +
+        `${renderer.drawnChunks} chunks  |  ${renderer.drawCalls} draws\n` +
         `xyz ${player.pos[0].toFixed(1)} ${player.pos[1].toFixed(1)} ${player.pos[2].toFixed(1)}` +
         `  |  tick ${simTicks}${simBroken ? ' (sim halted)' : ''}\n` +
         `${player.fly ? 'FLY' : player.onGround ? 'ground' : 'air'}  |  ` +
@@ -437,6 +450,10 @@ async function main(): Promise<void> {
   requestAnimationFrame(frame);
 
   window.addEventListener('beforeunload', () => doSave());
+  // Phones often drop a hidden tab without ever firing `beforeunload`.
+  document.addEventListener('visibilitychange', () => {
+    if (canSave && document.visibilityState === 'hidden') void saveWorld(kernel.save());
+  });
 }
 
 main().catch((err) => showFatal(String(err?.message ?? err)));

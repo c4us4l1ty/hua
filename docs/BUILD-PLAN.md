@@ -400,3 +400,5 @@ Performance, round three:
 - Client: Book panel renders the asks with hints and completion state; hotbar dims locked
   slots and refuses selection with a pointer to the Book; completion announces + toasts
   the unlock by name. No kernel behaviour changes beyond the sand row.
+- Gates: `npm run gate` (now incl. asks) all pass locally; CI run `51626919412` for this
+  commit **green**, both jobs.

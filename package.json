@@ -12,11 +12,13 @@
     "preview": "vite preview --host 0.0.0.0",
     "typecheck": "tsc --noEmit",
     "check:policy": "bash ci/kernel-policy.sh",
+    "check:native": "node tools/native-test.mjs",
+    "check:physics": "node tools/physics-smoke.mjs",
     "check:golden": "node tools/golden.mjs",
     "check:closure": "node tools/closure-smoke.mjs",
     "check:replay": "node tools/replay-smoke.mjs",
     "check:asks": "node tools/asks-smoke.mjs",
-    "gate": "npm run typecheck && npm run check:policy && npm run build:wasm && node tools/kernel-smoke.mjs && node tools/closure-smoke.mjs && node tools/replay-smoke.mjs && node tools/asks-smoke.mjs && node tools/perf-smoke.mjs && node tools/golden.mjs"
+    "gate": "npm run typecheck && npm run check:policy && npm run check:native && npm run build:wasm && npm run check:physics && node tools/kernel-smoke.mjs && node tools/closure-smoke.mjs && node tools/replay-smoke.mjs && node tools/asks-smoke.mjs && node tools/perf-smoke.mjs && node tools/golden.mjs"
   },
   "devDependencies": {
     "typescript": "^5.6.3",

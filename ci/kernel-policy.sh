@@ -38,6 +38,15 @@ hits=$(grep -nE '\.(sin|cos|tan|asin|acos|atan2|sinh|cosh|tanh|exp|exp2|ln|log2|
   | grep -vE 'world\.rs:.*\(dz \* 0\.45\)\.sin\(\)' || true)
 [ -n "$hits" ] && report "R1: host transcendental on the STATE path (ENGINE §4)" "$hits"
 
+# The physics module also contains read-only solar/atmosphere/display models
+# with libm calls. STATE may use its provenance types and the two arithmetic
+# thermal helpers, but must not import any other physics model indirectly.
+hits=$(grep -nE 'crate::physics|physics::' $STATE 2>/dev/null \
+  | grep -vE '.*blocks\.rs:[0-9]+:[[:space:]]*use crate::physics::Quantity;' \
+  | grep -vE '.*blocks\.rs:[0-9]+:[[:space:]]*use crate::physics::\{thermal_diffusivity, Prov\};' \
+  | grep -vE '^[^:]+:[0-9]+:.*physics::(thermal_diffusivity|sim_exchange_fraction)\(' || true)
+[ -n "$hits" ] && report "R1: read-only physics model referenced from STATE (ENGINE §4)" "$hits"
+
 # R2 — Time and chance are arguments, never queries: no wall clock, no
 # ambient RNG anywhere in the kernel. (Seeded streams live in noise.rs.)
 hits=$(grep -rnE 'Instant|SystemTime|std::time|thread_rng|rand::' $SRC 2>/dev/null || true)

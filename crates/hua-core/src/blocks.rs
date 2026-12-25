@@ -3,6 +3,8 @@
 // A block type is one row, never a module. Every behaviour (burning, flowing, falling,
 // melting, glowing) is a *property* read from this table, so a new block is a new row.
 
+use crate::physics::Quantity;
+
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
 pub const BLOCK_COUNT: usize = 27;
 
@@ -41,6 +43,28 @@ pub const KIND_SOLID: u8 = 0;
 pub const KIND_LIQUID: u8 = 1;
 pub const KIND_GAS: u8 = 2;
 pub const KIND_FIRE: u8 = 3;
+
+/// SI bulk properties and their provenance. These are data, not permission to
+/// call an assumed bulk approximation a measurement. The legacy heat fields
+/// below remain separate until the simulation is deliberately migrated.
+#[derive(Clone, Copy)]
+pub struct PhysicalMat {
+    pub density_kg_m3: Quantity,
+    pub specific_heat_j_kg_k: Quantity,
+    pub thermal_conductivity_w_m_k: Quantity,
+    pub emissivity: Quantity,
+}
+
+impl PhysicalMat {
+    pub const fn unknown() -> Self {
+        PhysicalMat {
+            density_kg_m3: Quantity::unknown("kg m^-3"),
+            specific_heat_j_kg_k: Quantity::unknown("J kg^-1 K^-1"),
+            thermal_conductivity_w_m_k: Quantity::unknown("W m^-1 K^-1"),
+            emissivity: Quantity::unknown("dimensionless"),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Mat {
@@ -88,6 +112,9 @@ pub struct Mat {
     pub gravity: bool,
     /// Can grow (plants).
     pub plant: bool,
+    /// SI bulk properties with provenance. Unknown is preferred to an invented
+    /// value; assumed bulk calibrations carry a basis and uncertainty.
+    pub physical: PhysicalMat,
 }
 
 const fn m(
@@ -137,64 +164,185 @@ const fn m(
         spread,
         gravity,
         plant,
+        physical: PhysicalMat::unknown(),
+    }
+}
+
+impl Mat {
+    const fn with_physical(mut self, physical: PhysicalMat) -> Mat {
+        self.physical = physical;
+        self
+    }
+}
+
+/// Declared bulk approximation with a 10% uncertainty on density, heat
+/// capacity and conductivity, and 0.05 on emissivity. The basis is part of the
+/// value; these sigmas are calibration bounds, not fitted measurement errors.
+const fn assumed_physical(
+    density: f64,
+    cp: f64,
+    conductivity: f64,
+    emissivity: f64,
+    basis: &'static str,
+) -> PhysicalMat {
+    PhysicalMat {
+        density_kg_m3: Quantity::assumed_static(
+            density,
+            "kg m^-3",
+            density * 0.1,
+            basis,
+        ),
+        specific_heat_j_kg_k: Quantity::assumed_static(
+            cp,
+            "J kg^-1 K^-1",
+            cp * 0.1,
+            basis,
+        ),
+        thermal_conductivity_w_m_k: Quantity::assumed_static(
+            conductivity,
+            "W m^-1 K^-1",
+            conductivity * 0.1,
+            basis,
+        ),
+        emissivity: Quantity::assumed_static(emissivity, "dimensionless", 0.05, basis),
+    }
+}
+
+/// Gases do not have a meaningful surface emissivity in this table. Keep that
+/// quantity unknown instead of assigning a convenient zero.
+const fn gas_physical(density: f64, cp: f64, conductivity: f64, basis: &'static str) -> PhysicalMat {
+    PhysicalMat {
+        density_kg_m3: Quantity::assumed_static(
+            density,
+            "kg m^-3",
+            density * 0.1,
+            basis,
+        ),
+        specific_heat_j_kg_k: Quantity::assumed_static(
+            cp,
+            "J kg^-1 K^-1",
+            cp * 0.1,
+            basis,
+        ),
+        thermal_conductivity_w_m_k: Quantity::assumed_static(
+            conductivity,
+            "W m^-1 K^-1",
+            conductivity * 0.1,
+            basis,
+        ),
+        emissivity: Quantity::unknown("dimensionless"),
+    }
+}
+
+/// Dry air at the ISA sea-level reference. Density is derived by the atmosphere
+/// model; the heat-capacity and conductivity values remain declared game
+/// approximations, and emissivity is unknown rather than zero.
+const fn air_physical() -> PhysicalMat {
+    PhysicalMat {
+        density_kg_m3: Quantity::derived_static(
+            1.225_000_018,
+            "kg m^-3",
+            0.0,
+            "isa-1976-sea-level-ideal-gas",
+        ),
+        specific_heat_j_kg_k: Quantity::assumed_static(
+            1005.0,
+            "J kg^-1 K^-1",
+            100.0,
+            "dry-air-sea-level-game-approximation",
+        ),
+        thermal_conductivity_w_m_k: Quantity::assumed_static(
+            0.026,
+            "W m^-1 K^-1",
+            0.005,
+            "dry-air-sea-level-game-approximation",
+        ),
+        emissivity: Quantity::unknown("dimensionless"),
     }
 }
 
 pub static MATS: [Mat; BLOCK_COUNT] = [
     // air
-    m(false, false, false, false, KIND_SOLID, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(false, false, false, false, KIND_SOLID, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(air_physical()),
     // stone — melts to lava at 1500 K
-    m(true, true, false, false, KIND_SOLID, 0, 0, 90, 60, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 90, 60, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(2700.0, 790.0, 2.5, 0.90, "granite-bulk-game-approximation")),
     // dirt
-    m(true, true, false, false, KIND_SOLID, 0, 0, 40, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 40, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1600.0, 800.0, 0.30, 0.90, "dry-soil-bulk-game-approximation")),
     // grass
-    m(true, true, false, false, KIND_SOLID, 0, 0, 45, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 45, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1500.0, 800.0, 0.30, 0.90, "dry-turf-bulk-game-approximation")),
     // sand — falls; held in great heat (1100 K, lava-class heat) it melts to glass
-    m(true, true, false, false, KIND_SOLID, 0, 0, 35, 30, 96, 1100, GLASS, 0, 0, 0, 0, 0, 0, 0, 0, true, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 35, 30, 96, 1100, GLASS, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
+        .with_physical(assumed_physical(1600.0, 830.0, 0.25, 0.90, "dry-quartz-bulk-game-approximation")),
     // water — boils 373 K to steam, freezes 270 K to ice; spreads 6, every tick
-    m(false, false, true, true, KIND_LIQUID, 0, 0, 0, 80, 255, 0, 0, 373, STEAM, 270, ICE, 0, 0, 1, 6, false, false),
+    m(false, false, true, true, KIND_LIQUID, 0, 0, 0, 80, 255, 0, 0, 373, STEAM, 270, ICE, 0, 0, 1, 6, false, false)
+        .with_physical(assumed_physical(1000.0, 4186.0, 0.60, 0.96, "water-20C-game-bulk-approximation")),
     // log — burns
-    m(true, true, false, false, KIND_SOLID, 90, 0, 60, 40, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 90, 0, 60, 40, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(500.0, 1700.0, 0.15, 0.90, "pine-bulk-game-approximation")),
     // leaves — burns
-    m(true, false, false, false, KIND_SOLID, 45, 0, 15, 20, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, false, false, false, KIND_SOLID, 45, 0, 15, 20, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "canopy-bulk-game-approximation")),
     // coal ore
-    m(true, true, false, false, KIND_SOLID, 0, 0, 110, 50, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 110, 50, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1400.0, 1000.0, 0.20, 0.85, "coal-ore-bulk-game-approximation")),
     // iron ore
-    m(true, true, false, false, KIND_SOLID, 0, 0, 130, 70, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 130, 70, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(3500.0, 600.0, 5.0, 0.85, "iron-ore-bulk-game-approximation")),
     // gold ore
-    m(true, true, false, false, KIND_SOLID, 0, 0, 140, 90, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 140, 90, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(4000.0, 500.0, 10.0, 0.85, "gold-ore-bulk-game-approximation")),
     // planks — burn
-    m(true, true, false, false, KIND_SOLID, 70, 0, 55, 35, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 70, 0, 55, 35, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(550.0, 1700.0, 0.15, 0.90, "pine-planks-game-approximation")),
     // cobble — melts to lava at 1500 K
-    m(true, true, false, false, KIND_SOLID, 0, 0, 100, 55, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 100, 55, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(2800.0, 800.0, 2.0, 0.90, "basalt-bulk-game-approximation")),
     // brick
-    m(true, true, false, false, KIND_SOLID, 0, 0, 110, 55, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 110, 55, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1800.0, 840.0, 0.70, 0.90, "fired-clay-game-approximation")),
     // glass — never melts (melt 0: the row, not a special case)
-    m(true, false, true, false, KIND_SOLID, 0, 0, 20, 10, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, false, true, false, KIND_SOLID, 0, 0, 20, 10, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(2500.0, 840.0, 1.0, 0.84, "soda-lime-glass-game-approximation")),
     // ice — melts 274 K to water
-    m(true, false, true, false, KIND_SOLID, 0, 0, 30, 60, 128, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, false, true, false, KIND_SOLID, 0, 0, 30, 60, 128, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(917.0, 2100.0, 2.2, 0.97, "ice-game-bulk-approximation")),
     // lava — a heat source at 1300 K; sets to stone at 1150 K; flows every 3rd tick, falls only
-    m(false, false, true, true, KIND_LIQUID, 0, 15, 0, 70, 160, 0, 0, 0, 0, 1150, STONE, 1300, 1300, 3, 0, false, false),
+    m(false, false, true, true, KIND_LIQUID, 0, 15, 0, 70, 160, 0, 0, 0, 0, 1150, STONE, 1300, 1300, 3, 0, false, false)
+        .with_physical(assumed_physical(2600.0, 1000.0, 1.5, 0.90, "molten-basalt-game-approximation")),
     // fire — a heat source at 900 K (a flame heats nothing hotter than itself)
-    m(false, false, true, false, KIND_FIRE, 0, 12, 0, 20, 16, 0, 0, 0, 0, 0, 0, 900, 900, 0, 0, false, false),
+    m(false, false, true, false, KIND_FIRE, 0, 12, 0, 20, 16, 0, 0, 0, 0, 0, 0, 900, 900, 0, 0, false, false)
+        .with_physical(gas_physical(0.5, 1000.0, 0.05, "flame-gas-game-approximation")),
     // steam — spawns at 400 K (above the condense point, so it lives a while); condenses 368 K
-    m(false, false, true, false, KIND_GAS, 0, 0, 0, 0, 32, 0, 0, 0, 0, 368, WATER, 0, 400, 0, 0, false, false),
+    m(false, false, true, false, KIND_GAS, 0, 0, 0, 0, 32, 0, 0, 0, 0, 368, WATER, 0, 400, 0, 0, false, false)
+        .with_physical(gas_physical(0.60, 2080.0, 0.025, "steam-100C-game-approximation")),
     // gravel — falls
-    m(true, true, false, false, KIND_SOLID, 0, 0, 50, 45, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 50, 45, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
+        .with_physical(assumed_physical(1700.0, 800.0, 0.30, 0.90, "dry-gravel-bulk-game-approximation")),
     // bedrock
-    m(true, true, false, false, KIND_SOLID, 0, 0, 255, 10, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 255, 10, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(2800.0, 800.0, 2.5, 0.90, "bedrock-stone-game-approximation")),
     // tall grass — grows, burns
-    m(false, false, false, false, KIND_SOLID, 30, 0, 5, 10, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true),
+    m(false, false, false, false, KIND_SOLID, 30, 0, 5, 10, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true)
+        .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "plant-canopy-game-approximation")),
     // seed — grows
-    m(false, false, false, false, KIND_SOLID, 20, 0, 5, 10, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true),
+    m(false, false, false, false, KIND_SOLID, 20, 0, 5, 10, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true)
+        .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "plant-canopy-game-approximation")),
     // plant stage 1
-    m(false, false, false, false, KIND_SOLID, 40, 0, 5, 10, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true),
+    m(false, false, false, false, KIND_SOLID, 40, 0, 5, 10, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true)
+        .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "plant-canopy-game-approximation")),
     // plant stage 2
-    m(false, false, false, false, KIND_SOLID, 50, 0, 5, 10, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true),
+    m(false, false, false, false, KIND_SOLID, 50, 0, 5, 10, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true)
+        .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "plant-canopy-game-approximation")),
     // ash — falls
-    m(true, true, false, false, KIND_SOLID, 0, 0, 20, 20, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 20, 20, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
+        .with_physical(assumed_physical(800.0, 800.0, 0.10, 0.90, "burnt-soil-game-approximation")),
     // snow — melts 274 K to water
-    m(true, true, false, false, KIND_SOLID, 0, 0, 25, 25, 96, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false),
+    m(true, true, false, false, KIND_SOLID, 0, 0, 25, 25, 96, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(250.0, 2100.0, 0.25, 0.97, "settled-snow-game-approximation")),
 ];
 
 #[inline]
@@ -222,4 +370,78 @@ pub fn is_natural(id: u16) -> bool {
 #[inline]
 pub fn light_transmits(id: u16) -> bool {
     !MATS[id as usize].opaque
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physics::{thermal_diffusivity, Prov};
+
+    #[test]
+    fn every_row_has_explicit_si_provenance() {
+        for (id, row) in MATS.iter().enumerate() {
+            let quantities = [
+                row.physical.density_kg_m3,
+                row.physical.specific_heat_j_kg_k,
+                row.physical.thermal_conductivity_w_m_k,
+                row.physical.emissivity,
+            ];
+            assert!(row.physical.density_kg_m3.value() > 0.0, "row {id} density range");
+            assert!(row.physical.specific_heat_j_kg_k.value() > 0.0, "row {id} cp range");
+            assert!(row.physical.thermal_conductivity_w_m_k.value() >= 0.0, "row {id} k range");
+            let emissivity = row.physical.emissivity;
+            assert!(
+                matches!(emissivity.prov(), Prov::Unknown)
+                    || (emissivity.value() >= 0.0 && emissivity.value() <= 1.0),
+                "row {id} emissivity range"
+            );
+            for quantity in quantities {
+                assert!(!quantity.unit().is_empty(), "row {id} has no unit");
+                if matches!(quantity.prov(), Prov::Unknown) {
+                    assert!(quantity.value().is_nan(), "row {id} unknown is not NaN");
+                    assert!(quantity.sigma().is_infinite());
+                } else {
+                    assert!(quantity.value().is_finite(), "row {id} has a non-finite value");
+                    assert!(quantity.sigma().is_finite(), "row {id} has invalid sigma");
+                }
+            }
+            // A missing row must not silently become a zero-valued material.
+            assert!(!matches!(row.physical.density_kg_m3.prov(), Prov::Unknown), "row {id} density");
+            assert!(!matches!(row.physical.specific_heat_j_kg_k.prov(), Prov::Unknown), "row {id} cp");
+            assert!(!matches!(row.physical.thermal_conductivity_w_m_k.prov(), Prov::Unknown), "row {id} k");
+        }
+    }
+
+    #[test]
+    fn current_bulk_approximations_are_not_called_measured() {
+        let water = &MATS[WATER as usize].physical;
+        assert!(matches!(water.density_kg_m3.prov(), Prov::Assumed { .. }));
+        assert!(matches!(water.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
+        assert!(matches!(water.thermal_conductivity_w_m_k.prov(), Prov::Assumed { .. }));
+        assert!(matches!(MATS[AIR as usize].physical.emissivity.prov(), Prov::Unknown));
+        assert!(matches!(MATS[FIRE as usize].physical.emissivity.prov(), Prov::Unknown));
+        assert!(matches!(MATS[STEAM as usize].physical.emissivity.prov(), Prov::Unknown));
+    }
+
+    #[test]
+    fn legacy_heat_calibration_is_unchanged() {
+        assert_eq!(MATS[WATER as usize].conductivity, 80);
+        assert_eq!(MATS[WATER as usize].heat_capacity, 255);
+        assert_eq!(MATS[STONE as usize].conductivity, 60);
+        assert_eq!(MATS[STONE as usize].heat_capacity, 128);
+    }
+
+    #[test]
+    fn conductivity_ordering_is_physical_for_the_declared_bulk_values() {
+        let k = |id| MATS[id as usize].physical.thermal_conductivity_w_m_k.value();
+        assert!(k(IRON) > k(STONE));
+        assert!(k(STONE) > k(LOG));
+        assert!(k(LOG) > k(AIR));
+        let water_alpha = thermal_diffusivity(
+            MATS[WATER as usize].physical.thermal_conductivity_w_m_k.value(),
+            MATS[WATER as usize].physical.density_kg_m3.value(),
+            MATS[WATER as usize].physical.specific_heat_j_kg_k.value(),
+        );
+        assert!(water_alpha > 0.0 && water_alpha.is_finite());
+    }
 }

@@ -231,9 +231,11 @@ Generative power and potato performance outrank feature accumulation.
   toward Q2 only after two consecutive ~60 fps checks, so a strong phone still gets
   quality, and a potato stays smooth instead of starting in a hole.
 - Identity in-game: `L` (or the LAWS touch button) opens “the laws so far” — the kernel’s
-  actual constants (293 K ambient, freeze/melt/boil/condense thresholds, 1500 K stone
-  melt, 520 K ignition, plant light ≥ 8) presented as discoverable laws. Watch item: if
-  Q5 still lags on the target Android device, greedy meshing is next.
+  then-current constants (293 K ambient, freeze/melt/boil/condense thresholds, 1500 K stone
+  melt, 520 K ignition, plant light ≥ 8) presented as discoverable laws. The later realism
+  audit records these as discretised/game calibrations, not measured physics; see
+  [`ENGINE.md`](ENGINE.md) §7. Watch item: if Q5 still lags on the target Android device,
+  greedy meshing is next.
 
 ### 2026-12-22 (Android 8 at ~30 fps: second performance pass)
 

@@ -6,7 +6,7 @@
 //   0 vp[16]        16 inverse vp[16]   32 eye[3]   35 camera right[3]  38 up[3]
 //   41 night        42 sun dir[3]       45 sun colour, sky and ground ambient,
 //   zenith, middle, horizon, air, mist (3 each, to 69)
-//   69 sun tan, sunrise/sunset side     71 pixel size at unit depth
+//   69 sun tan, azimuth sector (0..4)  71 pixel size at unit depth
 //   72 point sprite scale               73 chunks n, land runs l, tree runs t
 //   76 n × [slot, surface indices, solid indices, blend indices, tufts, width]
 //      (nearest first; a solid's cut-outs follow its surfaces)
@@ -208,7 +208,7 @@ impl View {
         let planes = frustum(&vp);
 
         let hour = sky::hour(tod);
-        let s = hour.sun_dir;
+        let s = if hour.sun_elevation_deg >= 0.0 { hour.sun_dir } else { hour.light_dir };
         let mut f = std::mem::take(&mut self.frame);
         f.clear();
         let mut put = |v: &[f64]| f.extend(v.iter().map(|&x| (x as f32).to_bits()));
@@ -223,9 +223,19 @@ impl View {
         for c in [k.sun_color, k.amb_sky, k.amb_ground, k.zenith, k.middle, k.horizon, k.air, k.mist] {
             put(&c);
         }
-        // Which of the two baked horizons faces the light, blended around noon.
-        let side = (s[0] * 2.5 + 0.5).clamp(0.0, 1.0);
-        put(&[s[1] / s[0].hypot(s[2]).max(1e-3), side]);
+        // The baked profile is north/east/south/west. Select its interpolated
+        // sector from the actual light azimuth; x remains the elevation tangent.
+        let horizontal = s[0].hypot(s[2]).max(1e-6);
+        let mut azimuth = if hour.sun_elevation_deg >= 0.0 {
+            hour.sun_azimuth_deg.to_radians()
+        } else {
+            s[0].atan2(-s[2])
+        };
+        if azimuth < 0.0 {
+            azimuth += PI * 2.0;
+        }
+        let sector = (azimuth / (PI / 2.0)).clamp(0.0, 3.999_999);
+        put(&[s[1] / horizontal, sector]);
         let tan = (FOV / 2.0).tan();
         put(&[2.0 * tan / height, height / (2.0 * tan)]);
         let counts = f.len();

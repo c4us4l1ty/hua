@@ -23,11 +23,12 @@
 //   8 i8 nx, 9 i8 ny, 10 i8 nz    unit normal × 127
 //  11 u8 material id
 //  12 u8 skylight, 13 u8 ambient occlusion, 14 u8 fire/lava glow, 15 u8 alpha
-//  16 u8 horizon towards sunrise, 17 u8 towards sunset (see shade.rs), 18 u16 0
+//  16 u8 packed N/E horizons, 17 u8 packed S/W horizons (see shade.rs), 18 u16 0
 //
 // Tuft (12 B):
 //   0 i16 x, y, z  root, 1/1024 block
-//   6 u8 variant, skylight, glow, horizon sunrise, horizon sunset, kind
+//   6 u8 variant, 7 u8 skylight, 8 u8 glow,
+//   9 u8 packed N/E horizons, 10 u8 packed S/W horizons, 11 u8 kind
 
 use crate::blocks::*;
 use crate::noise::{hash3, mix64};

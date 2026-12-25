@@ -3,13 +3,18 @@
 // unstick), a voxel raycast (Amanatides–Woo), digging and placing.
 
 use crate::blocks::*;
+use crate::physics::STANDARD_GRAVITY;
 use crate::world::{World, CHUNK};
 
 const HALF: f64 = 0.3;
 const HEIGHT: f64 = 1.8;
 pub const EYE: f64 = 1.62;
-const GRAVITY: f64 = 26.0;
-const JUMP: f64 = 8.6;
+/// One block is one metre and the player step's `dt` is seconds. Gravity is
+/// the SI conventional value, not the old 26 m/s² game calibration.
+const GRAVITY: f64 = STANDARD_GRAVITY;
+/// Declared playable jump height; the launch speed is derived from g below.
+const JUMP_HEIGHT_M: f64 = 1.25;
+/// Horizontal and flight speeds remain explicitly game calibrations.
 const WALK: f64 = 5.2;
 const SPRINT: f64 = 8.0;
 const FLY_SPEED: f64 = 11.0;
@@ -208,7 +213,10 @@ impl Player {
             } else {
                 self.vel[1] = (self.vel[1] - GRAVITY * dt).max(-42.0);
                 if jumping && self.on_ground {
-                    self.vel[1] = JUMP;
+                    // v = sqrt(2 g h): the jump is a consequence of standard
+                    // gravity and the declared height, not a second arbitrary
+                    // acceleration constant.
+                    self.vel[1] = (2.0 * GRAVITY * JUMP_HEIGHT_M).sqrt();
                 }
             }
         }

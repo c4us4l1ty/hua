@@ -18,7 +18,7 @@ The world takes that look. The words stay Hua's own: brush characters for matter
 
 | Rule | What it means | Where |
 | --- | --- | --- |
-| **One low sun** | It never climbs above 36°, so shadows are long all day. Ridges and trees cast them from horizons baked into each mesh. | `sky.rs`, `shade.rs` |
+| **One low sun** | The reference composition uses a low sun and long shadows. That is a **look**, not a physical law: the kernel's sun must use real solar geometry and irradiance, while the two baked horizon directions remain a disclosed presentation approximation until replaced. | `sky.rs`, `shade.rs` |
 | **Air turns distance blue** | Haze starts 18 blocks out and thickens over about 100. Past 260 it greys, so near ridges read blue and the range slate. Mist pools low down. | `AIR` in `shaders.ts` |
 | **Warm light, cool shade** | Sky light is blue, the sun gold. Boughs facing the sun turn yellow-green and glow when you look towards it. | `TERRAIN_VS` |
 | **Spruce** | Needle boughs as cards that face the camera; the great spruce in tiers, with weathered grey limbs. | `mesh.rs`, `paint.rs` |
@@ -32,9 +32,11 @@ The world takes that look. The words stay Hua's own: brush characters for matter
 
 ## 2. Light
 
-Sun, sky light and ambient occlusion are settled per vertex; fire and molten stone glow. The sky,
-air and sun colours are keyed for day, dusk and night (`main.ts`). By night the light is a cold
-moon on the same path.
+Sun, sky light and ambient occlusion are settled per vertex; fire and molten stone glow. The current
+sky, air and sun colours are keyed for day, dusk and night, and the night moon follows the old art
+path. These are presentation choices, not physical readings. The realism upgrade must derive the
+sun's direction, irradiance and effective-temperature colour from kernel constants, and label any
+exposure or atmospheric approximation separately from the physical state.
 
 ## 3. The first view
 

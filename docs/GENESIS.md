@@ -8,8 +8,10 @@ emerges?"* This document says **what is allowed to be authored at all**. No code
 > **The world is about a table of material properties, one rule set, one initial condition (a
 > seed), and everything else is emergence.**
 
-Every number in the game that is not in that kit must be either **measured** (from the real world,
-with a source) or **computed** (from the rules). Otherwise it is a lie we wrote ourselves.
+Every number in the game that is not in that kit must be **measured** (with a source and
+uncertainty), **computed** by a named rule, or explicitly labelled **Assumed** or **Unknown**.
+A declared assumption is not a measurement; hiding one behind a physical unit is a lie we wrote
+ourselves.
 
 ## 1. The ontology (six primitives, as computational systems)
 
@@ -26,31 +28,50 @@ From the brief, made concrete:
 
 ## 2. The material table (the authored budget)
 
-A block type is **one row**, never a module. The slice's table (initial values are placeholders to
-be tuned, each with a unit):
+A block type is **one row**, never a module. Physical properties are not free-for-tuning artwork:
+each must be measured, derived by a named model, or explicitly labelled `Assumed` with its basis and
+uncertainty; an unknown value stays `Unknown`. The current table's 0..255 heat fields are game-scale
+calibrations, **not measurements**. The SI fields in `Mat::physical` now drive the heat solver's
+energy-conserving face exchange through `α = k / (ρ·cp)` and `rho*cp` capacity. A zero legacy
+conductivity on a gas row selects the explicitly declared game-scale gas multiplier; it does not
+erase the physical SI reading.
 
-Fields as built in `crates/hua-core/src/blocks.rs` (reconciled 2026-12-24, D19 — the
-earlier sketch promised `density`/`specific_heat` fields that never existed; what
-exists is below, and policy R7 keeps every field read):
+Gameplay and physical fields as built in `crates/hua-core/src/blocks.rs` (policy R7 keeps every
+`Mat` field read):
 
 | Field | Meaning | Example (water) |
 | --- | --- | --- |
-| `id` | u16 index | 5 |
 | `kind` | SOLID / LIQUID / GAS / FIRE — which sim processor runs | LIQUID |
 | `solid` / `opaque` / `blend` / `liquid` | blocks movement / culls faces + blocks light / transparent pass / mesh + swimming | false / false / true / true |
 | `flammable` | 0..255 fuel value | 0 |
 | `hardness` | 0 instant … 255 unbreakable | 0 |
-| `conductivity` / `heat_capacity` | 0..255 heat spread / thermal mass (128 = the reference exchange) | 80 / 255 |
+| `conductivity` / `heat_capacity` | legacy 0..255 gameplay calibrations; zero conductivity selects the declared gas approximation | 80 / 255 |
 | `melt`→`melt_to`, `boil`→`boil_to` | K threshold + target id at/above it; 0 = never | — / 373→steam |
 | `freeze`→`freeze_to` | K threshold + target id at/below it (freeze/condense/set); hysteresis lives in these rows | 270→ice |
 | `emissive` | 0..15 light level | 0 |
 | `source_k` / `spawn_k` | temperature held while existing / temperature at creation; 0 = none / ambient | 0 / 0 |
 | `flow_period` / `spread` | liquids: ticks between flow steps / sideways range in cells | 1 / 6 |
 | `gravity` / `plant` | falls / grows | false / false |
-| `colour` | pigment, owned by the client (`web/src/matter.ts`) | #1f3c50 |
+| `physical` | four SI `Quantity` fields: density, specific heat, conductivity and emissivity | see below |
+
+Pigment and display names are owned by the client (`web/src/matter.ts`), not by the kernel's `Mat`.
+
+The physical fields are one row per material, not a second hidden table:
+
+| SI field under `physical` | Unit | Current provenance |
+| --- | --- | --- |
+| `density_kg_m3` | kg m⁻³ | bulk values are `Assumed`; air density is `Derived` from ISA |
+| `specific_heat_j_kg_k` | J kg⁻¹ K⁻¹ | `Assumed` bulk calibration with a declared basis |
+| `thermal_conductivity_w_m_k` | W m⁻¹ K⁻¹ | `Assumed` bulk calibration with a declared basis |
+| `emissivity` | dimensionless 0..1 | `Assumed` for surfaces; `Unknown` for air, fire and steam |
+
+The current bulk uncertainties are declared calibration bounds (10% for density/cp/conductivity and
+0.05 for emissivity), not fitted measurement errors. `hua_material_physics_rows` exposes value,
+sigma and provenance code; the original 24-i32 gameplay row is unchanged.
 
 The **authored budget** is roughly 20–40 block rows and a rule set of similar size. Everything the
-player can see, mine, burn, flood or grow is a *consequence* of that table.
+player can see, mine, burn, flood or grow is a *consequence* of that table; game-only fields such as
+hardness and fuel remain explicitly `Assumed`, not measurements.
 
 ## 3. The rule set (the mechanisms)
 
@@ -61,7 +82,7 @@ Each rule is a function of a block and its 6 (or 26) neighbours.
 | --- | --- | --- |
 | **Gravity** | Solid granular block with air/liquid below | Falls one cell per tick. |
 | **Liquid flow** | Liquid with space below, then beside | Flows down, then spreads (limited cells/tick). |
-| **Heat diffusion** | Temperature difference between neighbours | Heat flows proportional to conductivity. |
+| **Heat diffusion** | Temperature difference between neighbours | SI energy-conserving face exchange with `rho*cp` capacity, harmonic conductance and a stability limit; fractional residuals accumulate small exchanges. |
 | **Phase change** | Block temperature crosses melt/boil point | Water↔ice↔steam; stone↔lava. |
 | **Combustion** | Flammable block at temperature ≥ ignition, adjacent to fire | Ignites; burns to air/ash; emits heat + light. |
 | **Fire spread** | Fire adjacent to flammable | Propagates with probability ∝ fuel. |
@@ -78,10 +99,12 @@ grow. An outcome that fails to emerge is a bug in the kit, not a missing asset.
 - **Scripted events.** No "a tree grows here because we placed it". The composed first view
   ([`DECISIONS.md`](DECISIONS.md) D15) is terrain laid down by worldgen, not an event.
 - **Decorative blocks.** Every block has properties and participates (Law 9).
-- **Full scientific realism.** Chemistry is an abstraction that preserves the *relationships* that
-  matter to gameplay, not the Schrödinger equation.
+- **Unlabelled realism.** A number is not real merely because it is called a physical constant.
+  The current cellular-automaton heat, phase and growth rules are discretised game models; their
+  approximations and omitted processes must be named in [`ENGINE.md`](ENGINE.md), not disguised as
+  exact chemistry or biology.
 - **Simulating everything.** Distant/inactive chunks are not simulated; only the active bubble is
-  (see [`PERFORMANCE.md`](PERFORMANCE.md)).
+  (see [`PERFORMANCE.md`](PERFORMANCE.md)). Realism does not waive the performance constraint.
 
 ## 5. The mechanism ladder (how complexity develops)
 

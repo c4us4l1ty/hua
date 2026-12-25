@@ -10,9 +10,34 @@ use crate::noise::hash01;
 use crate::world::{neighbors6, World, AMBIENT_K};
 
 const IGNITION_K: i16 = 520;
-/// Exchanges smaller than this are let be, which bounds how far warmth creeps.
-const FLOOR: f32 = 0.5;
+/// Ignore only numerical noise; fractional residuals preserve real small fluxes.
+const FLOOR: f64 = 1.0e-9;
+/// Cells inside this ambient band need not drive the warm worklist. Their
+/// fractional heat is still retained and can be accumulated by later exchanges.
+const HOT_BAND_K: i32 = 2;
 const MAX_QUEUE: usize = 200_000;
+
+/// One voxel is one metre on a side. The tick duration and the visible-heat
+/// multiplier are declared game calibrations, not measurements of a real voxel
+/// or of a wall-clock second.
+const HEAT_BLOCK_M: f64 = 1.0;
+const HEAT_TICK_S: f64 = 1.0 / 12.0;
+/// Sum of the explicit face coefficients at one cell must not exceed this.
+const HEAT_STABILITY_LIMIT: f64 = 0.5;
+/// Game-scale conduction multiplier for rows whose legacy conductivity is zero
+/// (air and steam). Their SI readings remain available; this is a declared
+/// voxel-game approximation, not a measured gas conductivity.
+const GAS_HEAT_CONDUCTIVITY_SCALE: f64 = 0.0004;
+
+/// Temperature and the two SI quantities needed by the finite-volume face law.
+/// `capacity` is rho*cp (J m^-3 K^-1); `conductance` is
+/// k*HEAT_TIME_SCALE*dt/dx^2.
+#[derive(Clone, Copy)]
+struct Thermal {
+    temp: f64,
+    capacity: f64,
+    conductance: f64,
+}
 const MAX_EVENTS: usize = 256;
 /// How near (in blocks) a change must be to count as witnessed.
 const WITNESS: i32 = 24;
@@ -111,6 +136,7 @@ impl World {
         if let Some(c) = self.chunk_mut(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)) {
             let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
             c.temp[i] = t;
+            c.temp_residual[i] = 0.0;
         }
     }
 
@@ -123,15 +149,8 @@ impl World {
         }
     }
 
-    /// `set_temp` for a cell already on the warm list.
-    fn rewarm(&mut self, (x, y, z): (i32, i32, i32), t: i16) {
-        if !self.write_temp(x, y, z, t) {
-            self.hot.remove(&(x, y, z));
-        }
-    }
-
-    /// Store a temperature; returns whether it is far enough from the air's to
-    /// keep the cell on the warm list.
+    /// Store an integer temperature from a law or the public ABI. An
+    /// unresident cell is untouched and cannot become a phantom heat source.
     fn write_temp(&mut self, x: i32, y: i32, z: i32, t: i16) -> bool {
         let t = t.clamp(0, 3000);
         if y < 0 || y >= crate::world::WORLD_H {
@@ -143,13 +162,50 @@ impl World {
         let lx = x.rem_euclid(crate::world::CHUNK) as usize;
         let ly = y.rem_euclid(crate::world::CHUNK) as usize;
         let lz = z.rem_euclid(crate::world::CHUNK) as usize;
-        if let Some(c) = self.chunk_mut(cx, cy, cz) {
-            let i = crate::world::lidx(lx, ly, lz);
-            if (c.temp[i] as i32 - t as i32).abs() >= 2 {
-                c.temp[i] = t;
-            }
+        let Some(c) = self.chunk_mut(cx, cy, cz) else { return false; };
+        let i = crate::world::lidx(lx, ly, lz);
+        c.temp[i] = t;
+        c.temp_residual[i] = 0.0;
+        (t as i32 - AMBIENT_K as i32).abs() > HOT_BAND_K
+    }
+
+    /// Store the solver's exact temperature while exposing the same rounded
+    /// integer kelvin as the rest of the game. The residual is what lets a
+    /// high-capacity cell accumulate several sub-kelvin exchanges.
+    fn store_heat(&mut self, at: (i32, i32, i32), exact: f64) {
+        let (x, y, z) = at;
+        if y < 0 || y >= crate::world::WORLD_H || !exact.is_finite() {
+            self.hot.remove(&at);
+            return;
         }
-        (t as i32 - AMBIENT_K as i32).abs() > 2
+        let exact = exact.clamp(0.0, 3000.0);
+        let rounded = exact.round().clamp(0.0, 3000.0) as i16;
+        let cx = x.div_euclid(crate::world::CHUNK);
+        let cy = y.div_euclid(crate::world::CHUNK);
+        let cz = z.div_euclid(crate::world::CHUNK);
+        let lx = x.rem_euclid(crate::world::CHUNK) as usize;
+        let ly = y.rem_euclid(crate::world::CHUNK) as usize;
+        let lz = z.rem_euclid(crate::world::CHUNK) as usize;
+        let Some(c) = self.chunk_mut(cx, cy, cz) else {
+            self.hot.remove(&at);
+            return;
+        };
+        let i = crate::world::lidx(lx, ly, lz);
+        let previous = c.temp[i];
+        if (previous as i32 - rounded as i32).abs() >= 2 {
+            c.temp[i] = rounded;
+            c.temp_residual[i] = exact - rounded as f64;
+        } else {
+            // Keep the fractional part without making a one-kelvin public
+            // write; the next exchange can accumulate across that boundary.
+            c.temp_residual[i] = exact - previous as f64;
+        }
+        let committed = c.temp[i];
+        if (committed as i32 - AMBIENT_K as i32).abs() > HOT_BAND_K {
+            self.hot.insert(at);
+        } else {
+            self.hot.remove(&at);
+        }
     }
 
     #[inline]
@@ -415,76 +471,142 @@ impl World {
     }
 
     // ------------------------------------------------------------ heat
-    /// A cell's temperature, conductivity and heat capacity, looked up once.
+    /// Keeping the public state as integer kelvin is deliberate: HUA3 does not
+    /// serialise temperature, so this migration does not pretend to add
+    /// thermal-state continuity to old saves.
     #[inline]
-    fn thermal(&self, (x, y, z): (i32, i32, i32)) -> (f32, f32, f32) {
+    fn thermal(&self, (x, y, z): (i32, i32, i32)) -> Option<Thermal> {
         use crate::world::{lidx, CHUNK};
         let cell = self.chunk(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)).map(|c| {
             let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
-            (c.temp[i], c.blocks[i])
+            (c.temp[i] as f64 + c.temp_residual[i], c.blocks[i])
         });
-        let (t, id) = cell.unwrap_or((AMBIENT_K, if y < 0 { BEDROCK } else { AIR }));
-        let m = &MATS[id as usize];
-        (t as f32, m.conductivity as f32, m.heat_capacity.max(1) as f32)
+        let (temp, id) = cell.unwrap_or((AMBIENT_K as f64, if y < 0 { BEDROCK } else { AIR }));
+        let p = &MATS[id as usize].physical;
+        let rho = p.density_kg_m3.value();
+        let cp = p.specific_heat_j_kg_k.value();
+        // Nonzero legacy rows use their SI conductivity directly. The zero
+        // legacy gas rows use a declared small game-scale multiplier so heated
+        // gas can still cool into matter without a runaway gas-only front.
+        let gas_scale = if MATS[id as usize].conductivity == 0 {
+            GAS_HEAT_CONDUCTIVITY_SCALE
+        } else {
+            1.0
+        };
+        let k = p.thermal_conductivity_w_m_k.value() * gas_scale;
+        if !temp.is_finite() || !rho.is_finite() || !cp.is_finite() || !k.is_finite()
+            || rho <= 0.0 || cp <= 0.0 || k < 0.0
+        {
+            // Unknown or invalid provenance refuses an exchange; it is not
+            // silently replaced by a convenient zero.
+            return None;
+        }
+        let capacity = rho * cp;
+        let fraction = crate::physics::sim_exchange_fraction(k, rho, cp, HEAT_TICK_S, HEAT_BLOCK_M);
+        let conductance = fraction * capacity;
+        if !capacity.is_finite() || !conductance.is_finite() || capacity <= 0.0 || conductance < 0.0 {
+            return None;
+        }
+        Some(Thermal { temp, capacity, conductance })
+    }
+
+    /// Harmonic face conductance for two half-voxels in series. If either
+    /// material has no known conductivity, the face is refused.
+    #[inline]
+    fn face_conductance(a: f64, b: f64) -> Option<f64> {
+        if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 || a + b <= 0.0 {
+            return None;
+        }
+        let face = 2.0 * a * b / (a + b);
+        face.is_finite().then_some(face)
+    }
+
+    /// One stable, energy-conserving face exchange. The returned values are
+    /// temperature changes; multiplying each by its cell's rho*cp gives equal
+    /// and opposite energy before the integer-kelvin store rounds it.
+    fn exchange(a: Thermal, b: Thermal, load_a: f64, load_b: f64) -> Option<(f64, f64)> {
+        let mut face = Self::face_conductance(a.conductance, b.conductance)?;
+        let endpoint_load = load_a.max(load_b);
+        if endpoint_load > HEAT_STABILITY_LIMIT {
+            face *= HEAT_STABILITY_LIMIT / endpoint_load;
+        }
+        let q = face * (a.temp - b.temp);
+        Some((-q / a.capacity, q / b.capacity))
     }
 
     fn step_heat(&mut self) {
-        // Neighbouring cells exchange heat, each pair once, and each cell then
-        // takes the sum of its exchanges, so no direction is favoured.
-        let cells: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect(); // sorted
-        let mut gain = vec![0.0f32; cells.len()];
-        let mut beyond = Vec::new(); // what reaches cells not yet warm
-        // The neighbours on any one side come up in the same order as the cells,
-        // so each side needs only a cursor to tell which of them are warm.
-        let mut cursor = [0; 6];
-        for (i, &at) in cells.iter().enumerate() {
-            let (t, c, cap) = self.thermal(at);
-            for (n, next) in neighbors6(at.0, at.1, at.2).into_iter().zip(&mut cursor) {
-                while cells.get(*next).is_some_and(|&warm| warm < n) {
-                    *next += 1;
-                }
-                let j = (cells.get(*next) == Some(&n)).then_some(*next);
-                // a pair of warm cells is settled once, by the lesser of the two
-                if j.is_some() && n < at {
+        // Build the sorted hot set plus its immediate neighbours. A pair is
+        // processed only from its lesser coordinate, exactly once. Vecs and
+        // binary search retain deterministic order without hash iteration.
+        let hot: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect();
+        let mut active = hot.clone();
+        for &at in &hot {
+            active.extend(neighbors6(at.0, at.1, at.2));
+        }
+        active.sort_unstable();
+        active.dedup();
+        // An unresident chunk is not an ambient heat sink: its temperature is
+        // unknown, and a refused write must not drain a resident neighbour.
+        active.retain(|&(x, y, z)| self.resident(x, y, z));
+        let thermal: Vec<Option<Thermal>> = active.iter().map(|&at| self.thermal(at)).collect();
+        let is_hot: Vec<bool> = active.iter().map(|&at| self.hot.contains(&at)).collect();
+
+        // First find each cell's unscaled explicit load. Only pairs with a hot
+        // endpoint are simulated, so a cold cell's load includes just its hot
+        // neighbours. Every required thermal row is already in `active`; no
+        // repeated chunk/material lookups are needed here.
+        let mut load = vec![0.0f64; active.len()];
+        for (i, &at) in active.iter().enumerate() {
+            let Some(a) = thermal[i] else { continue };
+            for n in neighbors6(at.0, at.1, at.2) {
+                let Ok(j) = active.binary_search(&n) else { continue };
+                if !is_hot[i] && !is_hot[j] {
                     continue;
                 }
-                let (nt, nc, ncap) = self.thermal(n);
-                // Exchange energy, not temperature (D19): each side's temperature
-                // moves by energy/heat_capacity, so heavy matter (water, 255)
-                // warms slowly and light matter (air, 16) quickly. The exchange
-                // is at most a seventh of the temperature difference on either
-                // side, so six neighbours cannot overshoot. 128 is the reference
-                // capacity the conductivity rate was tuned against.
-                let dt = t - nt;
-                let k = ((c + nc) / 2.0 / 255.0 * 0.6).min(1.0 / 7.0);
-                let emax = dt.abs() / 7.0 * cap.min(ncap);
-                let e = (dt * k * 128.0).abs().min(emax) * dt.signum();
-                let (da, db) = (e / cap, e / ncap);
+                let Some(b) = thermal[j] else { continue };
+                if let Some(face) = Self::face_conductance(a.conductance, b.conductance) {
+                    load[i] += face / a.capacity;
+                }
+            }
+        }
+
+        let mut gain = vec![0.0f64; active.len()];
+        for (i, &at) in active.iter().enumerate() {
+            for n in neighbors6(at.0, at.1, at.2) {
+                // Every active pair has at least one hot endpoint. The lexical
+                // test settles it once, irrespective of which endpoint is hot.
+                if at >= n {
+                    continue;
+                }
+                let Ok(j) = active.binary_search(&n) else { continue };
+                if !is_hot[i] && !is_hot[j] {
+                    continue;
+                }
+                let (Some(a), Some(b)) = (thermal[i], thermal[j]) else { continue };
+                // q is energy per scaled tick. Equal and opposite q gives
+                // rho*cp*DeltaT conservation before integer-K quantisation.
+                let Some((da, db)) = Self::exchange(a, b, load[i], load[j]) else { continue };
                 if da.abs() < FLOOR && db.abs() < FLOOR {
                     continue;
                 }
-                gain[i] -= da;
-                match j {
-                    Some(j) => gain[j] += db,
-                    None => beyond.push((n, db)),
-                }
+                gain[i] += da;
+                gain[j] += db;
             }
         }
-        for (&at, &gain) in cells.iter().zip(&gain) {
-            if gain != 0.0 {
-                self.rewarm(at, (self.thermal(at).0 + gain).round() as i16);
+
+        for (i, &at) in active.iter().enumerate() {
+            if gain[i] == 0.0 {
+                continue;
             }
+            let Some(a) = thermal[i] else { continue; };
+            let next = (a.temp + gain[i]).clamp(0.0, 3000.0);
+            self.store_heat(at, next);
         }
-        beyond.sort_unstable_by_key(|b| b.0);
-        for group in beyond.chunk_by(|a, b| a.0 == b.0) {
-            let (x, y, z) = group[0].0;
-            let t = group.iter().fold(self.thermal((x, y, z)).0, |t, b| t + b.1);
-            self.set_temp(x, y, z, t.round() as i16);
-        }
+
         let all: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect();
         for (x, y, z) in all {
             let t = self.get_temp(x, y, z);
-            if (t as i32 - AMBIENT_K as i32).abs() <= 2 {
+            if (t as i32 - AMBIENT_K as i32).abs() <= HOT_BAND_K {
                 self.hot.remove(&(x, y, z));
             } else {
                 // Warmth needs looking at only where it could change something.
@@ -553,5 +675,41 @@ impl World {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(k: f64, rho: f64, cp: f64, temp: f64) -> Thermal {
+        let capacity = rho * cp;
+        let conductance = crate::physics::sim_exchange_fraction(k, rho, cp, HEAT_TICK_S, HEAT_BLOCK_M)
+            * capacity;
+        Thermal { temp, capacity, conductance }
+    }
+
+    #[test]
+    fn si_face_exchange_conserves_capacity_weighted_energy() {
+        let lava = sample(1.5, 2600.0, 1000.0, 1300.0);
+        let stone = sample(2.5, 2700.0, 790.0, 293.0);
+        let (da, db) = World::exchange(lava, stone, 0.0, 0.0).expect("valid face");
+        assert!(da < 0.0 && db > 0.0);
+        let energy = lava.capacity * da + stone.capacity * db;
+        assert!(energy.abs() < 1.0e-6, "energy residual {energy}");
+    }
+
+    #[test]
+    fn six_neighbour_exchange_respects_the_stability_bound() {
+        let hot = sample(0.05, 0.5, 1000.0, 900.0);
+        let cold = sample(0.026, 1.225, 1005.0, 293.0);
+        let face = World::face_conductance(hot.conductance, cold.conductance).unwrap();
+        let load_hot = 6.0 * face / hot.capacity;
+        let load_cold = 6.0 * face / cold.capacity;
+        let (da, db) = World::exchange(hot, cold, load_hot, load_cold).unwrap();
+        let delta = hot.temp - cold.temp;
+        assert!(6.0 * (-da / delta) <= HEAT_STABILITY_LIMIT + 1.0e-12);
+        assert!(6.0 * (db / delta) <= HEAT_STABILITY_LIMIT + 1.0e-12);
+        assert!(World::face_conductance(f64::NAN, 1.0).is_none());
     }
 }

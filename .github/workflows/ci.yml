@@ -35,8 +35,12 @@ jobs:
       - run: npm ci
       - name: Install Rust (@rustbin, local toolchain of record)
         run: npm run rust:install
+      - name: Native unit tests (physics and material provenance)
+        run: npm run check:native
       - name: Build the kernel to wasm
         run: npm run build:wasm
+      - name: Read-only physics ABI smoke
+        run: npm run check:physics
       - name: Kernel smoke (behavioural ABI checks)
         run: node tools/kernel-smoke.mjs
       - name: Closure battery + soak (table-generated expectations)

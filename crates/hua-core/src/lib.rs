@@ -16,6 +16,10 @@ mod mesh;
 mod noise;
 mod paint;
 mod particles;
+/// Provenance-aware physical readings and reference models. Arithmetic thermal
+/// helpers feed the deterministic heat solver; solar/atmosphere/display models
+/// remain presentation or tool-facing readings with explicit approximations.
+pub mod physics;
 mod player;
 mod save;
 mod shade;
@@ -181,6 +185,146 @@ pub extern "C" fn hua_material_rows(out: *mut i32, cap: i32) -> i32 {
         ]);
     }
     n as i32
+}
+
+/// Number of f64 values per row written by `hua_material_physics_rows`.
+/// Each of the four SI properties has value, sigma, and provenance code.
+#[no_mangle]
+pub extern "C" fn hua_material_physics_stride() -> i32 {
+    12
+}
+
+/// Tool-facing SI material readings. Row layout is four groups of
+/// `(value, sigma, provenance)` for density, specific heat, thermal
+/// conductivity and emissivity. Provenance codes are 0 defined, 1 measured,
+/// 2 derived, 3 assumed, 4 unknown. Unknown values are NaN with infinite sigma.
+/// The existing 24-i32 gameplay row is unchanged. This export is read-only;
+/// the heat solver reads the same `Mat::physical` values directly.
+#[no_mangle]
+pub extern "C" fn hua_material_physics_rows(out: *mut f64, cap: i32) -> i32 {
+    if out.is_null() || cap <= 0 {
+        return 0;
+    }
+    let n = ((cap as usize) / 12).min(blocks::BLOCK_COUNT);
+    let rows = unsafe { slice::from_raw_parts_mut(out, n * 12) };
+    for i in 0..n {
+        let physical = MATS[i].physical;
+        let quantities = [
+            physical.density_kg_m3,
+            physical.specific_heat_j_kg_k,
+            physical.thermal_conductivity_w_m_k,
+            physical.emissivity,
+        ];
+        for (j, quantity) in quantities.iter().enumerate() {
+            let code = match quantity.prov() {
+                physics::Prov::Defined => 0.0,
+                physics::Prov::Measured { .. } => 1.0,
+                physics::Prov::Derived { .. } => 2.0,
+                physics::Prov::Assumed { .. } => 3.0,
+                physics::Prov::Unknown => 4.0,
+            };
+            rows[i * 12 + j * 3] = quantity.value();
+            rows[i * 12 + j * 3 + 1] = quantity.sigma();
+            rows[i * 12 + j * 3 + 2] = code;
+        }
+    }
+    n as i32
+}
+
+// ------------------------------------------------------------ physical readings
+
+/// Number of f64 values written by `hua_standard_atmosphere`.
+#[no_mangle]
+pub extern "C" fn hua_atmosphere_stride() -> i32 {
+    6
+}
+
+/// Tool-facing ISA-1976 reading. Writes geometric altitude, geopotential
+/// altitude, temperature (K), pressure (Pa), density (kg/m^3), and speed of
+/// sound (m/s). Returns zero for an invalid altitude or a short output buffer.
+/// This is a standard reference atmosphere, not local weather.
+#[no_mangle]
+pub extern "C" fn hua_standard_atmosphere(
+    altitude_m: f64,
+    out: *mut f64,
+    cap: i32,
+) -> i32 {
+    if out.is_null() || cap < 6 {
+        return 0;
+    }
+    let Some(state) = physics::standard_atmosphere(altitude_m) else {
+        return 0;
+    };
+    let values = [
+        state.geometric_altitude_m,
+        state.geopotential_altitude_m,
+        state.temperature.value(),
+        state.pressure.value(),
+        state.density.value(),
+        state.speed_of_sound.value(),
+    ];
+    unsafe {
+        slice::from_raw_parts_mut(out, 6).copy_from_slice(&values);
+    }
+    6
+}
+
+/// Number of f64 values written by `hua_solar_state`.
+#[no_mangle]
+pub extern "C" fn hua_solar_stride() -> i32 {
+    7
+}
+
+/// Tool-facing solar reading for a day of year, latitude and hour angle.
+/// Writes declination, elevation, azimuth (degrees), extraterrestrial and
+/// clear-sky surface irradiance (W/m^2), transmittance, and display intensity
+/// scale. The last three values carry the declared clear-sky/exposure
+/// approximations; they are not measurements of local weather.
+#[no_mangle]
+pub extern "C" fn hua_solar_state(
+    day_of_year: f64,
+    latitude_deg: f64,
+    hour_angle_deg: f64,
+    out: *mut f64,
+    cap: i32,
+) -> i32 {
+    if out.is_null() || cap < 7 {
+        return 0;
+    }
+    let declination = physics::solar_declination_deg(day_of_year);
+    let elevation = physics::solar_elevation_deg(latitude_deg, declination, hour_angle_deg);
+    let values = [
+        declination,
+        elevation,
+        physics::solar_azimuth_deg(latitude_deg, declination, hour_angle_deg),
+        physics::extraterrestrial_irradiance_w_m2(elevation),
+        physics::surface_irradiance_w_m2(elevation),
+        physics::atmospheric_transmission(elevation),
+        physics::sun_intensity_scale(elevation),
+    ];
+    if values.iter().any(|v| !v.is_finite()) {
+        return 0;
+    }
+    unsafe {
+        slice::from_raw_parts_mut(out, 7).copy_from_slice(&values);
+    }
+    7
+}
+
+/// Thermal diffusivity in m^2/s, or NaN for invalid material inputs.
+#[no_mangle]
+pub extern "C" fn hua_thermal_diffusivity(
+    k_w_m_k: f64,
+    density_kg_m3: f64,
+    cp_j_kg_k: f64,
+) -> f64 {
+    physics::thermal_diffusivity(k_w_m_k, density_kg_m3, cp_j_kg_k)
+}
+
+/// Net radiative flux in W/m^2, or NaN for invalid physical inputs.
+#[no_mangle]
+pub extern "C" fn hua_radiative_flux(t_k: f64, t_surr_k: f64, emissivity: f64) -> f64 {
+    physics::radiative_flux_w_m2(t_k, t_surr_k, emissivity)
 }
 
 // ------------------------------------------------------------ world lifecycle
@@ -439,7 +583,8 @@ pub extern "C" fn hua_world_hash(w: *mut World) -> u64 {
 }
 
 /// Tool-facing full-state hash (DECISIONS D21): folds every resident chunk's
-/// blocks, skylight, glow, temperature, per-id data and hand-shaped bits,
+/// blocks, skylight, glow, integer temperature, fractional heat residual,
+/// per-id data and hand-shaped bits,
 /// plus seed and tick. Resident-set dependent by design — like
 /// `hua_world_hash`, it only means something alongside the residency history
 /// that produced it, which is exactly what a transformation scroll records
@@ -463,6 +608,7 @@ pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
             fold(&mut h, c.light[i] as u64);
             fold(&mut h, c.glow[i] as u64);
             fold(&mut h, (c.temp[i] as u16) as u64);
+            fold(&mut h, c.temp_residual[i].to_bits());
             fold(&mut h, c.data[i] as u64);
         }
         for word in c.shaped {

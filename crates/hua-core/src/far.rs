@@ -10,14 +10,16 @@
 //   u32 tiles, u32 vertices, u32 indices, u32 trees
 //   tiles    (44 B): f32 x0, z0, x1, z1, top; u32 first index, index count,
 //                    first tree, tree count; i32 cx, cz (i32::MIN: not a column)
-//   vertices (16 B): i16 x, y, z (1/8 block), u8 horizon sunrise, sunset,
-//                    i8 nx, ny, nz, u8 water, u8 r, g, b, u8 0
+//   vertices (16 B): i16 x, y, z (1/8 block), u8 packed N/E horizons,
+//                    u8 packed S/W horizons, i8 nx, ny, nz, u8 water,
+//                    u8 r, g, b, u8 0
 //   indices  (u32)
 //   trees    (12 B): i16 x, y, z (1/8 block), u8 height (1/4), u8 width (1/8),
-//                    u8 horizon sunrise, sunset, u8 shade, u8 broadleaf
+//                    u8 packed N/E horizons, u8 packed S/W horizons,
+//                    u8 shade, u8 broadleaf
 
 use crate::noise::{fbm2, hash3, ridged};
-use crate::shade::SUN_LEAN;
+use crate::shade::{pack_horizons, HORIZON_DIRECTIONS};
 use crate::world::{smooth, World, CHUNK, SEA, WCX};
 
 /// Water stands where the voxel river does.
@@ -142,17 +144,15 @@ impl Grid {
         [-dx / len, 1.0 / len, -dz / len]
     }
 
-    /// As `World::horizons`, over the coarse land.
+    /// As `World::horizons`, over the coarse land: north, east, south, west.
     fn horizons(&self, x: f32, y: f32, z: f32) -> [u8; 2] {
-        let k = 1.0 / (1.0 + SUN_LEAN * SUN_LEAN).sqrt();
-        [-1.0f32, 1.0].map(|side| {
-            let (dx, dz) = (side * k, SUN_LEAN * k);
-            let rise = [1.2f32, 2.3, 3.8, 6.0, 9.0, 13.0, 19.0].iter().fold(0.0f32, |rise, &steps| {
+        let h = HORIZON_DIRECTIONS.map(|(dx, dz)| {
+            [1.2f32, 2.3, 3.8, 6.0, 9.0, 13.0, 19.0].iter().fold(0.0f32, |rise, &steps| {
                 let t = steps * self.cell as f32;
                 rise.max((self.sample(x + dx * t, z + dz * t) - 1.0 - y) / t)
-            });
-            (rise.min(2.0) * 127.5) as u8
-        })
+            })
+        });
+        pack_horizons(h)
     }
 }
 

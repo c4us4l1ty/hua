@@ -27,16 +27,20 @@ web/ (TS) is a separate tree; it imports only the ABI.
 ```
 
 A layer may only import from below. The kernel never draws; the renderer never simulates.
+`physics.rs` contains provenance types and arithmetic thermal helpers used by STATE, plus
+solar/atmosphere/display reference models used by the ABI. STATE may reference the provenance
+types and `thermal_diffusivity`/`sim_exchange_fraction`, but not the solar, atmosphere or display
+models (the additional R1 guard in `ci/kernel-policy.sh`).
 
 ## 3. Data layout
 
 ### 3.1 World and chunks
 
 - **256 × 256** blocks, **96** tall: 16 × 16 columns of 6 chunks of 16³ (`world.rs`).
-- A chunk is flat arrays (no per-block objects): block id, light, temperature, a per-id byte, and
-  one bit per cell for matter the player shaped by hand.
+- A chunk is flat arrays (no per-block objects): block id, light, integer temperature, a fractional
+  heat residual, a per-id byte, and one bit per cell for matter the player shaped by hand.
 - A column is generated and lit the first time it is needed, and stays resident.
-- Block ids are `u16`; air is 0. The material table is a `static` array of `Material` rows.
+- Block ids are `u16`; air is 0. The material table is a `static` array of `Mat` rows.
 
 ### 3.2 Material table
 
@@ -44,8 +48,12 @@ One `Mat` per block id (see [`GENESIS.md`](GENESIS.md) §2 for the fields as bui
 `static MATS: [Mat; N]` in `blocks.rs`. A new block is a new row — never a new code
 path: the sim dispatches on the row's `kind`, and phase change, heat sources, spawn
 temperatures and liquid pacing/spread are all read from the row ([`DECISIONS.md`](DECISIONS.md)
-D19). Policy R7 fails the build if any field stops being read, so the table cannot
-silently rot back into decoration.
+D19). Each row also has `physical`: four SI `Quantity` values with units, uncertainty and
+provenance. `hua_material_physics_rows` is a separate read-only export; the legacy 24-i32 gameplay
+row is unchanged. The heat solver uses the SI density, specific heat and conductivity for nonzero
+legacy-conductivity rows; zero-conductivity gas rows use the explicitly declared game-scale gas
+multiplier described in §7. Policy R7 fails the build if any field stops being read, so the table
+cannot silently rot back into decoration.
 
 ## 4. Determinism
 
@@ -56,8 +64,9 @@ silently rot back into decoration.
 | Time is an argument | `tick: u64`; no `Instant::now`. |
 | Fixed tick | Simulation advances in whole ticks; rendering presents the last state. |
 | Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash (`tools/kernel-smoke.mjs`). |
-| Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrapped 2026-12-24 at `67a5db64c87343ac`; re-bootstrapped the same day for S1
-(table-driven laws, [`DECISIONS.md`](DECISIONS.md) D19) at `d7181c2d705d9161`. |
+| Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrapped 2026-12-24 at `67a5db64c87343ac`; re-bootstrapped for S1
+(table-driven laws, [`DECISIONS.md`](DECISIONS.md) D19) at `d7181c2d705d9161`, and for the
+SI heat/gravity/solar integration (D25) at `480997ddec6f82d4`. |
 | Table and behaviour agree, and the sim is closed under its laws | Closure battery: `tools/closure-smoke.mjs` (`npm run check:closure`) generates spawn/phase/inert/source expectations from `hua_material_rows` and drives the real world; a seeded soak must reproduce its hash with ids, temperatures and events in bounds and no created bedrock ([`DECISIONS.md`](DECISIONS.md) D20). |
 | A played session replays to the same world | Proof-of-Transformation: `tools/replay-smoke.mjs` (`npm run check:replay`) records a scripted session through the real step/hand/stream/tick path, seals it as a HUS1 scroll (quantized steps with per-frame tick counts, tick+frame-stamped edits, per-frame stream calls+reach, fly/respawn ops) under `hua_state_hash` + `hua_player_state_hash`, and replays it headlessly in a fresh world demanding both hashes; a tampered step and a mutated kernel law must both diverge. The Book of Transformations exports the same scroll from live play ([`DECISIONS.md`](DECISIONS.md) D21). |
 | Knowledge becomes new matter | The Book's asks: `tools/asks-smoke.mjs` (`npm run check:asks`) pins the progression rules in `web/src/asks.js` — the starter set, six ask triples (from→to by cause) with their unlocks, once-only order-free completion, legacy-save migration by entry-proven completion, and starter ∪ unlockable = the hotbar palette exactly. The client dims locked slots; the kernel is untouched except the sand row's declared `melt 1100 → GLASS` ([`DECISIONS.md`](DECISIONS.md) D22). |
@@ -72,8 +81,11 @@ bit-for-bit across targets; everything else may differ in the last ulp harmlessl
   track's `(dz * 0.45).sin()` in `world.rs`. Replacing it changes generated land, which
   breaks HUA3 saves ([`DECISIONS.md`](DECISIONS.md) D12); it must go away at the next
   worldgen/save-format change. Policy R1 exempts exactly that line and nothing else.
-- **PRESENTATION** — `paint.rs`, `mesh.rs`, `view.rs`, `sky.rs`, `particles.rs`: libm
-  freely; deliberately not golden-covered. A differing last ulp changes pixels, not state.
+- **PRESENTATION / READ-ONLY PHYSICS** — `paint.rs`, `mesh.rs`, `view.rs`, `sky.rs`,
+  `particles.rs`, and the solar/atmosphere/display functions in `physics.rs`: libm freely;
+  deliberately not golden-covered. A differing last ulp changes pixels or a reference reading,
+  not stored state. The provenance data and arithmetic thermal helpers are the only physics
+  helpers allowed to be referenced from STATE.
 - **BORDERLINE** — `player.rs` (f64 `sin`/`cos` over yaw/pitch): not exercised by the
   golden scenario. The transformation scroll (D21) logs quantized inputs (look to µrad,
   dt to µs) plus the tick count each frame ran, so a same-kernel replay reproduces the
@@ -131,10 +143,34 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | --- | --- | --- |
 | **Gravity** | granular solids (sand, gravel) | If the cell below is air or liquid, move down. |
 | **Flow** | water, lava | Move down; else spread sideways up to N cells. Lava is slower and hotter. |
-| **Heat** | `temp[]` | Each pair of neighbours trades a share of their difference and every cell takes the sum, so no side is favoured. Trades under 0.5 K are dropped. Fire and lava hold their heat. |
+| **Heat** | `temp[]` + `temp_residual[]` | SI finite-volume face exchange using `rho*cp` heat capacity and harmonic face conductance, with a six-neighbour stability limit. Equal and opposite energy is exchanged; a fractional residual accumulates small exchanges while the public temperature remains integer kelvin. Fire and lava hold their declared source temperature. |
 | **Phase** | block id + temp | Water boils at 373 K; steam condenses at 368; ice and snow melt at 274; stone melts at 1500 and lava sets at 1150. |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage | Given light + water + soil, advance a stage; at the last stage, spread a seed. |
+
+**Realism status — SI heat and standard-gravity movement are integrated; solar presentation remains
+explicitly approximate.** `physics.rs` provides provenance types, exact SI definitions, sourced
+measured constants, ISA-1976 atmosphere readings, solar geometry, a declared clear-sky approximation,
+radiation, thermal-diffusivity helpers and a minimal conservation ledger. `Mat::physical` carries four
+SI quantities per material, and native plus WASM tests cover their contracts.
+
+The heat solver uses SI `rho*cp` capacity and conductivity in an energy-conserving face law. Its
+`HEAT_TIME_SCALE` and voxel size are declared game calibrations, not a claim that one tick is a real
+second or one voxel is a calibrated physical sample. The public state still rounds to integer kelvin;
+the fractional residual is retained for accumulation and included in full-state/golden hashes, but
+HUA3 deliberately resets temperature and residual on load. Rows whose legacy conductivity is zero
+(air and steam) use a declared `GAS_HEAT_CONDUCTIVITY_SCALE` of `0.0004`; their SI conductivity
+readings remain unchanged and the multiplier is a game approximation, not a measurement. The scene
+uses latitude/day solar geometry and packed cardinal horizons with clear-sky/display approximations,
+not local weather. The player uses standard gravity and a gravity-derived jump.
+
+Plant growth is a rules model, not a biological simulator. The remaining integration work is:
+
+1. replace bulk `Assumed` material values with sourced measurements where available, retaining
+   `Unknown` where no defensible value exists;
+2. wire the conservation ledger into actual transitions rather than leaving it as unused machinery;
+3. replace the declared gas multiplier and integer-kelvin presentation with a finer, sourced model
+   if the game budget and measurements justify it.
 
 A tick works through a list, not the world: cells that changed and their neighbours, warm cells,
 and the few blocks round the player. Whatever runs on a clock (lava, fire, steam, young plants)

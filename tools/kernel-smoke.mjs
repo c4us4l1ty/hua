@@ -35,6 +35,10 @@ function platform(w, x, z, y, id = 1, r = 3) {
   for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) ex.hua_set_block(w, x + dx, y, z + dz, id);
 }
 // Mesh layout (mesh.rs): 24-byte header, 20-byte vertices, 12-byte grass tufts.
+function horizonValues(dv, offset) {
+  const a = dv.getUint8(offset + 16), b = dv.getUint8(offset + 17);
+  return [a & 15, a >> 4, b & 15, b >> 4].map((v) => v * 2 / 15);
+}
 function meshOf(w, cx, cy, cz) {
   const cap = ex.hua_mesh_chunk(w, cx, cy, cz, 0, 0);
   const p = ex.hua_alloc(cap);
@@ -104,6 +108,7 @@ ex.hua_set_block(w, 0, SKY, 0, 0);
 // Save/load round trip (seed + deltas into a fresh world).
 {
   ex.hua_set_block(w, 5, 50, 5, 11); // planks
+  ex.hua_set_temp(w, 5, 50, 5, 900); // HUA3 deliberately does not serialise temperature
   const need = ex.hua_save(w, 0, 0);
   const p = ex.hua_alloc(need);
   ex.hua_save(w, p, need);
@@ -118,6 +123,7 @@ ex.hua_set_block(w, 0, SKY, 0, 0);
   ex.hua_free(lp, bytes.length);
   ok('load returns 1', loaded === 1);
   ok('load restored placed block', ex.hua_get_block(wl, 5, 50, 5) === 11);
+  ok('HUA3 load keeps its documented temperature reset', ex.hua_get_temp(wl, 5, 50, 5) === 293);
   ex.hua_world_free(wl);
 }
 ex.hua_world_free(w);
@@ -390,15 +396,16 @@ ex.hua_world_free(w);
     for (let i = 0; i < sv; i++) {
       const o = 24 + i * 20;
       const [x, y, z] = [0, 2, 4].map((k) => dv.getInt16(o + k, true) / 1024);
-      if (x === 8 && y === 1 && z === 8 && dv.getInt8(o + 9) > 0) return [dv.getUint8(o + 16), dv.getUint8(o + 17)];
+      if (x === 8 && y === 1 && z === 8 && dv.getInt8(o + 9) > 0) return horizonValues(dv, o);
     }
     return null;
   };
   const open = horizons();
   for (let y = 1; y <= 6; y++) for (let z = 7; z <= 12; z++) ex.hua_set_block(ws, 4, SKY + y, z, 11);
   const walled = horizons();
-  ok(`a wall to the west shades the morning, not the evening (${open} -> ${walled})`,
-    !!open && !!walled && walled[0] > open[0] + 60 && walled[1] === open[1]);
+  ok(`a wall to the west raises only the west horizon (${open} -> ${walled})`,
+    !!open && !!walled && walled[3] > open[3] + 0.5
+      && walled.slice(0, 3).every((v, i) => v === open[i]));
   ex.hua_clear_dirty(ws, 0, 5, 0);
   for (let y = 1; y <= 6; y++) for (let z = 7; z <= 12; z++) ex.hua_set_block(ws, 4, SKY + y, z, 0);
   ok('unshading marks the chunk for remeshing', ex.hua_chunk_dirty(ws, 0, 5, 0) === 1);
@@ -441,6 +448,24 @@ ex.hua_world_free(w);
   let landings = 0;
   for (let i = 0; i < 90; i++) landings += step(0)[0] & 1;
   ok(`falls and lands once (${landings}) on the ground`, landings === 1 && state()[1] < SKY + 1.01 && state()[8] === 1);
+
+  ex.hua_player_set(p, 0.5, SKY + 4, 8.5, 0, 0, 0);
+  step(0);
+  const freeFall = state();
+  ok(`one free-fall step uses standard gravity (${freeFall[4].toFixed(6)} m/s)`,
+    Math.abs(freeFall[4] + 9.80665 / 60) < 1e-6);
+
+  ex.hua_player_set(p, 0.5, SKY + 1, 8.5, 0, 0, 0);
+  let jumpTop = SKY + 1;
+  step(16);
+  for (let i = 0; i < 90; i++) {
+    jumpTop = Math.max(jumpTop, state()[1]);
+    step(0);
+  }
+  ok(`gravity-derived jump reaches its declared height (${(jumpTop - SKY - 1).toFixed(2)} m)`,
+    jumpTop > SKY + 2.0 && jumpTop < SKY + 2.6);
+
+  ex.hua_player_set(p, 0.5, SKY + 1, 8.5, 0, 0, 0);
   ex.hua_set_block(wp, 0, SKY + 1, 4, 1);
   let footsteps = 0, top = 0;
   for (let i = 0; i < 90; i++) { footsteps += (step(1)[0] >> 1) & 1; top = Math.max(top, state()[1]); }
@@ -502,6 +527,24 @@ ex.hua_world_free(w);
   const lit = [0.02, 0.26, 0.5, 0.74].map((t) => { const g = frame(t).f; return [g[41], Math.hypot(g[42], g[43], g[44])]; });
   ok('night at midnight, day at noon, the light always a direction',
     lit[0][0] > 0.99 && lit[2][0] < 0.01 && lit.every(([, len]) => Math.abs(len - 1) < 1e-5));
+
+  const checkSolarFrame = (tod) => {
+    const hourAngle = (tod - 0.5) * 360;
+    const ptr = ex.hua_alloc(7 * 8);
+    ex.hua_solar_state(80, 27.7, hourAngle, ptr, 7);
+    const reading = new Float64Array(mem(), ptr, 7).slice();
+    ex.hua_free(ptr, 7 * 8);
+    const g = frame(tod).f;
+    const az = reading[2] * Math.PI / 180, el = reading[1] * Math.PI / 180;
+    const expected = [Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)];
+    const directionError = Math.max(...expected.map((v, i) => Math.abs(v - g[42 + i])));
+    const expectedSector = ((reading[2] % 360) + 360) % 360 / 90;
+    ok(`frame ${tod} uses the scene solar direction and azimuth sector`,
+      directionError < 2e-6 && Math.abs(g[70] - expectedSector) < 2e-5);
+  };
+  checkSolarFrame(0.32);
+  checkSolarFrame(0.5);
+
   const gone = new Uint32Array(mem(), ex.hua_view_evict(v, x + 200, z, 2));
   ok(`leaving the valley drops every chunk (${gone[0]})`, gone[0] === meshed);
   ex.hua_world_free(wv);

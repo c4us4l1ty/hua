@@ -8,6 +8,10 @@
 
 mod blocks;
 mod far;
+/// The golden-scenario gate (ENGINE §4). Public so the native example in
+/// `examples/golden.rs` runs the identical code the wasm export below runs;
+/// the game itself never calls it.
+pub mod golden;
 mod mesh;
 mod noise;
 mod paint;
@@ -126,6 +130,59 @@ pub extern "C" fn hua_block_flags(ptr: *mut u8, n: i32) {
     }
 }
 
+/// i32 entries per row written by `hua_material_rows`.
+#[no_mangle]
+pub extern "C" fn hua_material_stride() -> i32 {
+    24
+}
+
+/// Tool-facing copy of the material table (DECISIONS D20): writes up to
+/// `cap / 24` rows of 24 i32 into `out`, in block-id order, and returns the
+/// row count written. Layout: id, solid, opaque, blend, liquid, kind,
+/// flammable, emissive, hardness, conductivity, heat_capacity, melt,
+/// melt_to, boil, boil_to, freeze, freeze_to, source_k, spawn_k,
+/// flow_period, spread, gravity, plant, reserved(0). The game never calls
+/// this (names/colours live in the client); `tools/closure-smoke.mjs` derives
+/// its expectations from it so the battery and the table cannot drift apart.
+#[no_mangle]
+pub extern "C" fn hua_material_rows(out: *mut i32, cap: i32) -> i32 {
+    if out.is_null() || cap <= 0 {
+        return 0;
+    }
+    let n = ((cap as usize) / 24).min(blocks::BLOCK_COUNT);
+    let rows = unsafe { slice::from_raw_parts_mut(out, n * 24) };
+    for i in 0..n {
+        let m = &MATS[i];
+        rows[i * 24..(i + 1) * 24].copy_from_slice(&[
+            i as i32,
+            m.solid as i32,
+            m.opaque as i32,
+            m.blend as i32,
+            m.liquid as i32,
+            m.kind as i32,
+            m.flammable as i32,
+            m.emissive as i32,
+            m.hardness as i32,
+            m.conductivity as i32,
+            m.heat_capacity as i32,
+            m.melt as i32,
+            m.melt_to as i32,
+            m.boil as i32,
+            m.boil_to as i32,
+            m.freeze as i32,
+            m.freeze_to as i32,
+            m.source_k as i32,
+            m.spawn_k as i32,
+            m.flow_period as i32,
+            m.spread as i32,
+            m.gravity as i32,
+            m.plant as i32,
+            0,
+        ]);
+    }
+    n as i32
+}
+
 // ------------------------------------------------------------ world lifecycle
 
 #[no_mangle]
@@ -209,6 +266,21 @@ pub extern "C" fn hua_get_light(w: *mut World, x: i32, y: i32, z: i32) -> u8 {
 pub extern "C" fn hua_get_temp(w: *mut World, x: i32, y: i32, z: i32) -> i32 {
     match unsafe { w.as_ref() } {
         Some(w) => w.get_temp(x, y, z) as i32,
+        None => 0,
+    }
+}
+
+/// Tool-facing temperature write (DECISIONS D20): sets a resident cell's
+/// temperature so `tools/closure-smoke.mjs` can probe phase thresholds
+/// exactly. The game never calls this (no wrapped export in `web/`); a cell
+/// in an unresident chunk is silently untouched, as with `set_temp` itself.
+#[no_mangle]
+pub extern "C" fn hua_set_temp(w: *mut World, x: i32, y: i32, z: i32, t: i32) -> i32 {
+    match unsafe { w.as_mut() } {
+        Some(w) => {
+            w.set_temp(x, y, z, t.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+            1
+        }
         None => 0,
     }
 }
@@ -366,6 +438,50 @@ pub extern "C" fn hua_world_hash(w: *mut World) -> u64 {
     h
 }
 
+/// Tool-facing full-state hash (DECISIONS D21): folds every resident chunk's
+/// blocks, skylight, glow, temperature, per-id data and hand-shaped bits,
+/// plus seed and tick. Resident-set dependent by design — like
+/// `hua_world_hash`, it only means something alongside the residency history
+/// that produced it, which is exactly what a transformation scroll records
+/// (stream calls per frame included). The game calls it only when exporting
+/// a scroll; `tools/replay-smoke.mjs` verifies against it.
+#[no_mangle]
+pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
+    let w = match unsafe { w.as_ref() } {
+        Some(w) => w,
+        None => return 0,
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let fold = |h: &mut u64, v: u64| {
+        *h = noise::mix64(*h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    };
+    fold(&mut h, w.seed ^ 0x5354_4154_45);
+    fold(&mut h, w.tick);
+    for c in w.chunks.iter().flatten() {
+        for i in 0..world::CHUNK_VOL {
+            fold(&mut h, c.blocks[i] as u64);
+            fold(&mut h, c.light[i] as u64);
+            fold(&mut h, c.glow[i] as u64);
+            fold(&mut h, (c.temp[i] as u16) as u64);
+            fold(&mut h, c.data[i] as u64);
+        }
+        for word in c.shaped {
+            fold(&mut h, word);
+        }
+    }
+    h
+}
+
+/// The golden-scenario hash (ENGINE §4, DECISIONS D18): `seed` → hash over
+/// one scripted worldgen+sim scenario, computed by this kernel on this
+/// target. Tool-facing (`tools/golden.mjs` compares native vs wasm vs the
+/// committed `tools/golden.txt`); the game never calls it. Additive exports
+/// do not bump `VERSION`.
+#[no_mangle]
+pub extern "C" fn hua_golden_hash(seed: u32) -> u64 {
+    golden::scenario_hash(seed as u64)
+}
+
 // ------------------------------------------------------------ player
 
 #[no_mangle]
@@ -386,6 +502,15 @@ pub extern "C" fn hua_player_state(p: *mut Player) -> *const f64 {
     p.out_state[6..8].copy_from_slice(&[p.yaw, p.pitch]);
     p.out_state[8..].copy_from_slice(&flags);
     p.out_state.as_ptr()
+}
+
+/// Tool-facing player fold (DECISIONS D21): see `Player::state_hash`.
+#[no_mangle]
+pub extern "C" fn hua_player_state_hash(p: *mut Player) -> u64 {
+    match unsafe { p.as_ref() } {
+        Some(p) => p.state_hash(),
+        None => 0,
+    }
 }
 
 /// Put the player somewhere, at rest.

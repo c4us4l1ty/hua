@@ -15,11 +15,13 @@ interface Exports {
   hua_get_block(w: number, x: number, y: number, z: number): number;
   hua_get_light(w: number, x: number, y: number, z: number): number;
   hua_get_temp(w: number, x: number, y: number, z: number): number;
+  hua_state_hash(w: number): bigint;
   hua_tick(w: number, n: number): void;
   hua_take_events(w: number, out: number, max: number): number;
   hua_save(w: number, out: number, cap: number): number;
   hua_load(w: number, ptr: number, len: number): number;
 
+  hua_player_state_hash(p: number): bigint;
   hua_player_new(w: number): number;
   hua_player_state(p: number): number;
   hua_player_step(p: number, w: number, keys: number, lookDX: number, lookDY: number, dt: number): number;
@@ -127,6 +129,11 @@ export class HuaKernel {
 
   tick(n: number): void {
     this.ex.hua_tick(this.w, n);
+  }
+
+  /** Full resident-state hash (blocks, light, glow, temps, data, seed, tick). */
+  stateHash(): bigint {
+    return BigInt.asUintN(64, this.ex.hua_state_hash(this.w));
   }
 
   // ------------------------------------------------------------ witness

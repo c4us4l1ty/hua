@@ -15,6 +15,11 @@ const ok = (name, cond) => {
 ok(`chunk_size = 16`, ex.hua_chunk_size() === 16);
 ok(`version = ${ex.hua_version()}`, ex.hua_version() === 1);
 ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 27);
+ok('golden export present (hua_golden_hash)', typeof ex.hua_golden_hash === 'function');
+ok('closure exports present (hua_material_rows/hua_set_temp)',
+  typeof ex.hua_material_rows === 'function' && typeof ex.hua_set_temp === 'function' && ex.hua_material_stride() === 24);
+ok('scroll exports present (hua_state_hash/hua_player_state_hash)',
+  typeof ex.hua_state_hash === 'function' && typeof ex.hua_player_state_hash === 'function');
 
 // Fixtures build around the origin, which need not be near where the player
 // arrives, so its columns are made resident. Platforms stand at SKY, above any
@@ -177,6 +182,53 @@ ex.hua_world_free(w);
   const t1 = ex.hua_get_temp(wh, 8, by + 1, 8);
   ok(`heat diffuses (stone ${t0}K -> ${t1}K)`, t1 > t0 + 80);
   ex.hua_world_free(wh);
+}
+
+// Heat capacity (D19): beside identical lava, stone out-warms water. Water's
+// conductivity is higher (80 vs 60) but its thermal mass (255 vs 128) wins —
+// under conductivity-only heat this ordering was reversed. A stone separator
+// keeps the water from meeting the lava (which would flash it to steam);
+// glass walls keep it from flowing away.
+{
+  function warmed(kind) {
+    const w = newWorld(7);
+    const by = ex.hua_height(w, 8, 8) + 8;
+    for (let x = 5; x <= 11; x++)
+      for (let z = 5; z <= 11; z++) for (let y = by - 3; y <= by + 3; y++) ex.hua_set_block(w, x, y, z, 0);
+    ex.hua_set_block(w, 8, by - 1, 8, 1); // stone pedestal
+    ex.hua_set_block(w, 8, by, 8, 16); // lava
+    ex.hua_set_block(w, 8, by + 1, 8, 1); // stone separator
+    if (kind === 5) {
+      ex.hua_set_block(w, 7, by + 2, 8, 14);
+      ex.hua_set_block(w, 9, by + 2, 8, 14);
+      ex.hua_set_block(w, 8, by + 2, 7, 14);
+      ex.hua_set_block(w, 8, by + 2, 9, 14);
+    }
+    ex.hua_set_block(w, 8, by + 2, 8, kind);
+    ex.hua_world_set_player(w, 8, 8);
+    for (let i = 0; i < 120; i++) ex.hua_tick(w, 1);
+    const t = ex.hua_get_temp(w, 8, by + 2, 8);
+    ex.hua_world_free(w);
+    return t;
+  }
+  const tStone = warmed(1);
+  const tWater = warmed(5);
+  ok(`heat capacity: stone (${tStone}K) out-warms water (${tWater}K) beside lava`, tStone > tWater + 20 && tWater > 313);
+}
+
+// Melt is a row, not a special case (D19): glass (melt 0 = never) stays
+// glass beside lava where ice (melt 274) melts away.
+{
+  const w = newWorld(7);
+  const by = ex.hua_height(w, 8, 8) + 1;
+  ex.hua_set_block(w, 8, by - 1, 8, 1);
+  ex.hua_set_block(w, 9, by - 1, 8, 1);
+  ex.hua_set_block(w, 8, by, 8, 14); // glass
+  ex.hua_set_block(w, 9, by, 8, 16); // lava
+  ex.hua_world_set_player(w, 8, 8);
+  for (let i = 0; i < 120; i++) ex.hua_tick(w, 1);
+  ok('glass beside lava never melts (its row says melt = 0)', ex.hua_get_block(w, 8, by, 8) === 14);
+  ex.hua_world_free(w);
 }
 
 // Phase change: ice beside lava melts.

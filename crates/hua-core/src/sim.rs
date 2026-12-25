@@ -44,15 +44,21 @@ pub struct Event {
 }
 
 /// What matter of this kind turns into at this temperature, and why.
+/// Read entirely from the material row (DECISIONS D19): `melt`/`boil` are the
+/// high-temperature transitions, `freeze` the low-temperature one (freezing,
+/// condensing, setting — one law). Hysteresis lives in the rows: water boils
+/// at 373 K but steam only condenses at 368 K; stone melts at 1500 K but lava
+/// only sets at 1150 K. A threshold of 0, or a target of 0, means "never".
 fn phase(id: u16, t: i16) -> Option<(u16, u8)> {
-    match id {
-        WATER if t >= 373 => Some((STEAM, cause::HEAT)),
-        WATER if t <= 270 => Some((ICE, cause::COLD)),
-        ICE | SNOW if t >= 274 => Some((WATER, cause::HEAT)),
-        STEAM if t <= 368 => Some((WATER, cause::COLD)),
-        STONE | COBBLE if t >= 1500 => Some((LAVA, cause::HEAT)),
-        LAVA if t <= 1150 => Some((STONE, cause::COLD)),
-        _ => None,
+    let m = mat(id);
+    if m.melt > 0 && t >= m.melt && m.melt_to != 0 {
+        Some((m.melt_to, cause::HEAT))
+    } else if m.boil > 0 && t >= m.boil && m.boil_to != 0 {
+        Some((m.boil_to, cause::HEAT))
+    } else if m.freeze > 0 && t <= m.freeze && m.freeze_to != 0 {
+        Some((m.freeze_to, cause::COLD))
+    } else {
+        None
     }
 }
 
@@ -207,16 +213,13 @@ impl World {
 
         self.step_heat();
 
-        // Sources hold their own temperature.
+        // Sources hold their own temperature — their row's `source_k`.
         let hot: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect();
         for (x, y, z) in hot {
-            let id = self.get_block(x, y, z);
-            let t = match id {
-                LAVA => 1300,
-                FIRE => 900,
-                _ => continue,
-            };
-            self.set_temp(x, y, z, t);
+            let sk = mat(self.get_block(x, y, z)).source_k;
+            if sk > 0 {
+                self.set_temp(x, y, z, sk);
+            }
         }
     }
 
@@ -227,10 +230,11 @@ impl World {
         }
         let m = mat(id);
 
-        match id {
-            FIRE => self.process_fire(x, y, z),
-            LAVA => self.process_lava(x, y, z),
-            WATER | STEAM => self.process_water(x, y, z, id),
+        // Dispatch on the row's kind, never on the id (D19).
+        match m.kind {
+            KIND_LIQUID => self.process_liquid(x, y, z, id),
+            KIND_GAS => self.process_steam(x, y, z),
+            KIND_FIRE => self.process_fire(x, y, z),
             _ => {}
         }
 
@@ -275,17 +279,36 @@ impl World {
     }
 
     // ------------------------------------------------------------ liquids
-    fn process_water(&mut self, x: i32, y: i32, z: i32, id: u16) {
-        if id == STEAM {
-            self.process_steam(x, y, z);
+    /// One liquid law for every liquid row (D19): the row's `flow_period`
+    /// paces it (lava is viscous — it flows every third tick and waits for
+    /// its turn), `spread` bounds sideways travel (lava only falls, and
+    /// spread is pressure lost one unit per cell). A source liquid holds its
+    /// `source_k`. The one reaction pair is water↔lava: whichever side is
+    /// processed, the water becomes steam and the lava becomes stone
+    /// (`cause::MEET`); lava also kindles flammable neighbours it touches.
+    fn process_liquid(&mut self, x: i32, y: i32, z: i32, id: u16) {
+        let m = mat(id);
+        if m.source_k > 0 {
+            self.set_temp(x, y, z, m.source_k);
+        }
+        if m.flow_period > 1 && self.tick % m.flow_period as u64 != 0 {
+            self.enqueue(x, y, z);
             return;
         }
-
-        // Water meeting lava makes stone and steam.
         for (nx, ny, nz) in neighbors6(x, y, z) {
-            if self.get_block(nx, ny, nz) == LAVA {
+            let nid = self.get_block(nx, ny, nz);
+            if id == LAVA && mat(nid).flammable > 0 {
+                self.ignite(nx, ny, nz);
+            }
+            if id == WATER && nid == LAVA {
                 self.transform(nx, ny, nz, STONE, cause::MEET);
                 self.transform(x, y, z, STEAM, cause::MEET);
+                self.enqueue(nx, ny, nz);
+                return;
+            }
+            if id == LAVA && nid == WATER {
+                self.transform(nx, ny, nz, STEAM, cause::MEET);
+                self.transform(x, y, z, STONE, cause::MEET);
                 self.enqueue(nx, ny, nz);
                 return;
             }
@@ -293,16 +316,18 @@ impl World {
 
         let dist = self.get_data(x, y, z);
         let below = self.get_block(x, y - 1, z);
-        if below == AIR || below == STEAM {
-            self.set_block(x, y - 1, z, WATER);
+        if below == AIR || (id == WATER && below == STEAM) {
+            self.set_block(x, y - 1, z, id);
             self.set_data(x, y - 1, z, dist);
             self.set_block(x, y, z, AIR);
             self.enqueue(x, y - 1, z);
-            self.enqueue(x, y, z);
+            if id == WATER {
+                self.enqueue(x, y, z);
+            }
             return;
         }
         // Spread sideways, losing one unit of pressure per cell.
-        if dist >= 6 {
+        if m.spread == 0 || dist >= m.spread {
             return;
         }
         let start = (hash01(self.seed ^ 0xbbbb, x, y, z + self.tick as i32) * 4.0) as usize;
@@ -313,7 +338,7 @@ impl World {
             let nid = self.get_block(nx, y, nz);
             // Beyond the edge of the world there is nowhere to go.
             if (nid == AIR || nid == STEAM) && self.resident(nx, y, nz) {
-                self.set_block(nx, y, nz, WATER);
+                self.set_block(nx, y, nz, id);
                 self.set_data(nx, y, nz, dist + 1);
                 self.set_block(x, y, z, AIR);
                 self.enqueue(nx, y, nz);
@@ -347,48 +372,22 @@ impl World {
         }
     }
 
-    fn process_lava(&mut self, x: i32, y: i32, z: i32) {
-        self.set_temp(x, y, z, 1300);
-        // Lava is viscous: it flows on every third tick, and waits for its turn.
-        if self.tick % 3 != 0 {
-            self.enqueue(x, y, z);
-            return;
-        }
-        for (nx, ny, nz) in neighbors6(x, y, z) {
-            let nid = self.get_block(nx, ny, nz);
-            if MATS[nid as usize].flammable > 0 {
-                self.ignite(nx, ny, nz);
-            }
-            if nid == WATER {
-                self.transform(nx, ny, nz, STEAM, cause::MEET);
-                self.transform(x, y, z, STONE, cause::MEET);
-                self.enqueue(nx, ny, nz);
-                return;
-            }
-        }
-        let below = self.get_block(x, y - 1, z);
-        if below == AIR || below == WATER {
-            self.set_block(x, y - 1, z, LAVA);
-            self.set_block(x, y, z, AIR);
-            self.enqueue(x, y - 1, z);
-        }
-    }
-
     // ------------------------------------------------------------ fire
     fn ignite(&mut self, x: i32, y: i32, z: i32) {
         self.transform(x, y, z, FIRE, cause::KINDLE);
         self.set_data(x, y, z, 0);
-        self.set_temp(x, y, z, 900);
+        self.set_temp(x, y, z, mat(FIRE).spawn_k);
         self.enqueue(x, y, z);
     }
 
     fn process_fire(&mut self, x: i32, y: i32, z: i32) {
-        self.set_temp(x, y, z, 900);
+        let fk = mat(FIRE).source_k;
+        self.set_temp(x, y, z, fk);
         for (nx, ny, nz) in neighbors6(x, y, z) {
             // A flame cannot make anything hotter than itself.
             let t = self.get_temp(nx, ny, nz);
-            if t < 900 {
-                self.set_temp(nx, ny, nz, (t + 250).min(900));
+            if t < fk {
+                self.set_temp(nx, ny, nz, (t + 250).min(fk));
             }
             let nid = self.get_block(nx, ny, nz);
             if MATS[nid as usize].flammable > 0 && nid != FIRE {
@@ -416,16 +415,17 @@ impl World {
     }
 
     // ------------------------------------------------------------ heat
-    /// A cell's temperature and conductivity, looked up once.
+    /// A cell's temperature, conductivity and heat capacity, looked up once.
     #[inline]
-    fn thermal(&self, (x, y, z): (i32, i32, i32)) -> (f32, f32) {
+    fn thermal(&self, (x, y, z): (i32, i32, i32)) -> (f32, f32, f32) {
         use crate::world::{lidx, CHUNK};
         let cell = self.chunk(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)).map(|c| {
             let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
             (c.temp[i], c.blocks[i])
         });
         let (t, id) = cell.unwrap_or((AMBIENT_K, if y < 0 { BEDROCK } else { AIR }));
-        (t as f32, MATS[id as usize].conductivity as f32)
+        let m = &MATS[id as usize];
+        (t as f32, m.conductivity as f32, m.heat_capacity.max(1) as f32)
     }
 
     fn step_heat(&mut self) {
@@ -438,7 +438,7 @@ impl World {
         // so each side needs only a cursor to tell which of them are warm.
         let mut cursor = [0; 6];
         for (i, &at) in cells.iter().enumerate() {
-            let (t, c) = self.thermal(at);
+            let (t, c, cap) = self.thermal(at);
             for (n, next) in neighbors6(at.0, at.1, at.2).into_iter().zip(&mut cursor) {
                 while cells.get(*next).is_some_and(|&warm| warm < n) {
                     *next += 1;
@@ -448,16 +448,25 @@ impl World {
                 if j.is_some() && n < at {
                     continue;
                 }
-                let (nt, nc) = self.thermal(n);
-                // at most a seventh of the difference, so six neighbours cannot overshoot
-                let d = (t - nt) * ((c + nc) / 2.0 / 255.0 * 0.6).min(1.0 / 7.0);
-                if d.abs() < FLOOR {
+                let (nt, nc, ncap) = self.thermal(n);
+                // Exchange energy, not temperature (D19): each side's temperature
+                // moves by energy/heat_capacity, so heavy matter (water, 255)
+                // warms slowly and light matter (air, 16) quickly. The exchange
+                // is at most a seventh of the temperature difference on either
+                // side, so six neighbours cannot overshoot. 128 is the reference
+                // capacity the conductivity rate was tuned against.
+                let dt = t - nt;
+                let k = ((c + nc) / 2.0 / 255.0 * 0.6).min(1.0 / 7.0);
+                let emax = dt.abs() / 7.0 * cap.min(ncap);
+                let e = (dt * k * 128.0).abs().min(emax) * dt.signum();
+                let (da, db) = (e / cap, e / ncap);
+                if da.abs() < FLOOR && db.abs() < FLOOR {
                     continue;
                 }
-                gain[i] -= d;
+                gain[i] -= da;
                 match j {
-                    Some(j) => gain[j] += d,
-                    None => beyond.push((n, d)),
+                    Some(j) => gain[j] += db,
+                    None => beyond.push((n, db)),
                 }
             }
         }

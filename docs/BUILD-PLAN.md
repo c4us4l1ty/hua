@@ -54,13 +54,16 @@ Consequences:
   odderon's position, so it is a discipline we can copy rather than a limitation we suffer.
 - The wasm target's `std` is available; `Vec`/`String`/`Box` work. No threads, no filesystem.
 
-### 2.2 CI (unverified)
+### 2.2 CI (added 2026-12-24, DECISIONS D18)
 
-The repo has **no GitHub Actions workflow**, and the available token cannot read the Actions
-settings. GitHub Actions is available on public repos, but a workflow has to be pushed to test it.
-The user reports a run can take **~30 min**; that is a large fraction of the remaining budget, so
-CI is treated as an **optional gate**, not the compiler of record. Local `@rustbin` is the compiler
-of record. **Open decision 4.**
+`.github/workflows/ci.yml` runs two jobs: kernel policy + typecheck (fast, no toolchain), then
+wasm build + kernel-smoke + perf-smoke + golden. It mirrors the local record, `npm run gate`;
+local `@rustbin` remains the compiler of record for iteration, since developing against a
+remote queue is how a 3-day budget dies. This closes Q4's "no CI during the window" stance.
+Historical note, kept honest: when §2.2 first said this (2026-12-22), no workflow existed and
+the token could not read Actions settings — a workflow has to be pushed to be tested. First run
+observed 2026-12-24: run `51619671187` **green** on push, both jobs — including the golden hash
+agreeing with the local bootstrap on GitHub's runner, a second machine.
 
 ### 2.3 Repository layout (planned)
 
@@ -127,7 +130,7 @@ then `npm run build:wasm`.
 | Potato frame rate | Medium | Budget first; render/sim radius are the levers; greedy meshing is the reserve. |
 | Look judged only from software-rendered screenshots | Medium | Compare the same views before and after ([`ART-DIRECTION.md`](ART-DIRECTION.md) §6); play it on real hardware. |
 | Toolchain fragility | Low | `@rustbin` verified; the wasm is committed-adjacent build output and can be rebuilt. |
-| CI latency (~30 min) | Medium | Local compile is the record; CI optional. |
+| CI latency (~30 min) | Medium | Local `npm run gate` is the record; CI mirrors it and stays fast deterministic gates only (D18). |
 
 ## 6. What "done" means for the slice
 
@@ -281,3 +284,121 @@ Performance, round three:
 - Saves are format HUA3; saves from the first build are not read.
 - Frame time rose severalfold on the software rasterizer ([`PERFORMANCE.md`](PERFORMANCE.md) §7).
   The open risk is frame rate on the Intel UHD and Android 8 baseline: **measure there next.**
+
+### 2026-12-24 (S2: determinism proven — golden hash, kernel policy, CI)
+
+- Sophistication rung S2 ([`DECISIONS.md`](DECISIONS.md) D18, [`ENGINE.md`](ENGINE.md) §4):
+  the golden scenario (seed 12345, scripted edits, 600 ticks across gravity, flow, fire,
+  heat, phase change, meet and growth) hashes identically natively and in wasm —
+  `67a5db64c87343ac`, committed in `tools/golden.txt`, checked by `tools/golden.mjs`.
+  `ci/kernel-policy.sh` enforces R1–R6 by grep; `.github/workflows/ci.yml` mirrors
+  `npm run gate`. Kernel-smoke grows by one check (golden export present): 85/85 PASS.
+- Float classification recorded in ENGINE §4. One grandfathered state-path hazard: the
+  arrival track's `.sin()` in `world.rs` — replacing it changes generated land and breaks
+  HUA3 saves (D12), so policy R1 exempts exactly that line until the next worldgen change.
+- Found en route: the @rustbin rustc package ships **no host std** (empty
+  `lib/rustlib/<host>/lib`), so `tools/rust-toolchain.mjs` now installs and copies the host
+  `rust-std` package as well; without it the native golden example cannot build.
+- The compiler states the next rung's debt plainly: `melt`/`boil` are never read (the phase
+  table in `sim.rs` is hard-coded) — S1 makes the material table drive the laws.
+- Gates all pass locally (`npm run gate`: typecheck, policy, wasm, kernel-smoke 85/85,
+  perf-smoke, golden). First GitHub Actions run `51619671187`: **green**, both jobs — the
+  golden hash agreed with the local bootstrap on a second machine.
+
+### 2026-12-24 (S1: the material table drives the laws)
+
+- Sophistication rung S1 ([`DECISIONS.md`](DECISIONS.md) D19): `melt`/`boil` were dead
+  fields (compiler-confirmed) while `phase()` hard-coded six transitions and heat
+  sources were a hard-coded match. Now phase change, `source_k`/`spawn_k`, liquid
+  `flow_period`/`spread`, dispatch `kind` and heat-capacity-weighted exchange are all
+  read from `Mat` rows; `process_water`+`process_lava` merge into one `process_liquid`;
+  `Mat::name` deleted. Ice/snow melt rows corrected 273→274 K (the shipped behaviour
+  and the laws panel always said 274; the row was stale).
+- Behaviour genuinely changes in one place, on purpose: water (capacity 255) now warms
+  about half as fast beside lava as stone (128) — kernel-smoke pins the ordering
+  (stone 1255 K vs water 917 K after 120 ticks; conductivity-only heat reversed it).
+  Everything else pinned by the 85 prior checks is unchanged: **87/87**.
+- Golden re-bootstrapped `67a5db64c87343ac` → `d7181c2d705d9161` (D18 protocol: same
+  commit, reason recorded). Policy gains R7 (derived field list; a synthetic dead
+  field fails the gate). Also fixed: `tools/golden.mjs` printed the u64 hash as signed
+  i64, so any future hash with the top bit set would have failed spuriously.
+- Gates all pass locally (`npm run gate`). CI run `51620736997` for this commit:
+  **green**, both jobs — golden `d7181c2d705d9161` agreed on GitHub's runner.
+
+### 2026-12-24 (S3: closure battery + soak)
+
+- Sophistication rung S3 ([`DECISIONS.md`](DECISIONS.md) D20): expectations are
+  generated from the kernel's own table (`hua_material_rows`, stride 24) instead of
+  hand-listed in JS — spawn temperatures for all 27 ids, phase predictions at
+  threshold−1/threshold for every melt/boil/freeze row, inert solids at 200/373/2000 K,
+  and heat sources holding `source_k`. A seeded soak (900 random edits + 1200 ticks,
+  run twice) must reproduce its world hash (`95732b7c93688052`) with in-range ids and
+  temperatures, well-formed events, and no bedrock created in the edited volume.
+- The battery caught a real interaction on its first run: steam cools 1 K in its
+  processor *before* phase runs, so 369 K condenses in the same tick at the 368 K
+  threshold. Modelled in the predictor (sim behaviour unchanged — golden untouched),
+  and recorded in D20 rather than papered over.
+- Negative probe (ICE bypassed in `phase()`): battery fails naming the row's
+  prediction; restored green. Kernel-smoke gains the two export-presence checks: 88/88.
+- S3 adds no sim behaviour — two tool-facing exports (`hua_material_rows`,
+  `hua_set_temp`), neither wrapped in `web/`. Gates: `npm run gate` (now incl. closure)
+  all pass locally; CI run `51622568693` for this commit **green**, both jobs.
+
+### 2026-12-24 (S4: proof-of-transformation scroll)
+
+- Sophistication rung S4 ([`DECISIONS.md`](DECISIONS.md) D21): a Hua session is now a
+  proof. The client records seed + per-frame steps (keys, look quantized to µrad, dt to
+  µs, ticks run that frame), tick+frame-stamped digs/places with resulting ids, per-frame
+  view-stream calls+reach, and fly/respawn ops; two new kernel folds seal it —
+  `hua_state_hash` (resident blocks/light/glow/temp/data/shaped + seed + tick) and
+  `hua_player_state_hash`. The Book of Transformations exports the sealed HUS1 scroll
+  (`.hus`); `tools/replay-smoke.mjs` (`npm run check:replay`, in gate + CI) replays it
+  headlessly in a fresh world and demands both hashes. The codec is a single shared
+  implementation (`web/src/scroll-codec.js`) between game and verifier.
+- Design points the audit forced: tick counts are *recorded* per frame (the live float
+  accumulator is not re-derived — µs quantization drift would flip boundary ticks);
+  stream calls are recorded because residency is hashed state and the live call count is
+  a wall-clock budget; edits apply through `hua_place_block` + `relight` (the hand's own
+  path — `shaped` bits differ from `set_block`); post-last-frame edits/ops (an export
+  clicked between frames) apply after the replay loop.
+- Evidence: scripted session (600 frames, 253 ticks, 39 edits incl. 2 hand-poured lava,
+  fly/respawn, reach 2→3→2) → 20,212-byte scroll → identical state/player hashes in ~1 s.
+  Negatives: flipped byte / tampered look diverge the player hash; truncated file fails
+  the length check; `source_k` pin +1 K in `sim::step` diverges the state hash. Two
+  probes discarded as unable to bite (ICE bypass — no ice near this seed's spawn;
+  `process_liquid` pin — overwritten by `step()`'s hot-set pin): recorded in D21.
+  Kernel-smoke 89/89 (scroll-export checks); golden untouched at `d7181c2d705d9161`.
+- Gates: `npm run gate` (now incl. replay) all pass locally; CI run `51624692332` for
+  this commit **green**, both jobs.
+- **Post-S4 end-to-end audit (same day)** — one critical catch: the recorder stamped
+  edits/ops/streams/seal with main.ts's `frames` counter, which the FPS meter resets
+  every 500 ms — every live scroll from a session over ~1 s had wrapping frame indices
+  (the headless tool never used that counter, so CI stayed green). The recorder now uses
+  its own monotonic `scrollFrame`. Also fixed: replay boot now mirrors the game's
+  pre-frame `unstick` (spawn-inside-foliage parity); the export blob URL is revoked after
+  a grace period (immediate revoke can cancel the download in Firefox); exports from a
+  restored save now warn at export time that replay-from-seed cannot match; the codec
+  rejects structurally impossible scrolls at decode (steps≠frames, zero stream calls,
+  out-of-range stamps); the tool gained a zero-frame (empty) scroll self-check. Verified
+  by a cold `npm run gate` (wiped target + wasm) and a 200-case codec round-trip fuzz.
+  CI run `51625355850` **green**, both jobs.
+
+### 2026-12-24 (S7: the Book asks — progression by knowledge)
+
+- The playable loop Hua always described: the Book of Transformations now *asks* for six
+  transformations (stone from the sea, it catches, a garden, glass from sand, it boils,
+  quenched). First witness completes an ask and puts new matter in the hand — fire, lava,
+  ice, glass, cobble were free in the palette; now they are earned. Starter hand: dirt,
+  stone, sand, water, log, seed, planks. Rules are pure (`web/src/asks.js`, shared with
+  `tools/asks-smoke.mjs`: 46 checks in gate + CI); completion is order-free, once-only;
+  legacy Book saves migrate by entry-proven completion so existing players lose nothing.
+- Kernel change (one row): sand declares `melt 1100 → GLASS`. Chosen by probe: at 1200 K
+  sand *in* lava melts but sand beside one lava cell equilibrates at 1161 K — unreachable;
+  at 1100 K both paths work (glass at tick 31 beside a single lava cell) and fire (900 K)
+  still cannot reach it. The closure battery auto-grew 88 → 90 cases from the row change;
+  golden unchanged (its scenario never heats sand). Laws panel updated to teach it.
+- Client: Book panel renders the asks with hints and completion state; hotbar dims locked
+  slots and refuses selection with a pointer to the Book; completion announces + toasts
+  the unlock by name. No kernel behaviour changes beyond the sand row.
+- Gates: `npm run gate` (now incl. asks) all pass locally; CI run `51626919412` for this
+  commit **green**, both jobs.

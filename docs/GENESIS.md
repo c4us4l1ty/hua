@@ -29,19 +29,25 @@ From the brief, made concrete:
 A block type is **one row**, never a module. The slice's table (initial values are placeholders to
 be tuned, each with a unit):
 
+Fields as built in `crates/hua-core/src/blocks.rs` (reconciled 2026-12-24, D19 — the
+earlier sketch promised `density`/`specific_heat` fields that never existed; what
+exists is below, and policy R7 keeps every field read):
+
 | Field | Meaning | Example (water) |
 | --- | --- | --- |
-| `id` | u16 index | 3 |
-| `phase` | Solid / Liquid / Gas | Liquid |
-| `density` | kg m⁻³ (buoyancy, gravity) | 1000 |
-| `flammable` | 0..1 fuel value | 0 |
-| `hardness` | seconds to mine | — |
-| `conductivity` | W m⁻¹ K⁻¹ (heat spread) | 0.6 |
-| `specific_heat` | J kg⁻¹ K⁻¹ | 4186 |
-| `melt_point` / `boil_point` | K (phase change) | 273 / 373 |
+| `id` | u16 index | 5 |
+| `kind` | SOLID / LIQUID / GAS / FIRE — which sim processor runs | LIQUID |
+| `solid` / `opaque` / `blend` / `liquid` | blocks movement / culls faces + blocks light / transparent pass / mesh + swimming | false / false / true / true |
+| `flammable` | 0..255 fuel value | 0 |
+| `hardness` | 0 instant … 255 unbreakable | 0 |
+| `conductivity` / `heat_capacity` | 0..255 heat spread / thermal mass (128 = the reference exchange) | 80 / 255 |
+| `melt`→`melt_to`, `boil`→`boil_to` | K threshold + target id at/above it; 0 = never | — / 373→steam |
+| `freeze`→`freeze_to` | K threshold + target id at/below it (freeze/condense/set); hysteresis lives in these rows | 270→ice |
 | `emissive` | 0..15 light level | 0 |
-| `opacity` | 0..15 light attenuation | 0 (transparent) |
-| `colour` | pigment, owned by the client (`web/src/matter.ts`) | #86a9aa |
+| `source_k` / `spawn_k` | temperature held while existing / temperature at creation; 0 = none / ambient | 0 / 0 |
+| `flow_period` / `spread` | liquids: ticks between flow steps / sideways range in cells | 1 / 6 |
+| `gravity` / `plant` | falls / grows | false / false |
+| `colour` | pigment, owned by the client (`web/src/matter.ts`) | #1f3c50 |
 
 The **authored budget** is roughly 20–40 block rows and a rule set of similar size. Everything the
 player can see, mine, burn, flood or grow is a *consequence* of that table.

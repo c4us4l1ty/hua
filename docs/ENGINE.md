@@ -40,8 +40,12 @@ A layer may only import from below. The kernel never draws; the renderer never s
 
 ### 3.2 Material table
 
-One `Material` per block id (see [`GENESIS.md`](GENESIS.md) §2). `static MATERIALS: [Material; N]`.
-A new block is a new row — never a new code path.
+One `Mat` per block id (see [`GENESIS.md`](GENESIS.md) §2 for the fields as built).
+`static MATS: [Mat; N]` in `blocks.rs`. A new block is a new row — never a new code
+path: the sim dispatches on the row's `kind`, and phase change, heat sources, spawn
+temperatures and liquid pacing/spread are all read from the row ([`DECISIONS.md`](DECISIONS.md)
+D19). Policy R7 fails the build if any field stops being read, so the table cannot
+silently rot back into decoration.
 
 ## 4. Determinism
 
@@ -51,9 +55,35 @@ A new block is a new row — never a new code path.
 | No hash-order dependence | No `HashMap` in the kernel; indexed structures only. |
 | Time is an argument | `tick: u64`; no `Instant::now`. |
 | Fixed tick | Simulation advances in whole ticks; rendering presents the last state. |
-| Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash. |
+| Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash (`tools/kernel-smoke.mjs`). |
+| Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrapped 2026-12-24 at `67a5db64c87343ac`; re-bootstrapped the same day for S1
+(table-driven laws, [`DECISIONS.md`](DECISIONS.md) D19) at `d7181c2d705d9161`. |
+| Table and behaviour agree, and the sim is closed under its laws | Closure battery: `tools/closure-smoke.mjs` (`npm run check:closure`) generates spawn/phase/inert/source expectations from `hua_material_rows` and drives the real world; a seeded soak must reproduce its hash with ids, temperatures and events in bounds and no created bedrock ([`DECISIONS.md`](DECISIONS.md) D20). |
+| A played session replays to the same world | Proof-of-Transformation: `tools/replay-smoke.mjs` (`npm run check:replay`) records a scripted session through the real step/hand/stream/tick path, seals it as a HUS1 scroll (quantized steps with per-frame tick counts, tick+frame-stamped edits, per-frame stream calls+reach, fly/respawn ops) under `hua_state_hash` + `hua_player_state_hash`, and replays it headlessly in a fresh world demanding both hashes; a tampered step and a mutated kernel law must both diverge. The Book of Transformations exports the same scroll from live play ([`DECISIONS.md`](DECISIONS.md) D21). |
+| Knowledge becomes new matter | The Book's asks: `tools/asks-smoke.mjs` (`npm run check:asks`) pins the progression rules in `web/src/asks.js` — the starter set, six ask triples (from→to by cause) with their unlocks, once-only order-free completion, legacy-save migration by entry-proven completion, and starter ∪ unlockable = the hotbar palette exactly. The client dims locked slots; the kernel is untouched except the sand row's declared `melt 1100 → GLASS` ([`DECISIONS.md`](DECISIONS.md) D22). |
+| The rules above are grep-enforced | `ci/kernel-policy.sh`, rules R1–R7 (R7: no dead `Mat` field), run locally (`npm run check:policy`) and in CI ([`DECISIONS.md`](DECISIONS.md) D18, D19). |
 
-Post-slice, this becomes a golden hash (native vs wasm) as in odderon.
+**Floats, classified (2026-12-24, D18).** Only code that can change stored state must agree
+bit-for-bit across targets; everything else may differ in the last ulp harmlessly.
+
+- **STATE** — worldgen, sim, light, save (`blocks.rs`, `noise.rs`, `save.rs`, `sim.rs`,
+  `world.rs`): no host transcendentals and no `mul_add` (policy R1/R5), seeded integer
+  hashing, `BTreeSet`-ordered worklists (R3). One grandfathered exception: the arrival
+  track's `(dz * 0.45).sin()` in `world.rs`. Replacing it changes generated land, which
+  breaks HUA3 saves ([`DECISIONS.md`](DECISIONS.md) D12); it must go away at the next
+  worldgen/save-format change. Policy R1 exempts exactly that line and nothing else.
+- **PRESENTATION** — `paint.rs`, `mesh.rs`, `view.rs`, `sky.rs`, `particles.rs`: libm
+  freely; deliberately not golden-covered. A differing last ulp changes pixels, not state.
+- **BORDERLINE** — `player.rs` (f64 `sin`/`cos` over yaw/pitch): not exercised by the
+  golden scenario. The transformation scroll (D21) logs quantized inputs (look to µrad,
+  dt to µs) plus the tick count each frame ran, so a same-kernel replay reproduces the
+  player bit-for-bit; cross-target agreement *through the player* is still not gated —
+  golden covers the pure sim, replay covers the session, on one target at a time.
+
+An intentional worldgen/sim/light change — or a change to the scenario in
+`crates/hua-core/src/golden.rs` — changes the golden hash. Update `tools/golden.txt`
+(`node tools/golden.mjs --update`) and say why in the same commit. An unintentional
+change is a bug with a number attached.
 
 ## 5. Worldgen
 

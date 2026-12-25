@@ -1,0 +1,51 @@
+# Hua CI (DECISIONS D18). Mirrors the local record: `npm run gate` runs the
+# same commands. The workflow is kept to fast, deterministic gates only —
+# frame rate on baseline hardware cannot be gated here (PERFORMANCE §7).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    name: kernel policy + typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Kernel policy (grep gates R1-R7)
+        run: bash ci/kernel-policy.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npm run typecheck
+
+  gates:
+    name: wasm gates (smoke, perf, golden)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - name: Install Rust (@rustbin, local toolchain of record)
+        run: npm run rust:install
+      - name: Build the kernel to wasm
+        run: npm run build:wasm
+      - name: Kernel smoke (behavioural ABI checks)
+        run: node tools/kernel-smoke.mjs
+      - name: Closure battery + soak (table-generated expectations)
+        run: node tools/closure-smoke.mjs
+      - name: Proof-of-Transformation replay (record, encode, replay, hash)
+        run: node tools/replay-smoke.mjs
+      - name: The Book's asks (progression rules, starter/unlock map)
+        run: node tools/asks-smoke.mjs
+      - name: Perf smoke (CPU-side costs)
+        run: node tools/perf-smoke.mjs
+      - name: Golden hash (native == wasm == committed)
+        run: node tools/golden.mjs

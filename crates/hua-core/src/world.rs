@@ -1124,11 +1124,13 @@ fn put(chunk: &mut Chunk, base: (i32, i32, i32), x: i32, y: i32, z: i32, id: u16
 
 #[inline]
 pub fn block_default_temp(id: u16) -> i16 {
-    match id {
-        LAVA => 1300,
-        FIRE => 900,
-        // above the boil, so it lives a while before it cools and falls
-        STEAM => 400,
-        _ => AMBIENT_K,
+    // The row's spawn temperature (D19): sources spawn at their source
+    // temperature; steam spawns at 400 K, above its condense point, so it
+    // lives a while before it cools and falls back. 0 means ambient.
+    let spawn = MATS[id as usize].spawn_k;
+    if spawn > 0 {
+        spawn
+    } else {
+        AMBIENT_K
     }
 }

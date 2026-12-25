@@ -8,6 +8,7 @@ import { UI, Book, paintGlyphs } from './ui';
 import { MATTER } from './matter';
 import { Particles } from './particles';
 import { Sfx } from './audio';
+import { ScrollRecorder, encodeScroll, hashHex, OP_TOGGLE_FLY, OP_RESPAWN } from './scroll';
 
 const WASM_URL = 'hua_core.wasm';
 const DB_NAME = 'hua';
@@ -152,7 +153,8 @@ async function main(): Promise<void> {
   const potatoGpu = params.has('potato') || POTATO_GPU_RE.test(gpuName);
   const renderer = new Renderer(canvas, kernel, { antialias: !potatoGpu });
   const ui = new UI();
-  const book = new Book($('book-list'), $('book-count'));
+  const book = new Book($('book-list'), $('book-count'), $('book-asks'));
+  ui.setUnlocked(book.unlockedIds());
   const particles = new Particles(kernel);
   const sfx = new Sfx(kernel);
   const colorOf = (id: number): [number, number, number] => {
@@ -250,9 +252,18 @@ async function main(): Promise<void> {
   let last = performance.now();
   let fps = 0;
   let frames = 0;
+  // The scroll's frame counter (D21): monotonic for the whole session. This
+  // must NOT be `frames` — the FPS meter below resets that one every 500 ms,
+  // which would wrap every recorded frame index (found in the S4 audit; the
+  // headless tool never used the FPS counter, so CI could not see it).
+  let scrollFrame = 0;
   let fpsT = last;
   let highlight: RayHit | null = null;
   let simTicks = 0;
+  // The transformation scroll (DECISIONS D21): every step, edit, stream and
+  // control op of the session, so it can be replayed headlessly to the same
+  // state hash. Fed from the loop below; sealed by the Book's export.
+  const scrollLog = new ScrollRecorder();
   // Periodic autosave (120 s, only when the world changed since the last save):
   // the hidden-tab and unload saves cover the common exits; this covers a crash.
   let dirtySinceSave = false;
@@ -264,6 +275,7 @@ async function main(): Promise<void> {
   const doBreak = () => {
     const at = player.dig();
     if (!at) return;
+    scrollLog.edit(simTicks, scrollFrame, at.x, at.y, at.z, 0);
     dirtySinceSave = true;
     particles.breakBurst(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.breakBlock(at.id);
@@ -271,6 +283,7 @@ async function main(): Promise<void> {
   const doPlace = () => {
     const at = player.place(ui.selectedBlock());
     if (!at) return;
+    scrollLog.edit(simTicks, scrollFrame, at.x, at.y, at.z, at.id);
     dirtySinceSave = true;
     particles.placePuff(at.x + 0.5, at.y + 0.5, at.z + 0.5, colorOf(at.id));
     sfx.placeBlock(at.id);
@@ -280,9 +293,11 @@ async function main(): Promise<void> {
   input.onPlace = doPlace;
   input.onSelectSlot = (i) => ui.setSelected(i);
   input.onToggleFly = () => {
+    scrollLog.op(scrollFrame, OP_TOGGLE_FLY);
     ui.toast(player.toggleFly() ? 'Fly on' : 'Fly off');
   };
   input.onRespawn = () => {
+    scrollLog.op(scrollFrame, OP_RESPAWN);
     player.respawn();
     ui.toast('Back at spawn');
   };
@@ -325,6 +340,34 @@ async function main(): Promise<void> {
     });
   };
 
+  // The Book's export (DECISIONS D21): seal the session so far — seed, every
+  // step, edit, stream and op, and the hashes replay must reproduce — and
+  // offer it as a file. `npm run check:replay` is the verifier.
+  const exportScroll = (): void => {
+    const data = scrollLog.seal(kernel.seed, simTicks, scrollFrame, kernel.stateHash(), player.stateHash());
+    const bytes = encodeScroll(data);
+    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hua-scroll-${data.seed.toString(16)}-${data.ticks}t.hus`;
+    a.click();
+    // Revoking at once can cancel the download before the browser takes the
+    // blob (seen in Firefox); a few seconds' grace costs nothing.
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    ui.toast(
+      `Scroll exported (${(bytes.length / 1024).toFixed(1)} KB, ${data.frames} frames, ${data.ticks} ticks) — ` +
+      `state ${hashHex(data.stateHash)}` +
+      // A restored world did not begin at its seed, so a replay from the seed
+      // alone cannot reproduce it; say so at export, not at verification.
+      (restored ? ' — note: this visit began from a saved world, so replay-from-seed will not match.' : ''),
+    );
+  };
+  $('btn-scroll').addEventListener('click', (e) => {
+    e.stopPropagation(); // the panel itself closes on click; the export must not
+    exportScroll();
+  });
+
   const gpuText = (): string => {
     if (!renderer.gpuTimer.supported) return 'n/a';
     const ms = renderer.gpuTimer.median();
@@ -337,7 +380,16 @@ async function main(): Promise<void> {
     if (events.length > 0) dirtySinceSave = true;
     for (let i = 0; i < events.length; i += 6) {
       const [x, y, z, from, to, cause] = events.subarray(i, i + 6);
-      if (book.witness(from, to, cause)) {
+      const res = book.witness(from, to, cause);
+      if (res.completed) {
+        ui.announce(Book.line(from, to, cause));
+        sfx.discovery(from, to);
+        ui.setUnlocked(book.unlockedIds());
+        const unlock = res.completed.unlocks;
+        ui.toast(unlock !== null
+          ? `The Book asks no more: ${res.completed.title} — ${MATTER[unlock].name} joins your hand.`
+          : `The Book asks no more: ${res.completed.title}. The Book is satisfied — for now.`);
+      } else if (res.fresh) {
         ui.announce(Book.line(from, to, cause));
         sfx.discovery(from, to);
       }
@@ -357,9 +409,11 @@ async function main(): Promise<void> {
     const dt = Math.min(rawDt, 0.1);
     last = now;
 
+    let steppedOk = false;
     try {
       // Landing dust and thud, footsteps, and the splash of entering water.
       const events = player.step(input.input, dt);
+      steppedOk = true;
       const [x, y, z] = player.pos;
       if (events & LANDED) {
         particles.landDust(x, y + 0.1, z, colorOf(player.landedOn));
@@ -377,7 +431,9 @@ async function main(): Promise<void> {
     input.consumeLook();
     particles.update(dt);
 
+    let ticksThisFrame = 0;
     if (!simBroken) {
+      const ticksBefore = simTicks;
       try {
         kernel.setPlayer(player.pos[0] | 0, player.pos[2] | 0);
         simAcc += dt;
@@ -387,6 +443,7 @@ async function main(): Promise<void> {
           simAcc -= SIM_DT;
           if (entered) tod = (tod + SIM_DT / DAY_SECONDS) % 1;
         }
+        ticksThisFrame = simTicks - ticksBefore;
         witness();
       } catch (err) {
         simBroken = true;
@@ -396,11 +453,14 @@ async function main(): Promise<void> {
       }
     }
 
+    if (steppedOk) scrollLog.step({ ...player.lastStep, ticks: ticksThisFrame });
+
     try {
       const budgetMs = coarsePointer
         ? (rawDt > 0.04 ? 1.5 : 3)
         : (rawDt > 0.05 ? 2 : 7);
       renderer.stream(player.pos[0], player.pos[2], renderDist, budgetMs);
+      scrollLog.stream(scrollFrame, renderer.streamCalls, renderDist);
 
       highlight = player.aim();
       if (highlight) particles.smoulder(highlight.x, highlight.y, highlight.z);
@@ -413,6 +473,7 @@ async function main(): Promise<void> {
     }
 
     frames++;
+    scrollFrame++;
     if (now - fpsT > 500) {
       fps = (frames * 1000) / (now - fpsT);
       frames = 0;

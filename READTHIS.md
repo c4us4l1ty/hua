@@ -160,11 +160,11 @@ And perhaps the strongest formulation is:
 Don't give players a universe containing an infinite number of things to build. Give them a universe containing a finite set of sufficiently powerful primitives from which an effectively unbounded number of things can emerge.
 
 That is a much more interesting target.
-But I would challenge one assumption before you build anything: Do not make scientific realism the objective. Make generative power the objective.
+But I would challenge one assumption before you build anything: Do not make generative power without realism the objective. Make **generative power with realism** the objective.
 
-A perfectly realistic simulation that produces little interesting behavior is inferior to a carefully abstracted simulation that allows players to discover genuinely surprising mechanisms.
-The measure of success isn't how accurately you reproduce our universe.
-It is how much previously unanticipated possibility your rules generate.
+A perfectly realistic simulation that produces little interesting behavior is still inferior to one that combines surprising mechanisms with physically grounded laws.
+The measure of success is not how accurately you reproduce our universe alone.
+It is how much previously unanticipated possibility your rules generate **while keeping physical claims measured, computed, or explicitly labelled**.
 That, I think, is the game you would be most intellectually inclined to make.
 
 My other project you might find helpful: https://github.com/c4us4l1ty/odderon. And we don't have much time in building this game so use research and open sourced things/ other repos...and the most important thing is DLSS5 level graphics on intel UHD 4GB potato machine and Android 8+. That is the baseline for 60fps. And Hua should be able to run in a browser. Like https://github.com/c4us4l1ty/odderon use rust...etc and you may copy things you like from there as well...

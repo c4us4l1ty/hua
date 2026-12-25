@@ -2,4 +2,4 @@
 # Produced by tools/golden.mjs from crates/hua-core/src/golden.rs (seed 12345).
 # An intentional worldgen/sim/light change updates this file in the same commit,
 # with the reason recorded in the docs. An unintentional change is a bug with a number attached.
-d7181c2d705d9161
+480997ddec6f82d4

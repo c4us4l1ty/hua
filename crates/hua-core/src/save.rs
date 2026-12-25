@@ -246,6 +246,7 @@ impl World {
                 c.data[i] = ((cell & AGE) >> 8) as u8;
                 c.shaped[i / 64] |= ((cell & HAND != 0) as u64) << (i % 64);
                 c.temp[i] = crate::world::block_default_temp(c.blocks[i]);
+                c.temp_residual[i] = 0.0;
                 if cell & AWAKE != 0 {
                     let (lx, ly, lz) = (i as i32 % CHUNK, i as i32 / (CHUNK * CHUNK), i as i32 / CHUNK % CHUNK);
                     self.enqueue(cx * CHUNK + lx, cy * CHUNK + ly, cz * CHUNK + lz);

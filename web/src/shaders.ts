@@ -16,16 +16,36 @@ uniform vec3 u_sun;        // towards the light
 uniform vec3 u_sunColor;
 uniform vec3 u_ambSky;
 uniform vec3 u_ambGround;
-uniform vec2 u_sunTan;     // tangent of the light's elevation; 0 morning side, 1 evening side
+uniform vec2 u_sunTan;     // elevation tangent; azimuth sector 0..4 (N,E,S,W)
 uniform vec3 u_zenith;
 uniform vec3 u_horizon;
 uniform vec3 u_air;
 uniform vec3 u_mist;
 uniform float u_night;
 
-// 1 in the light, 0 behind a ridge or a tree. 'horizon' is 0..1 for tangents 0..2.
+// Four cardinal horizon tangents are packed as four nibbles in two bytes.
+// Decode and interpolate the sector selected by the real light azimuth.
+float horizonTangent(vec2 packed) {
+  float a = floor(packed.x * 255.0 + 0.5);
+  float b = floor(packed.y * 255.0 + 0.5);
+  float h0 = mod(a, 16.0);
+  float h1 = floor(a / 16.0);
+  float h2 = mod(b, 16.0);
+  float h3 = floor(b / 16.0);
+  float sector = clamp(u_sunTan.y, 0.0, 3.999999);
+  float i = floor(sector);
+  float f = fract(sector);
+  float h = h0;
+  if (i < 0.5) h = mix(h0, h1, f);
+  else if (i < 1.5) h = mix(h1, h2, f);
+  else if (i < 2.5) h = mix(h2, h3, f);
+  else h = mix(h3, h0, f);
+  return h * (2.0 / 15.0);
+}
+
+// 1 in the light, 0 behind a ridge or a tree.
 float sunlit(vec2 horizon) {
-  float h = mix(horizon.x, horizon.y, u_sunTan.y) * 2.0;
+  float h = horizonTangent(horizon);
   return clamp((u_sunTan.x - h) * 4.0 + 0.6, 0.0, 1.0);
 }
 

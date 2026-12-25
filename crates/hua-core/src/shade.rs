@@ -1,9 +1,9 @@
 // Sun shadows, settled per vertex when a chunk is meshed.
 //
-// The sun rises in the west (-x) and sets in the east (+x), leaning south, so a
-// point's shadow through the whole day follows from two numbers: how high the
-// land and trees stand towards sunrise, and towards sunset. Each is kept as the
-// tangent of that horizon angle; the shaders compare it with the sun's.
+// Four cardinal horizon tangents are baked per vertex (north, east, south,
+// west). The frame's real solar azimuth selects and interpolates between them
+// in the shader. Two bytes hold all four values as nibbles, so the existing
+// mesh, tuft, far-vertex and far-tree ABI strides do not change.
 
 use crate::blocks::*;
 use crate::world::{World, CHUNK, WCX, WORLD_H};
@@ -14,8 +14,16 @@ const HALF: i32 = SPAN / 2;
 
 /// Distances, in blocks, at which the line to the sun is tested.
 const STEPS: [f32; 12] = [1.1, 2.1, 3.3, 4.7, 6.4, 8.5, 11.0, 14.0, 18.0, 23.0, 30.0, 40.0];
-/// How far the sun's path leans south (z per unit x); `sky.rs` lights with the same.
-pub const SUN_LEAN: f32 = 0.45;
+/// Cardinal directions in world coordinates: north (-z), east (+x), south
+/// (+z), west (-x). This order is also the shader's azimuth interpolation order.
+pub const HORIZON_DIRECTIONS: [(f32, f32); 4] = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
+
+/// Pack four horizon tangents (0..2) into two bytes, four bits per tangent.
+/// The shader decodes with the same 0..15 -> 0..2 mapping.
+pub fn pack_horizons(h: [f32; 4]) -> [u8; 2] {
+    let q = h.map(|v| (v.clamp(0.0, 2.0) * 7.5).round() as u8);
+    [q[0] | (q[1] << 4), q[2] | (q[3] << 4)]
+}
 
 #[inline]
 fn casts(id: u16) -> bool {
@@ -104,15 +112,16 @@ impl World {
         a + (b - a) * v
     }
 
-    /// Tangents of the horizon towards sunrise and sunset, as bytes (255 = 2.0).
+    /// Packed tangents towards north, east, south and west. The rays are axis
+    /// aligned, so this is deterministic arithmetic and needs no solar libm on
+    /// the STATE path. The presentation layer chooses the direction from the
+    /// actual sun azimuth.
     pub fn horizons(&self, p: [f32; 3]) -> [u8; 2] {
-        let k = 1.0 / (1.0 + SUN_LEAN * SUN_LEAN).sqrt();
-        [-1.0f32, 1.0].map(|side| {
-            let (dx, dz) = (side * k, SUN_LEAN * k);
-            let rise = STEPS
-                .iter()
-                .fold(0.0f32, |rise, &t| rise.max((self.top(p[0] + dx * t, p[2] + dz * t) - 0.8 - p[1]) / t));
-            (rise.min(2.0) * 127.5) as u8
-        })
+        let h = HORIZON_DIRECTIONS.map(|(dx, dz)| {
+            STEPS.iter().fold(0.0f32, |rise, &t| {
+                rise.max((self.top(p[0] + dx * t, p[2] + dz * t) - 0.8 - p[1]) / t)
+            })
+        });
+        pack_horizons(h)
     }
 }

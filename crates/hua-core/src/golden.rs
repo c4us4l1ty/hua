@@ -83,6 +83,7 @@ pub fn scenario_hash(seed: u64) -> u64 {
             fold(&mut h, c.light[i] as u64);
             fold(&mut h, c.glow[i] as u64);
             fold(&mut h, (c.temp[i] as u16) as u64);
+            fold(&mut h, c.temp_residual[i].to_bits());
             fold(&mut h, c.data[i] as u64);
         }
     }

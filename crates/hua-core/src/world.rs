@@ -33,6 +33,9 @@ pub struct Chunk {
     /// Light cast by fire and lava 0..15, kept apart so it can stay warm at night.
     pub glow: Vec<u8>,
     pub temp: Vec<i16>,
+    /// Fractional kelvin retained by the heat solver. The public temperature
+    /// remains `temp`; this is transient state and is not part of HUA3 saves.
+    pub temp_residual: Vec<f64>,
     pub data: Vec<u8>,
     /// One bit per cell: matter set down by hand, which keeps a true edge.
     pub shaped: [u64; CHUNK_VOL / 64],
@@ -47,6 +50,7 @@ impl Chunk {
             light: vec![0; CHUNK_VOL],
             glow: vec![0; CHUNK_VOL],
             temp: vec![AMBIENT_K; CHUNK_VOL],
+            temp_residual: vec![0.0; CHUNK_VOL],
             data: vec![0; CHUNK_VOL],
             shaped: [0; CHUNK_VOL / 64],
             emitters: Vec::new(),
@@ -343,6 +347,7 @@ impl World {
             // of a flow, nor its temperature.
             chunk.data[idx] = 0;
             chunk.temp[idx] = block_default_temp(id);
+            chunk.temp_residual[idx] = 0.0;
             old
         };
         self.modified[s] = true;

@@ -875,3 +875,32 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   in this pattern: ice Ih density (row 917.0 vs the 916.7 convention), the steam gas cp/k pair,
   the basalt fusion class, then the plank/log rows D38 named. `Measured` stays unavailable until
   a source revision is pinned. Fusion and emissivity stay Assumed here by construction.
+
+### 2027-01-01 (Day 3, increment 12 — steam derived at its spawn point; ice corrected)
+- **The rung:** the D39 derivation pattern carries to the water-adjacent rows. Steam's
+  density/cp/k are derived from the cited EOS at the row's declared 400 K / 1 atm spawn point
+  (0.5549 kg/m³, 2009.3 J/kg/K, 0.02683 W/m/K — was 0.60 / 2080 / 0.025 assumed); emissivity
+  stays `Unknown` by construction. Ice Ih density corrected 917.0 → 916.7 kg/m³ to the quoted
+  convention band already committed in `physics.rs::RHO_ICE_KG_M3` (quoted, not re-derived).
+- **Gate:** native **64/64**. **Golden deliberately re-bootstrapped** `11728459cacbe245` →
+  `5c2f3b7dfaad16b5`; ledger `b10216a9231a0f5a` → **`e54a8d894ee92d78`** (faces 951,907 →
+  951,917 (+10); 2,050 OPEN terms; 0 refusals; closed book bitwise unchanged). Replay UNCHANGED
+  `6a63a154cf37a4f8`; soak UNCHANGED `2727b72af398ece7`; closure 94 green; asks/perf green.
+- **Honest meter:** the rest of the table is still Assumed-class (the basalt fusion class,
+  the fuel-row densities, the plant canopy approximation) — each now gate-verified for the
+  same treatment whenever a cited method is committed for it. No row anywhere claims
+  measurement.
+
+### 2026-01-01 (Day 3, increment 13 — the Book asks for a seventh transformation)
+- **The rung:** D31/D35/D39/D40 made steam fully honest matter; the world already performs
+  condensation — so the Book now asks for it. `It condenses` (`it-condenses`): witness
+  `STEAM → WATER` by cause `COLD` (deterministic — the freeze-side path), unlocking `汽`
+  steam in the hand. The capstone stays `Quenched`; palette grows to 17 ids.
+- **Touched:** `web/src/asks.js` (one data row), `web/src/matter.ts` (PALETTE append),
+  `tools/asks-smoke.mjs` (PALETTE mirror + header note), ENGINE/GAME-DESIGN asks rows,
+  DECISIONS D41. **Kernel untouched** — the ask witnesses an existing law; no golden/ledger/
+  replay/soak hash moves; asks-smoke now reports the seventh triple (completion, unlock,
+  once-only) green. Asks remain the world's own verbs — no scripted completions.
+- **Honest meter:** two further deterministic asks are now *possible* and remain unclaimed
+  (snow crust by COLD on cold matter; ash by SPENT). The asks stay small on purpose —
+  they are the world's verbs, not a quest track.

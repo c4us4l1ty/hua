@@ -75,4 +75,4 @@ export const CAUSES: { glyph: string; text: string }[] = [
 ];
 
 /** What the player can bring into being, in palette order. */
-export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30];
+export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18];

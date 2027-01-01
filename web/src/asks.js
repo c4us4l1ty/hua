@@ -20,6 +20,8 @@ export const STARTER_UNLOCKS = [2, 1, 4, 5, 6, 22, 11, 27, 28, 29, 30]; // dirt 
 /**
  * The asks, in the order the Book teaches them (completion is order-free).
  * `unlocks` is a block id joining the hand, or null for the capstone.
+ * Seven asks; the seventh (it-condenses, D41) answers the D31/D35 steam arc
+ * the world was always going to perform.
  */
 export const ASKS = [
   { id: 'stone-from-sea', title: 'Stone from the sea', hint: 'Pour water into a lava lake.', from: 16, to: 1, cause: 3, unlocks: 17 },
@@ -27,6 +29,7 @@ export const ASKS = [
   { id: 'a-garden', title: 'A garden', hint: 'Plant a seed on soil, in the light, with water near.', from: 22, to: 23, cause: 7, unlocks: 15 },
   { id: 'glass-from-sand', title: 'Glass from sand', hint: "Bury sand in lava's heat until it shines.", from: 4, to: 14, cause: 1, unlocks: 14 },
   { id: 'it-boils', title: 'It boils', hint: 'Hold water against great heat.', from: 5, to: 18, cause: 1, unlocks: 12 },
+  { id: 'it-condenses', title: 'It condenses', hint: 'Hold steam against cold stone until it pays its price.', from: 18, to: 5, cause: 2, unlocks: 18 },
   { id: 'quenched', title: 'Quenched', hint: 'Drown a flame.', from: 17, to: 0, cause: 6, unlocks: null },
 ];
 

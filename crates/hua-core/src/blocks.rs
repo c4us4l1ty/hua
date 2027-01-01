@@ -210,6 +210,22 @@ impl Mat {
 /// (emissivity of a liquid surface) kept Assumed with its declared basis.
 /// Every value was read from CoolProp 8.2.0 on 2027-01-01, not typed in from
 /// memory; the densities the game shows are the method's, not ours.
+/// The steam row, derived at its declared spawn point (D40) — the same
+/// cited method as the water row, applied to the vapour at 400 K / 1 atm.
+/// Emissivity stays honestly `Unknown` (no EOS supplies it for a gas and the
+/// world refuses to invent one); fusion is meaningless for a gas and stays
+/// `Unknown`.
+const fn steam_physical() -> PhysicalMat {
+    PhysicalMat {
+        density_kg_m3: Quantity::derived_static(0.5549439034904987, "kg m^-3", 5.0e-3, STEAM_EOS_METHOD),
+        specific_heat_j_kg_k: Quantity::derived_static(2009.2902478486992, "J kg^-1 K^-1", 5.0, STEAM_EOS_METHOD),
+        thermal_conductivity_w_m_k: Quantity::derived_static(2.683028972628991e-2, "W m^-1 K^-1", 5.0e-4, STEAM_EOS_METHOD),
+        emissivity: Quantity::unknown("dimensionless"),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
+    }
+}
+
 const fn water_physical() -> PhysicalMat {
     PhysicalMat {
         density_kg_m3: Quantity::derived_static(998.2071504679437, "kg m^-3", 1.0e-1, WATER_EOS_METHOD),
@@ -322,6 +338,12 @@ const fn air_physical() -> PhysicalMat {
 const WATER_EOS_METHOD: &str =
     "CoolProp 8.2.0 (PyPI wheel, x86_64), default 'Water' EOS; read 2027-01-01 \
      at 293.15 K, 101 325 Pa (liquid) / saturation at 368.15 K (valley T_sat, D35)";
+/// The steam row's own declared spawn point (400 K, 1 atm — D40): the row is
+/// derived where it actually exists, vapour just past its valley condense pin,
+/// not at some unrelated reference state.
+const STEAM_EOS_METHOD: &str =
+    "CoolProp 8.2.0 (PyPI wheel, x86_64), default 'Water' EOS, vapour at the row's \
+     declared spawn point (400.0 K, 101 325 Pa); read 2027-01-01";
 const LATENT_UNKNOWN: Quantity = Quantity::unknown("J kg^-1");
 /// Retained Assumed, deliberately: the cited method has no solid-phase EOS,
 /// and no source revision is pinned for the ice line — the Handbook band
@@ -392,7 +414,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(2500.0, 840.0, 1.0, 0.84, "soda-lime-glass-game-approximation")),
     // ice — melts 274 K to water
     m(true, false, true, false, KIND_SOLID, 0, 0, 30, 60, 128, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(917.0, 2100.0, 2.2, 0.97, "ice-game-bulk-approximation").with_latent(LATENT_WATER_FUSION, LATENT_UNKNOWN)),
+        .with_physical(assumed_physical(916.7, 2100.0, 2.2, 0.97, "ice-Ih-density-0C-916.7-CRC-band-quoted").with_latent(LATENT_WATER_FUSION, LATENT_UNKNOWN)),
     // lava — a heat source at 1300 K; sets to stone at 1150 K; flows every 3rd tick, falls only
     m(false, false, true, true, KIND_LIQUID, 0, 15, 0, 70, 160, 0, 0, 0, 0, 1150, STONE, 1300, 1300, 3, 0, false, false)
         .with_physical(assumed_physical(2600.0, 1000.0, 1.5, 0.90, "molten-basalt-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
@@ -401,7 +423,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(gas_physical(0.5, 1000.0, 0.05, "flame-gas-game-approximation")),
     // steam — spawns at 400 K (above the condense point, so it lives a while); condenses 368 K
     m(false, false, true, false, KIND_GAS, 0, 0, 0, 0, 32, 0, 0, 0, 0, 368, WATER, 0, 400, 0, 0, false, false)
-        .with_physical(gas_physical(0.60, 2080.0, 0.025, "steam-100C-game-approximation").with_latent(LATENT_UNKNOWN, LATENT_WATER_VAPOR)),
+        .with_physical(steam_physical().with_latent(LATENT_UNKNOWN, LATENT_WATER_VAPOR)),
     // gravel — falls
     m(true, true, false, false, KIND_SOLID, 0, 0, 50, 45, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
         .with_physical(assumed_physical(1700.0, 800.0, 0.30, 0.90, "dry-gravel-bulk-game-approximation")),
@@ -547,6 +569,23 @@ mod tests {
         assert!(matches!(w.emissivity.prov(), Prov::Assumed { .. }));
         assert!(matches!(w.latent_vaporisation_j_kg.prov(), Prov::Derived { .. }));
         assert!(matches!(w.latent_fusion_j_kg.prov(), Prov::Assumed { .. }));
+    }
+
+    #[test]
+    fn the_steam_row_is_derived_at_its_spawn_point_and_ice_matches_the_committed_convention() {
+        // D40: steam's density/cp/k are derived from the cited EOS where the
+        // row actually lives (400 K / 1 atm); the ice Ih density follows the
+        // quoted CRC convention band (quoted, not re-derived).
+        let steam = &MATS[STEAM as usize].physical;
+        assert_eq!(steam.density_kg_m3.value(), 0.5549439034904987);
+        assert_eq!(steam.specific_heat_j_kg_k.value(), 2009.2902478486992);
+        assert_eq!(steam.thermal_conductivity_w_m_k.value(), 2.683028972628991e-2);
+        for q in [&steam.density_kg_m3, &steam.specific_heat_j_kg_k, &steam.thermal_conductivity_w_m_k] {
+            assert!(matches!(q.prov(), Prov::Derived { .. }), "steam must carry the cited derivation");
+        }
+        assert!(matches!(steam.emissivity.prov(), Prov::Unknown));
+        assert_eq!(MATS[ICE as usize].physical.density_kg_m3.value(), 916.7);
+        assert!(matches!(MATS[ICE as usize].physical.density_kg_m3.prov(), Prov::Assumed { .. }));
     }
 
     #[test]

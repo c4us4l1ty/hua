@@ -47,6 +47,19 @@ assert.ok(approx(water[6], 0.5980123555234516), 'water conductivity from the cit
 assert.equal(water[8], 2, 'water conductivity is derived (D39)');
 assert.equal(water[9], 0.96);
 assert.equal(water[11], 3);
+const steam = material.slice(18 * 12, 19 * 12);
+// D40: the steam row's density, cp and conductivity are DERIVED from the
+// cited EOS (CoolProp 8.2.0, default 'Water', at the row's declared 400 K /
+// 101 325 Pa spawn point); emissivity stays an explicit declared unknown.
+assert.ok(approx(steam[0], 0.5549439034904987), 'steam density from the cited EOS');
+assert.equal(steam[2], 2, 'steam density is derived (D40)');
+assert.ok(approx(steam[3], 2009.2902478486992), 'steam cp from the cited EOS');
+assert.equal(steam[5], 2, 'steam cp is derived (D40)');
+assert.ok(approx(steam[6], 0.02683028972628991), 'steam conductivity from the cited EOS');
+assert.equal(steam[8], 2, 'steam conductivity is derived (D40)');
+assert.ok(Number.isNaN(steam[9]), 'steam emissivity stays unknown, never invented');
+assert.equal(steam[11], 4, 'steam emissivity is unknown');
+assert.equal(steam[10], Infinity);
 const air = material.slice(0, 12);
 assert.equal(air[2], 2, 'air density is derived from ISA');
 assert.equal(air[11], 4, 'air emissivity is unknown');

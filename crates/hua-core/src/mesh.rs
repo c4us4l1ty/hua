@@ -19,7 +19,8 @@
 // Vertex (20 B):
 //   0 i16 x, 2 i16 y, 4 i16 z     chunk-local position, 1/1024 block
 //   6 u8 kind | corner << 4
-//   7 u8 variant                  per-cell randomness; leaves: bit 0 = broadleaf
+//   7 u8 variant                  per-cell randomness; leaves: bit 0 = broadleaf;
+//                                bit 3 = film of dew (D37; plant rows excluded)
 //   8 i8 nx, 9 i8 ny, 10 i8 nz    unit normal × 127
 //  11 u8 material id
 //  12 u8 skylight, 13 u8 ambient occlusion, 14 u8 fire/lava glow, 15 u8 alpha
@@ -452,7 +453,13 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                 }
                 let m = mat(id);
                 let (wx, wy, wz) = (base[0] + lx, base[1] + ly, base[2] + lz);
-                let variant = (hash3(0x0ddb, wx, wy, wz) >> 24) as u8;
+                // Glisten, bit 3 of variant: a skin of dew on solid matter
+                // (D37). The fragment shader sheens sky-facing faces; the
+                // film itself is `data` grams on the cell.
+                let mut variant = (hash3(0x0ddb, wx, wy, wz) >> 24) as u8;
+                if m.kind == KIND_SOLID && !m.plant && w.get_data(wx, wy, wz) > 0 {
+                    variant |= 0x08;
+                }
                 let (sky, glow) = halo.light[hidx(lx, ly, lz)];
 
                 let centre = [wx as f32 + 0.5, wy as f32 + 0.5, wz as f32 + 0.5];

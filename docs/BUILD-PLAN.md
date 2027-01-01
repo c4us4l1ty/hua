@@ -690,3 +690,163 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   (not `Assumed`) material data is still open, per-fuel combustion enthalpy still waits on a
   declared voxel mass, and the Information rungs above memory (registers, branching, automation)
   are still open. This is the seventh honest rung of Phase 2.
+
+### 2027-01-01 (Phase 2 increment 8 — the valley breathes: sun, sky and the kernel's clock)
+
+- **Deliverable:** the world now has a thermal rhythm, and one clock owns it. The kernel
+  derives the time of day from its own tick counter (`world.rs`: `START_TOD = 0.32` dawn at tick 0,
+  `DAY_LENGTH_TICKS = 2880` — the client's committed 240 s day × 12 ticks/s — and `scene_tod`,
+  all `rem_euclid`, no new state beyond the tick it already had). The client no longer keeps a
+  second clock: it reads `hua_tod(w)` every frame, so the sun drawn and the sun the laws feel
+  cannot drift apart. The title screen stays at dawn because the kernel does not tick until the
+  valley is entered (the loop now gates on `entered`); a restored save opens at its own saved
+  hour, which is the time it actually was.
+- **The law (`sim.rs::step_sky` → `process_sky_exposure`):** every column in the gameplay
+  neighbourhood (the ±2 band the player awakens) has exactly one face open to the sky — its
+  topmost non-air cell — and that face is found by a bounded column scan every tick, *outside*
+  the matter queue (the queue hugs terrain; the sun does not care about queue policy). The face
+  absorbs clear-sky sunlight, weighted by the row's declared emissivity (Kirchhoff), and pays a
+  blackbody exchange with the effective night sky — both signed through
+  `thermo::surface_exchange_w`, ε from the material table, sun from a committed table, sky as
+  blackbody. Rows whose row carries no emissivity (gases, air, flame — the table says Unknown,
+  not zero) sit the increment out silently; that is a named gap, not a deployed zero. The new
+  joules fold through `deposit_latent`, so sun that would push a face past a phase plateau pays
+  the latent bill instead of inflating temperature. The exchange never blocks a transition and
+  books nothing to the closed books.
+- **Declared calibrations (new, this increment):**
+  - `SOLAR_SURFACE_W_M2` (thermo.rs): one floor-W/m² entry per minute of the 240-minute day —
+    the clear-sky horizontal flux at the declared scene calibration (27.7 N, day 80; the same
+    location/date as D25/D35). The kernel cannot call `physics.rs` from STATE (R1), so the table
+    is committed; a native test re-derives every entry from the live `surface_irradiance_w_m2` +
+    `solar_elevation_deg` (≤1 W/m² on all 240) — the table cannot drift silently. Sum over the
+    committed day: 74 947 W·min/m² (≈312 W/m² full-day average; ≈641 W/m² across the 117
+    above-horizon minutes).
+  - `SKY_EFFECTIVE_T_K = 245.0` (thermo.rs): clear, dry valley atmosphere. The valley haze would
+    raise it; the game has no weather model yet — declared, not measured.
+  - `SOLAR_RADIATIVE_GAME_FACTOR = 600.0` (thermo.rs): the visible day/night swing calibration.
+    Same class of honesty as `HEAT_TIME_SCALE` (a named `Assumed`, basis
+    `visible-day-night-thermal-swing`, σ large), and deliberately *not* unified with it — the
+    heat time-scale is conduction's. Measured from the sealed scene (seed 12345, STONE floating
+    at y = 80): dawn 293 K → 295 K (t 240) → 299 K (t 480) → ~301–305 K afternoon plateau
+    (t 720–1200) → 303, 301, 299, 297 K across the following night; i.e. a ~10–12 K daytime
+    swing that lags solar noon (thermal inertia), and a net +4–5 K/day drift toward the declared
+    clear-sky equilibrium (≈309 K for ε = 0.9, full-day absorption ≈281 W/m²). **Recorded, not
+    hidden:** the world warms toward the radiative equilibrium over several game days, exactly
+    as a clear-sky-only world with no weather, ocean or albedo feedback must. This is a
+    calibration for the readable swing, not a forecast.
+- **Ledger (OPEN, named, one entry per side per tick):** `sun absorbed (declared clear-sky
+  flux)` and `clear-sky radiation (declared exchange)` — aggregated over the ±2 columns, so the
+  golden account books ~2 terms per tick, not one per column. The closed books are untouched
+  (`net + chemical == 0` still holds bitwise); refusals stay 0.
+- **Touched:** world clock fields + `scene_tod` (world.rs), `SOLAR_SURFACE_W_M2`,
+  `SKY_EFFECTIVE_T_K`, `SOLAR_RADIATIVE_GAME_FACTOR`, `solar_surface_irradiance_w_m2`,
+  `surface_exchange_w` (thermo.rs), `step_sky`/`process_sky_exposure` (sim.rs — the only callers;
+  `process_cell` does *not* double-book), `hua_tod` export (lib.rs, C ABI), the web boundary
+  (`wasm.ts`, `main.ts` — the client tod variable is gone; `DAY_SECONDS` is gone). Freeze, fusion,
+  combustion, the information rows, worldgen, saves, the Book, asks, glyphs: untouched. No host
+  transcendentals in the law path (table read + f64 arithmetic); R1 green.
+- **Gate:** native **58/58** (new: `the_solar_table_matches_the_live_physics_every_minute` —
+  240/240 within 1 W/m²; `the_sky_exchange_is_signed_and_balanced` — signs, monotonicity in T,
+  NaN/zero emissivity refusal, minute wrap; `the_kernel_clock_starts_at_dawn_and_wraps_the_day`;
+  `a_sky_exposed_face_tracks_the_sun_across_one_committed_day` — peak−trough ≥ 2 K, afternoon
+  face above the 293 K reference, OPEN books written, 0 refusals).
+- **GOLDEN DELIBERATELY re-bootstrapped `97b163fd1468c2e6` → `b03fbe0812306db1`** — the law is
+  live on every sky-facing face the ±2 band awakens, so the sealed scenario's temperatures moved
+  (native == wasm bitwise, re-recorded in `tools/golden.txt` with the reason). Ledger
+  `aef8f7a454ea648f` → **`4f2ec8c33ed452a3`** (956,022 faces — +7,019 because sun-warmed faces
+  joined the hot band; 2,019 named OPEN terms — 801 carried + ~2/tick × 600; 0 refusals;
+  closed-book net +897.6 MJ balanced by chemical −897.6 MJ, bitwise in both targets). Soak
+  `4b20b194beda84b9` **unchanged** (its seeded script witnesses the same ids; the sketch barely
+  leaves camper-warmth kelvins). Closure 94 cases green (determinism kept by construction — the
+  law is a pure function of tick and state). Replay green — the recorded session *ticks the
+  kernel*, so its state hash moved with the law (`a1331a739316a356`); the player hash is
+  untouched (`f63ccaaf8260ac6f`). Asks green; perf green (tick ×600 103.1 ms); policy R1–R7
+  green. wasm 307.7 KB.
+- **Honest meter:** the increment buys the rhythm, not the weather. Frost and dew — the §4
+  dew-point reading finally earning a law of its own — remain the open rung this was built to
+  feed: the night side now cools faces toward the dry-sky radiance, but no humidity is declared
+  and no film is paid yet, so nothing glistens that shouldn't. The clear-sky-only equilibrium
+  drift (~+4–5 K/day from a 293 K start) is declared and will need the weather model or a
+  feedback term to bound — it is not a surprise buried in a hash. The Information rungs above
+  memory, measured (not `Assumed`) material data, per-fuel combustion enthalpy (blocked on a
+  declared voxel mass) and steam's altitude-shifted condense line all remain open, in that order
+  of honesty.
+
+### 2026-01-01 (Day 3, increment 9: the valley's dew)
+- **Declared and baked:** `SCENE_SURFACE_ALBEDO = 0.35` (Assumed, basis `measured-march-surface`:
+  dry-valley grass, sun 50°, α ≈ 0.28–0.33) and `SCENE_REL_HUMIDITY = 0.90` (Assumed, valley haze
+  at dawn). `SOLAR_RADIATIVE_GAME_FACTOR` **retuned 600→1000** to carry the ±6 K visible swing
+  across the dew point (measurement-pinned; supersedes D36's pinning note).
+- **The law:** sky-facing KIND_SOLID faces pool atmospheric moisture once the face itself sits
+  below the dew point (exact air-cell dew point from a committed decikelvin table, 254–323 K,
+  built from the declared ρ_v; hysteresis 0.05 K). Film accrues in **integer atomic steps** of
+  `max(1, floor(0.5·|deficit|))` g/tick, stored as whole grams in the cell's `data` byte
+  (0–255; saturating cap = the declared voxel film capacity). Evaporates the same atomic way
+  when the face is above Td. Every gram is booked to OPEN as **`atmospheric moisture (declared)`**
+  — the atmosphere is not the world's. Latent heat rides `deposit_latent` + `store_heat`, so the
+  film pays and receives in the same unit the phase laws use; the closed books stay bitwise zero.
+- **Touched:** `thermo.rs` (albedo, retune, table, dew point fn, test guards), `sim.rs`
+  (`process_sky_exposure` → `(sun, sky, film)` triple and `process_dew`), `mesh.rs` (variant bit 3
+  = filmed cell), `web/src/shaders.ts` (cool glassy sheen on up-facing filmed cells), native tests
+  (table drift guard, film deposit/evaporate + ledger trace, albedo sun term, booking no longer
+  assumes a positive signed sum — the clear-sky valley can legally book a net-negative day).
+- **GOLDEN DELIBERATELY re-bootstrapped `b03fbe0812306db1` → `3afa7b5da3331a7b`** (two declared
+  reasons: the sun term moved by the albedo factor on every sky-facing face the ±2 band awakens,
+  **and the film is real state** — the sealed scenario does film its exposed faces at pre-dawn
+  (1–3 cells carry whole grams into the folded `data` byte, peak 144 g measured),
+  so the state hash moved twice over; native == wasm bitwise). Ledger **moved** `4f2ec8c33ed452a3` → **`85c6e82b39067ec1`** (951,901 faces, −4,121
+  — the retuned exchange no longer pushes as many faces over the booked-band threshold; named
+  OPEN terms 2,019 → 2,037; 0 refusals; closed book unchanged, net +897.6 MJ balanced by
+  chemical −897.6 MJ bitwise in both targets). Soak `4b20b194beda84b9` unchanged. **Replay state
+  hash moved** `a1331a739316a356` → `9a85de9cf7b024c6` (the recorded session ticks the kernel, so
+  the retuned sun law moved the resident state; the player hash is untouched `f63ccaaf8260ac6f`).
+  Asks green; policy R1–R7 green; closure green (94); golden/ledger re-baselined in
+  the same commit as the reason recorded here and in D37.
+- **The byte accident the gate caught:** `data` on `KIND_SOLID` rows is not free — the plant
+  rows (`SEED`, `PLANT1`, `PLANT2`, `TALLGRASS`) carry the declared growth counter there. The
+  film law initially wrote every solid face and the kernel smoke caught it: a seed on soil never
+  grew, because evaporation kept pushing its counter back down. The film law now **refuses rows
+  whose `data` byte carries declared gameplay meaning** (the plant flag) rather than share the
+  byte silently, and the glisten bit in the mesher skips the same rows. Nothing else on land
+  matter overloads that byte (liquids are a different kind; information rows are not
+  `KIND_SOLID`).
+- **Sealed-world witness:** a one-off native diagnostic (removed after the measurement, not
+  committed) ran the golden scenario to completion and counted filmed cells per tick — 600 of
+  600 ticks carry a film (1–3 cells; peak 144 g) — so the film law is exercised end-to-end by
+  the gate, not only by its unit test.
+- **Honest meter:** the frost rung stays open by honesty, not oversight — the committed scene
+  never reaches 273 K at this factor, so no frost law is shipped and the laws panel says so.
+  What *does* now exist: humidity declared, dew point law-bound, latent-heat-correct film
+  deposit/evaporate, glisten rendering, and a books-honest ledger for every gram. The sky
+  still brings no weather system proper (no advection, no precipitation); dew is the valley's
+  whisper, not its storm.
+
+
+### 2026-01-01 (Day 3, increment 10 — per-fuel combustion enthalpy)
+- **Declared and committed:** the voxel mass block cleared with D35 (1 voxel = 1 m — a cell is
+  1 m³). `thermo` gains `FIRE_FUEL_J` (moved, unchanged, the D29 anchor — the fire D29
+  calibrated against is still the fire it builds), `COMBUSTION_J_PER_KG` (committed 31-slot
+  table, rows 6/7/11/21/22/23/24 filled; log & planks 1.8e7, dry foliage/grass 1.7e7, oily seed
+  1.9e7 — **Assumed-class literature LHV ballpark, dated 2027-01-01, σ 20 %, not bench
+  measurements**) and `combustion_store_j()`: store = anchor × (ρ_fuel·h_fuel)/(ρ_log·h_log).
+  Measured-ratio differentiation over a declared master constant — the solar-table honesty class.
+- **Touched:** `thermo.rs` (constants + `combustion_store_j` + drift/ordering test),
+  `sim.rs` (FIRE_FUEL_J references → `crate::thermo`; `ignite` reads the fuel id before the
+  transform; the reload path charges the anchor, declared), native tests (+2). Nothing else:
+  idle draw, plateau hold, FiniteSource, D32 closed booking, ash-by-hash SPENT — all unchanged.
+- **Reload honesty:** a flame from a HUA3 save charges the anchor (the save carries no fuel
+  identity). Declared in D38; a reload is not a flow at the ledger boundary (D32).
+- **Gate:** native **62/62** (new `the_fuel_store_scales_with_density_and_enthalpy` — exact
+  ratio identities, declared-fallback rows, and the planks > log > seed > leaves ordering;
+  `a_leaves_flame_burns_out_before_a_log_flame_in_the_same_room` — two identical sealed rooms,
+  lava kindling, leaves dies strictly before log). **Golden deliberately re-bootstrapped**
+  `3afa7b5da3331a7b` → `3b3afc7bc9472e6e` (per-fuel stores moved resident flame stoichiometry;
+  native == wasm bitwise). Ledger `85c6e82b39067ec1` → **`592893b3fdc1a8f5`** (951,907 faces,
+  +6; 2,050 named OPEN terms; 0 refusals; closed book bitwise unchanged). Replay state
+  `9a85de9cf7b024c6` → `37a93cb3bc103cf3` (player untouched). Closure 94 green; asks green;
+  perf green; policy R1–R7 green; soak unchanged `4b20b194beda84b9`. wasm 309.9 KB.
+- **Honest meter:** the enthalpies are declared literature ratios, not measurements — the
+  `Source`-cited bench data rung (real datasets with `Source` revisions) stays open, and the
+  material rows remain Assumed-class throughout. The flame now knows *that* it burns pine
+  better than grass; it does not yet know anything about chemistry beyond enthalpy of
+  combustion. Information rungs above memory and the weather system remain open.

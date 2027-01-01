@@ -101,7 +101,7 @@ is authoritative.
 
 ## 8. Phase 2 opening (current state, 2027-01-01)
 
-The slice ladder is complete at ~1% of the vision; the climb after it has started. Seven Phase-2
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Nine Phase-2
 increments exist today:
 
 1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
@@ -128,7 +128,28 @@ increments exist today:
    sun), and water's vaporisation line now rides the water Clausius–Clapeyron slope against the
    ISA pressure at the cell's altitude. In this valley water boils at 368 K — exactly where the
    steam condense pin already sat, so in the valley both branches read the one saturation line.
-   The fusion line is pressure-independent and un-shifted. Frost/dew still awaits its law.
+8. The valley breathes (D36): the kernel owns the clock — the time of day is derived from the
+   world's tick counter and the client renders the sun the laws feel, not a second, drifting
+   clock. Clear-sky sunlight warms the one sky-facing face of each column in the gameplay
+   neighbourhood; every exposed face pays the blackbody exchange with the effective night sky.
+   Both terms are booked OPEN, one named entry per side per tick. A dark stone face under the
+   day-80 sun swings through a committed game day — 293 K at dawn to a ~305 K afternoon plateau
+   and back to ~297 K by the next dawn at the declared calibration — and matter finally has a
+   thermal rhythm the laws and the books can feel.
+9. The valley's dew (D37): faces open to the pre-dawn sky cool below the valley's dew point and
+   take on a film of water, gram by gram; their evaporation at noon pays the water row's own
+   latent heat and chills the face. The film is real state (whole grams in the cell's `data`
+   byte on non-plant solid rows, saved and hashed), the mass is booked OPEN
+   (`atmospheric moisture (declared)` — the air's humidity is not the world's), and the wet face
+   glistens. Frost cannot form here — nothing in the committed scene gets near 273 K — and the
+   laws panel says so. Fusion stays pressure-independent and un-shifted.
+10. The flame knows what it burns (D38): the valley declares 1 voxel = 1 m (D35), so a kindled
+   cell carries its row's declared density in kilograms; multiplied by a declared per-row
+   enthalpy of combustion (Assumed-class literature ballpark — dry pine 18 MJ/kg, dry foliage/
+   grass 17, oily seed 19) and scaled to the D29 log anchor, a torch of tall grass flashes out in
+   fewer ticks than a log, and a plank outburns the log it was sawn from. The books, the plateau
+   hold, the 24-tick reference clock and the reload rule are all unchanged; the anchor remains
+   the anchor.
 
 The Book still asks for the six natural transformations it always asked; the control rows are
 starter matter so they are discoverable objects rather than hidden quest rewards. The progression

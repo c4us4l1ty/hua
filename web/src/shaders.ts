@@ -273,6 +273,15 @@ void main() {
     return;
   }
 
+  // a skin of dew: a cool glassy sheen on upward faces of film-carrying cells
+  if ((v_variant & 8) != 0 && v_normal.y > 0.6) {
+    mediump vec3 view = normalize(u_cam - v_world);
+    float ndv = max(dot(normalize(v_normal), view), 0.0);
+    float sparkle = ndv * ndv;
+    vec3 sheen = mix(v_top, vec3(0.72, 0.82, 0.94), 0.42);
+    outColor = vec4(sheen * (1.0 + 0.55 * sparkle) * v_add.a + v_add.rgb + dither(), 1.0);
+    return;
+  }
   mediump vec3 an = abs(v_normal);
   highp vec2 st = an.y > 0.55 ? v_world.xz : (an.x > an.z ? v_world.zy : v_world.xy);
   vec4 grain = texture(u_grain, st / 16.0);

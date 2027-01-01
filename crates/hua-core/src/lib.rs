@@ -522,6 +522,16 @@ pub extern "C" fn hua_tick(w: *mut World, n: u32) {
     }
 }
 
+/// The world's time of day, derived from its own tick counter — the sun the
+/// laws absorb is the same sun the renderer draws. 0 midnight .. 1 midnight.
+#[no_mangle]
+pub extern "C" fn hua_tod(w: *const World) -> f64 {
+    match unsafe { w.as_ref() } {
+        Some(w) => crate::world::scene_tod(w.tick),
+        None => f64::NAN,
+    }
+}
+
 /// Drain witnessed transformations into `out` as 6 i32 each
 /// (x, y, z, from, to, cause). Returns how many were written.
 #[no_mangle]

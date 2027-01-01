@@ -39,11 +39,9 @@ const HEAT_SUBSTEPS: u32 = 4;
 /// (air and steam). Their SI readings remain available; this is a declared
 /// voxel-game approximation, not a measured gas conductivity.
 const GAS_HEAT_CONDUCTIVITY_SCALE: f64 = 0.0004;
-/// A flame's declared store: 6.0e5 J ≈ the chemical enthalpy a small kindled
-/// cell can plausibly carry, chosen so the declared idle draw reproduces the
-/// old 24-tick burn clock exactly (6.0e5 J / (3.0e5 W · 1/12 s) = 24 ticks).
-/// Game declaration, not a measured log. `assume_static` σ carries ±30%.
-const FIRE_FUEL_J: f64 = 6.0e5;
+/// The D29 anchor store lives in `thermo` (D38): the log reference's declared
+/// 6.0e5 J. Other fuels scale from it by density × declared enthalpy of
+/// combustion (`thermo::combustion_store_j`).
 /// What a flame burns doing nothing: its light, heat shimmer and flicker
 /// dissipation into the surroundings, declared (300 kW at voxel scale).
 const FIRE_IDLE_DRAW_W: f64 = 3.0e5;
@@ -494,6 +492,8 @@ impl World {
             self.process_cell(x, y, z);
         }
 
+        self.step_sky();
+
         self.step_heat();
 
         // Sources hold their own temperature — their row's `source_k`.
@@ -522,6 +522,161 @@ impl World {
             }
         }
         self.set_temp(x, y, z, sk);
+    }
+
+    /// The sun does not wait for the matter queue. Every column in the
+    /// gameplay neighbourhood has exactly one face open to the sky (its
+    /// topmost non-air cell); this pass finds each of those faces every tick
+    /// and books the exchange. Sitting outside the queue is deliberate — the
+    /// event-driven band hugs terrain for processing matter, but sky-facing
+    /// rock above it still warms in the sun. One bounded column scan per
+    /// column; WORLD_H bounds it.
+    fn step_sky(&mut self) {
+        let r = 2i32; // the neighbourhood enqueue_area keeps alive
+        let py = self.height_at(self.px, self.pz);
+        let mut sun_total = 0.0f64;
+        let mut sky_total = 0.0f64;
+        let mut film_total = 0.0f64;
+        for dz in -r..=r {
+            for dx in -r..=r {
+                let x = self.px + dx;
+                let z = self.pz + dz;
+                let mut face = None;
+                let mut y = crate::world::WORLD_H - 1;
+                while y >= py - 4 {
+                    if self.get_block(x, y, z) != AIR {
+                        face = Some(y);
+                        break;
+                    }
+                    y -= 1;
+                }
+                let Some(y) = face else { continue };
+                let id = self.get_block(x, y, z);
+                let (sun_j, sky_j, film_j) = self.process_sky_exposure(x, y, z, id);
+                sun_total += sun_j;
+                sky_total += sky_j;
+                film_total += film_j;
+            }
+        }
+        // One named OPEN entry per side per tick — the books say what the
+        // world took from the sky, not one line per column they took it in.
+        if sun_total != 0.0 {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                sun_total,
+                Some("sun absorbed (declared clear-sky flux)"),
+            );
+        }
+        if sky_total != 0.0 {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                -sky_total,
+                Some("clear-sky radiation (declared exchange)"),
+            );
+        }
+        if film_total != 0.0 {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                film_total,
+                Some("atmospheric moisture (declared)"),
+            );
+        }
+    }
+
+    /// A metre of horizontal face open to the sky: clear-sky sunlight in,
+    /// blackbody exchange with the effective sky out. Both terms are sources
+    /// and sinks from *outside* the world — the sun's supply and the sky's
+    /// heat capacity are not modelled here — so they are booked OPEN, each
+    /// under its own name; the closed books stay untouched. Matter whose row
+    /// declares no emissivity does not couple this increment (a named gap,
+    /// not a deployed zero). The cell keeps its residual; a face standing at
+    /// a phase plateau pays its bill with the arriving joules like any other.
+    fn process_sky_exposure(&mut self, x: i32, y: i32, z: i32, id: u16) -> (f64, f64, f64) {
+        // Only the cell open to the sky feels it: anything above, and it is
+        // shade, not sky exposure. The top of the world is open sky by
+        // construction (get_block returns AIR).
+        if self.get_block(x, y + 1, z) != AIR {
+            return (0.0, 0.0, 0.0);
+        }
+        let emissivity = mat(id).physical.emissivity.value();
+        if !emissivity.is_finite() || emissivity <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let Some(th) = self.thermal((x, y, z)) else {
+            return (0.0, 0.0, 0.0);
+        };
+        let tod = crate::world::scene_tod(self.tick);
+        let (sun_w, sky_w) = crate::thermo::surface_exchange_w(emissivity, th.temp, tod);
+        // One tick of time; the declared game factor is inside surface_exchange_w.
+        let dt = HEAT_TICK_S;
+        let sun_j = sun_w * dt;
+        let sky_j = sky_w * dt;
+        if sun_j == 0.0 && sky_j == 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let capacity = th.capacity;
+        let exact = th.temp + (sun_j - sky_j) / capacity;
+        let folded = self.deposit_latent((x, y, z), &th, exact);
+        self.store_heat((x, y, z), folded);
+        let film_j = self.process_dew(x, y, z, id, folded);
+        (sun_j, sky_j, film_j)
+    }
+
+    /// A skin of dew on the metre of sky-facing face. Below the dew point of
+    /// the air cell directly above (read as exact state, not a global mean —
+    /// the film tracks the drifting valley instead of a fossilised 293 K),
+    /// the face takes on a film; above it, the film evaporates back and can
+    /// chill the face by the water row's own declared latent heat. The film
+    /// lives in the cell's `data` byte in whole grams (1 g = 2.257 kJ) — both
+    /// directions are integer-atomic, so no sub-gram progress hides anywhere.
+    /// Condensation enthalpy enters the face; evaporation enthalpy leaves it.
+    /// Both ride one named OPEN aggregate per tick (`atmospheric moisture
+    /// (declared)`) — the air's humidity is not the world's. The atmosphere
+    /// is unmodeled beyond the one declared scene humidity constant.
+    fn process_dew(&mut self, x: i32, y: i32, z: i32, id: u16, t_face: f64) -> f64 {
+        let m = mat(id);
+        // Rows whose `data` byte carries declared gameplay meaning — the plant
+        // growth counter (SEED/PLANT1/PLANT2/TALLGRASS, D37) — are refused:
+        // the film may not silently share a gameplay byte.
+        if m.kind != KIND_SOLID || m.plant {
+            return 0.0;
+        }
+        let Some(air) = self.thermal((x, y + 1, z)) else {
+            return 0.0; // no exact air state — no humidity read, no film
+        };
+        let td = crate::thermo::dew_point_at_scene_humidity_k(air.temp);
+        if td <= 0.0 {
+            return 0.0; // air outside the committed dew-point band
+        }
+        let deficit = td - t_face;
+        if deficit.abs() < 0.05 {
+            return 0.0; // hysteresis around the dew point — no dithering
+        }
+        // Grams of water row's declared vaporisation enthalpy: the film does
+        // real thermodynamic work on the face, and that is what bounds it.
+        let j_per_g = mat(WATER).physical.latent_vaporisation_j_kg.value() / 1000.0;
+        let current = self.get_data(x, y, z) as i64; // whole grams
+        let step = ((deficit.abs() * 0.5).floor() as i64).max(1);
+        let next = if deficit > 0.0 {
+            (current + step).min(crate::thermo::FILM_CAP_G as i64)
+        } else {
+            (current - step).max(0)
+        };
+        let delta_g = next - current;
+        if delta_g == 0 {
+            return 0.0;
+        }
+        self.set_data(x, y, z, next as u8);
+        let j = delta_g as f64 * j_per_g;
+        // The enthalpy crosses: condensation (+j) warms the face, evaporation
+        // (−j) cools it. Through the latent fold — a face standing at a
+        // plateau pays its bill with arriving joules like any other.
+        if let Some(th) = self.thermal((x, y, z)) {
+            let exact = th.temp + j / th.capacity;
+            let folded = self.deposit_latent((x, y, z), &th, exact);
+            self.store_heat((x, y, z), folded);
+        }
+        j
     }
 
     fn process_cell(&mut self, x: i32, y: i32, z: i32) {
@@ -836,10 +991,14 @@ impl World {
                 let _ = self.ledger.book_energy(Books::CHEMICAL, -delta, None);
             }
         }
+        // The newborn flame carries the kindled fuel's declared store (D38):
+        // mass per cell (ρ × 1 m³, D35) × declared enthalpy of combustion,
+        // scaled to the log anchor. Read BEFORE the transform hides the id.
+        let fuel = self.get_block(x, y, z);
         self.transform(x, y, z, FIRE, cause::KINDLE);
         self.set_data(x, y, z, 0);
         self.set_temp(x, y, z, spawn);
-        self.set_fuel(x, y, z, FIRE_FUEL_J);
+        self.set_fuel(x, y, z, crate::thermo::combustion_store_j(fuel));
         self.enqueue(x, y, z);
     }
 
@@ -864,7 +1023,10 @@ impl World {
         // pays as it burns, like any other flame.
         let mut remaining = self.fuel_at(x, y, z);
         if remaining <= 0.0 {
-            remaining = FIRE_FUEL_J;
+            // A reload is not a flow at the ledger boundary (D32): one fresh
+            // anchor store, declared. The HUA3 save does not carry the fuel's
+            // identity, so the reload cannot be per-fuel — and says so.
+            remaining = crate::thermo::FIRE_FUEL_J;
             self.set_fuel(x, y, z, remaining);
         }
 
@@ -1525,6 +1687,51 @@ mod tests {
     }
 
     #[test]
+    fn a_leaves_flame_burns_out_before_a_log_flame_in_the_same_room() {
+        // The D38 store is fuel-differentiated: dry foliage carries less
+        // chemical potential per cell than the log reference. Two identical
+        // sealed rooms prove the law end to end — the leaves flame dies
+        // strictly before the log flame under identical lava kindling.
+        fn burnt_out_ticks(kind: u16) -> u64 {
+            let mut w = World::new(777);
+            for cz in -1..=1 {
+                for cx in -1..=1 {
+                    w.ensure_chunk(cx, 0, cz);
+                }
+            }
+            w.set_player(0, 0);
+            const SKY: i32 = 80;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        w.set_block(dx, SKY + dy, dz, STONE);
+                    }
+                }
+            }
+            w.set_block(0, SKY, 0, kind);
+            w.set_block(1, SKY, 0, LAVA);
+            for t in 1..=4000u64 {
+                w.step();
+                // The cell passes fuel → FIRE → spent (ash or air). It starts
+                // as the fuel, so "left the FIRE state" must also require
+                // having left the fuel — the lava may take a few ticks to
+                // reach its neighbour (it flows every 3rd tick).
+                let cell = w.get_block(0, SKY, 0);
+                if cell != kind && cell != FIRE {
+                    return t;
+                }
+            }
+            panic!("the kindled cell never burned out");
+        }
+        let log = burnt_out_ticks(LOG);
+        let leaves = burnt_out_ticks(LEAVES);
+        assert!(
+            leaves < log,
+            "leaves ({leaves} ticks) did not burn out before log ({log} ticks)"
+        );
+    }
+
+    #[test]
     fn a_live_scenario_books_its_own_faces() {
         let mut w = World::new(12345);
         for cz in -1..=1 {
@@ -1785,5 +1992,108 @@ mod tests {
             (w.ledger.digest(), w.ledger.faces, w.ledger.refusals)
         };
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn a_cold_face_collects_dew_and_the_sun_burns_it_off() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        w.set_block(0, SKY, 0, STONE);
+        // Pre-dawn-conditioned face: below the dew point of the 293 K air
+        // above it (Td ≈ 291.3 K), the film collects, whole grams at a time.
+        w.set_temp(0, SKY, 0, 289);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..40 {
+            w.step();
+        }
+        let filmed = w.get_data(0, SKY, 0);
+        assert!(
+            filmed >= 20,
+            "a 289 K face under 293 K air gathered no dew (film {filmed} g)"
+        );
+        // Noon conditions: well above the dew point, the film evaporates and
+        // the face is chilled by the row's own declared latent heat.
+        w.set_temp(0, SKY, 0, 310);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..400 {
+            w.step();
+        }
+        let after = w.get_data(0, SKY, 0);
+        assert_eq!(after, 0, "a 310 K face kept its film ({after} g)");
+        // The account carried both directions; nothing was refused.
+        let refusals = w.ledger.refusals;
+        let terms = w.ledger.open_terms;
+        assert_eq!(refusals, 0);
+        assert!(terms > 0);
+    }
+
+    #[test]
+    fn the_kernel_clock_starts_at_dawn_and_wraps_the_day() {
+        use crate::world::{scene_tod, DAY_LENGTH_TICKS, START_TOD};
+        assert!((scene_tod(0) - START_TOD).abs() < 1.0e-12);
+        assert!((scene_tod(DAY_LENGTH_TICKS) - START_TOD).abs() < 1.0e-12);
+        assert!((scene_tod(DAY_LENGTH_TICKS / 4) - (START_TOD + 0.25)).abs() < 1.0e-12);
+        assert!((scene_tod(DAY_LENGTH_TICKS * 3) - START_TOD).abs() < 1.0e-10);
+        // Full cycle: two days later the dawn returns to within float noise.
+        assert!((scene_tod(DAY_LENGTH_TICKS * 2) - scene_tod(0)).abs() < 1.0e-10);
+    }
+
+    #[test]
+    fn a_sky_exposed_face_tracks_the_sun_across_one_committed_day() {
+        use crate::world::DAY_LENGTH_TICKS;
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80; // above the declared terrain band in this scenario
+        w.set_block(0, SKY, 0, STONE);
+        // The tick at which the scene's clock reads noon (0.5): tod(518) is
+        // the closest a 1/2880 grid lands to it.
+        use crate::world::START_TOD;
+        let noon_tick = ((0.5 - START_TOD) * DAY_LENGTH_TICKS as f64).round() as u64;
+        let mut peak = f64::NEG_INFINITY;
+        let mut trough = f64::INFINITY;
+        let mut at_noon = None;
+        for t in 0..DAY_LENGTH_TICKS {
+            w.step();
+            let temp = w.get_temp(0, SKY, 0) as f64;
+            peak = peak.max(temp);
+            trough = trough.min(temp);
+            if t == noon_tick {
+                at_noon = Some(temp);
+            }
+        }
+        // The swing is real and visible at the declared calibration — the
+        // calibration exists so the noon/night distinction is not dead state.
+        assert!(
+            peak - trough >= 2.0,
+            "the valley barely noticed the sun: peak {peak} K, trough {trough} K"
+        );
+        // Day 80 spring noon on open dark matter sits ABOVE the 293 K
+        // reference the rest of the world shares.
+        assert!(
+            at_noon.expect("noon tick within the day") > 293.0,
+            "the noon face did not warm above the reference"
+        );
+        // The account carries the exchange: OPEN terms for sun in, sky out
+        // and the film, nothing refused (unknown-emissivity matter sits out
+        // silently). The signed sum may be negative in a clear-sky valley —
+        // the night sky can take more than the noon sun gives on day one —
+        // so the honest assertions are terms booked and nothing refused.
+        let open_terms = w.ledger.open_terms;
+        let refusals = w.ledger.refusals;
+        let open_j = w.ledger.open_j.value();
+        assert!(open_terms > 0, "the sun/sky books were never written");
+        assert!(open_j.is_finite());
+        assert_eq!(refusals, 0);
     }
 }

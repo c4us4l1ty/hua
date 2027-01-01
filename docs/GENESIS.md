@@ -23,7 +23,7 @@ From the brief, made concrete:
 | **Energy** | Heat + light stored per block, transferred by conduction and radiation. | Lava heats stone; fire heats air. |
 | **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints, and pulse transduction. | Fire + wood → burn; water + lava → steam + stone; fire + signal → a level that thins as it travels. |
 | **Life** | Growth and replication under conditions (light, water, soil). | Seeds become plants; plants spread. |
-| **Information** | *First pass built.* `SIGNAL` carries a level 0..15 in `data[]`, `GATE` counts two pulses, `LAMP` answers one; fire and lava are the sources (15). The level is state, saved and hashed. Memory, programmable logic and automation are not built yet. | A signal line lights a lamp beside a flame. |
+| **Information** | *Second pass built.* `SIGNAL` carries a level 0..15 in `data[]`, `GATE` counts two pulses, `LAMP` answers one; fire and lava are the sources (15); `闩` LATCH is a rising-edge one-bit memory (D33). The level and the bit are state, saved and hashed. Programmable logic, registers, branching composition and automation are not built yet. | A latch holds its bit between pulses and drives a lamp chain. |
 | **Time** | A fixed integer tick; causality is the tick order. | Deterministic replay. |
 
 ## 2. The material table (the authored budget)
@@ -43,7 +43,7 @@ Gameplay and physical fields as built in `crates/hua-core/src/blocks.rs` (policy
 | --- | --- | --- |
 | `kind` | SOLID / LIQUID / GAS / FIRE — which sim processor runs | LIQUID |
 | `solid` / `opaque` / `blend` / `liquid` | blocks movement / culls faces + blocks light / transparent pass / mesh + swimming | false / false / true / true |
-| `flammable` | 0..255 fuel value | 0 |
+| `flammable` | 0..255 fuel value; the kindled flame's chemical store is its row's mass (ρ × declared 1 m³ voxel) × declared enthalpy of combustion, scaled to the log anchor (D38, Assumed-class literature ballpark — not a bench measurement) | 0 |
 | `hardness` | 0 instant … 255 unbreakable | 0 |
 | `conductivity` / `heat_capacity` | legacy 0..255 gameplay calibrations; zero conductivity selects the declared gas approximation | 80 / 255 |
 | `melt`→`melt_to`, `boil`→`boil_to` | K threshold + target id at/above it; 0 = never | — / 373→steam (sea-level row; the valley rides the altitude-adjusted line, 368 K — see DECISIONS D35) |

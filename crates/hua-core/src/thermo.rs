@@ -45,6 +45,177 @@ use crate::physics::STEFAN_BOLTZMANN;
 // stays un-shifted.
 // ---------------------------------------------------------------------------
 
+/// Daylight curve: clear-sky horizontal irradiance at the declared scene
+/// calibration (27.7 N latitude, day 80 — the constants `sky.rs` and the
+/// `physics.rs` readings already use), floor W/m^2, one entry per minute of
+/// the 240-second day, open at both dawn and dusk. The kernel cannot call
+/// libm (R1), so the committed table is the law; the native suite
+/// re-derives every entry from `physics::surface_irradiance_w_m2` and
+/// `physics::solar_elevation_deg` (within 1 W/m² — the truncation slack).
+pub const SOLAR_SURFACE_W_M2: [i16; 240] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 3, 14, 31, 52, 75, 100, 126, 153, 180, 208,
+    235, 263, 291, 319, 346, 374, 401, 428, 455, 481, 507, 532,
+    557, 582, 606, 630, 653, 676, 698, 720, 741, 762, 782, 801,
+    819, 837, 855, 871, 887, 903, 917, 931, 944, 956, 968, 979,
+    989, 998, 1006, 1014, 1021, 1027, 1032, 1037, 1041, 1043, 1046, 1047,
+    1047, 1047, 1046, 1043, 1041, 1037, 1032, 1027, 1021, 1014, 1006, 998,
+    989, 979, 968, 956, 944, 931, 917, 903, 887, 871, 855, 837,
+    819, 801, 782, 762, 741, 720, 698, 676, 653, 630, 606, 582,
+    557, 532, 507, 481, 455, 428, 401, 374, 346, 319, 291, 263,
+    235, 208, 180, 153, 126, 100, 75, 52, 31, 14, 3, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Effective sky temperature for the radiative loss, K. Declared: a clear,
+/// dry valley atmosphere — the haze is present and noted (valley haze *raises*
+/// this); a cloudy-sky model is the weather model this game does not have.
+pub const SKY_EFFECTIVE_T_K: f64 = 245.0;
+
+/// Declared surface albedo of the committed scene: the thin, bright, dry
+/// grass and sun-baked turf of a high valley in March — not asphalt, which
+/// would run at 314 K. Declared (not measured); σ large; basis
+/// "dry-valley-grass-march-surface". It lands the clear-sky equilibrium just
+/// above the world's 293 K reference (≈295 K, computed from the same
+/// committed table) instead of letting it run away to 314 K — that balance is
+/// WHY this value is declared, and it is disclosed here. Per-row albedos are
+/// future work.
+pub const SCENE_SURFACE_ALBEDO: f64 = 0.35;
+
+/// Game calibration for the visible day/night thermal swing. Declared, not
+/// measured — the same class of honesty as HEAT_TIME_SCALE, and deliberately
+/// NOT unified with it (that factor is conduction's; a sky-exposed face under
+/// it would flash to equilibrium within a tick and the day/night distinction
+/// would be dead state in the other direction). Magnitude chosen so the
+/// sealed-scene swing across one committed day is measurable in single-digit
+/// kelvin per game-day; uncertainty bands are absorbed by the basis statement.
+/// One factor multiplies both terms (sun in, sky out).
+/// Assumed{ basis: "visible-day-night-thermal-swing", sigma: large }.
+pub const SOLAR_RADIATIVE_GAME_FACTOR: f64 = 1000.0;
+
+/// Declared relative humidity of the committed scene's air: the valley's
+/// pre-dawn haze on day 80 — not a measurement, a calibration chosen so the
+/// valley's humid mornings are real (dew forms) while its days burn dry.
+/// Basis "valley-haze-march-day-80", σ large. When the weather model lands,
+/// this becomes per-cell state; until then one constant serves every cell.
+pub const SCENE_REL_HUMIDITY: f64 = 0.90;
+
+/// Dew point at the declared scene humidity, decikelvin, for air temperature
+/// 254..=323 K in 1 K steps (the declared Magnus band). The kernel cannot call the Magnus model from
+/// STATE (R1), so the curve is committed; a native test re-derives every entry
+/// from `physics::dew_point_k` (within 0.05 K). The Magnus input range clamps
+/// outside this band; the scene never sees it.
+pub const DEW_POINT_DHK: [i16; 70] = [
+    2528, 2538, 2548, 2557, 2567, 2577, 2587, 2597, 2607, 2617, 2627, 2637,
+    2646, 2656, 2666, 2676, 2686, 2696, 2706, 2716, 2725, 2735, 2745, 2755,
+    2765, 2775, 2785, 2795, 2804, 2814, 2824, 2834, 2844, 2854, 2864, 2874,
+    2883, 2893, 2903, 2913, 2923, 2933, 2943, 2953, 2962, 2972, 2982, 2992,
+    3002, 3012, 3022, 3032, 3041, 3051, 3061, 3071, 3081, 3091, 3101, 3110,
+    3120, 3130, 3140, 3150, 3160, 3170, 3179, 3189, 3199, 3209,
+];
+
+/// Dew point, kelvin, of air at `t_k` (clamped to the declared Magnus band) at
+/// the declared scene humidity. Quantised to 0.1 K; no host transcendentals.
+pub fn dew_point_at_scene_humidity_k(t_k: f64) -> f64 {
+    if !t_k.is_finite() {
+        return 0.0;
+    }
+    let clamped = t_k.clamp(254.0, 323.0);
+    let idx = (clamped - 254.0).floor() as usize;
+    DEW_POINT_DHK[idx.min(69)] as f64 / 10.0
+}
+
+/// Film law: condensation and evaporation move in **integer atomic steps** of
+/// `max(1, floor(0.5·|deficit|))` g/tick — the same atomicity discipline as the
+/// heat substep — bounded below by 0 and above by the `data` byte's capacity.
+/// No per-tick float rates are declared; the film is counted, not estimated.
+/// Film cap, grams per cell (255 g; the `data` byte holds it whole). The cap is
+/// a law of the cell format, not an accident of storage.
+pub const FILM_CAP_G: f64 = 255.0;
+
+/// The D29 anchor store: the declared joules a freshly kindled flame of the
+/// log reference carries. A game calibration, not a measurement — chosen so
+/// the declared idle draw reproduces the old 24-tick burn clock exactly
+/// (6.0e5 J / (3.0e5 W · 1/12 s) = 24 ticks). Assumed-class, σ ±30 %.
+pub const FIRE_FUEL_J: f64 = 6.0e5;
+
+/// Declared enthalpy of combustion, dry matter, lower-heating class, J/kg
+/// (DECISIONS D38). **Assumed-class literature ballpark, dated 2027-01-01,
+/// σ 20 % — not bench measurements.** The bands, from common engineering
+/// references for dry solid fuels: pine firewood and sawn boards 17–19 MJ/kg
+/// (taken as 18.0); dry foliage and grass 16–19 MJ/kg (taken as 17.0); dry
+/// seed 17–21 MJ/kg (oily grains, taken as 19.0). Rows with no declared
+/// enthalpy carry 0.0 and kindle at the anchor store — never a silent zero.
+pub const COMBUSTION_J_PER_KG: [f64; crate::blocks::BLOCK_COUNT] = [
+    0.0,      //  0 air
+    0.0,      //  1 stone
+    0.0,      //  2 dirt
+    0.0,      //  3 grass
+    0.0,      //  4 sand
+    0.0,      //  5 water
+    1.8e7,    //  6 LOG — pine reference row (D29 anchor scales from this)
+    1.7e7,    //  7 LEAVES — dry foliage
+    0.0,      //  8 coal ore (not a fuel row)
+    0.0,      //  9 iron ore
+    0.0,      // 10 gold ore
+    1.8e7,    // 11 PLANKS — sawn pine, same stock as the log row
+    0.0,      // 12 cobble
+    0.0,      // 13 brick
+    0.0,      // 14 glass
+    0.0,      // 15 ice
+    0.0,      // 16 lava
+    0.0,      // 17 fire
+    0.0,      // 18 steam
+    0.0,      // 19 gravel
+    0.0,      // 20 bedrock
+    1.7e7,    // 21 TALLGRASS — dry grass
+    1.9e7,    // 22 SEED — oily grain
+    1.7e7,    // 23 PLANT1 — young growth
+    1.7e7,    // 24 PLANT2 — dry growth
+    0.0,      // 25 ash
+    0.0,      // 26 snow
+    0.0,      // 27 signal
+    0.0,      // 28 lamp
+    0.0,      // 29 gate
+    0.0,      // 30 latch
+];
+
+/// Joules a freshly kindled flame of `fuel_id` carries (DECISIONS D38).
+///
+/// The store scales the D29 anchor (the log reference) by the ratio of mass
+/// per cell (the declared voxel is 1 m — D35 — so a cell carries its row's
+/// declared density in kilograms) times the declared enthalpy of combustion
+/// — measured-ratio differentiation over a declared master constant, the
+/// same honesty class as the solar table. Non-fuel rows and rows without a
+/// declared enthalpy (or with an absurd density) fall back to the anchor:
+/// a declared fallback, never a silent zero and never a fake measurement.
+pub fn combustion_store_j(fuel_id: u16) -> f64 {
+    let m = crate::blocks::mat(fuel_id);
+    let h = COMBUSTION_J_PER_KG
+        .get(fuel_id as usize)
+        .copied()
+        .unwrap_or(0.0);
+    if m.flammable == 0 || h <= 0.0 {
+        return FIRE_FUEL_J;
+    }
+    let rho = m.physical.density_kg_m3.value();
+    if !rho.is_finite() || rho <= 0.0 {
+        return FIRE_FUEL_J;
+    }
+    let log_row = crate::blocks::mat(crate::blocks::LOG);
+    let ref_rho = log_row.physical.density_kg_m3.value();
+    let ref_h = COMBUSTION_J_PER_KG[crate::blocks::LOG as usize];
+    FIRE_FUEL_J * (rho * h) / (ref_rho * ref_h)
+}
+
 /// Floor of the Clapeyron boiling line, K, for absolute altitude in 100 m
 /// bands from 0 to 5 000 m. Entry 0 is the exact 373 K sea-level convention;
 /// entry 14 (the scene's valley floor band) is 368 K.
@@ -53,6 +224,38 @@ pub const BOIL_WATER_K: [i16; 51] = [
     367, 366, 366, 366, 365, 365, 365, 364, 364, 363, 363, 363, 362, 362, 362, 361, 361, 361,
     360, 360, 360, 359, 359, 359, 358, 358, 358, 357, 357, 357, 356, 356, 356,
 ];
+
+
+/// Sunlight on one metre of horizontal face at `tod` (0..1), W/m^2.
+/// Quantised to one minute; reads the committed table, no libm.
+pub fn solar_surface_irradiance_w_m2(tod: f64) -> f64 {
+    if !tod.is_finite() {
+        return 0.0;
+    }
+    let minute = (tod.rem_euclid(1.0) * 240.0) as usize;
+    SOLAR_SURFACE_W_M2[minute.min(239)] as f64
+}
+
+/// Watts crossing the top face of one sky-exposed voxel: sunlight in
+/// (weighted by the row's declared emissivity under Kirchhoff), blackbody
+/// exchange with the effective sky out. Returns `(in, out)`; negative `out`
+/// (ground below the sky's radiance) is a gain and is booked as such.
+/// The game factor scales both terms — the same calibration for the same
+/// physics.
+pub fn surface_exchange_w(emissivity: f64, t_k: f64, tod: f64) -> (f64, f64) {
+    if !emissivity.is_finite() || emissivity <= 0.0 || !t_k.is_finite() || t_k <= 0.0 {
+        return (0.0, 0.0);
+    }
+    // Sunlight is absorbed as (1 − albedo); the night sky exchange stays
+    // εσT⁴ (Kirchhoff is emission, not albedo — the two are not the same
+    // property and the table keeps them separate).
+    let sun_in = solar_surface_irradiance_w_m2(tod) * (1.0 - SCENE_SURFACE_ALBEDO) * emissivity * SOLAR_RADIATIVE_GAME_FACTOR;
+    let t2 = t_k * t_k;
+    let s2 = SKY_EFFECTIVE_T_K * SKY_EFFECTIVE_T_K;
+    let sky_out =
+        emissivity * STEFAN_BOLTZMANN * (t2 * t2 - s2 * s2) * SOLAR_RADIATIVE_GAME_FACTOR;
+    (sun_in, sky_out)
+}
 
 const SEA_LEVEL_BOIL_K: i16 = 373;
 
@@ -599,5 +802,106 @@ mod tests {
         assert_eq!(boil_adjust_k(80), 5, "the playable band is 1 400-1 495 m");
         assert_eq!(boil_adjust_k(0), 5, "the valley floor sits at band 14");
         assert_eq!(boil_adjust_k(10_000), 17, "alt clamped to the declared 5 km table top");
+    }
+
+    #[test]
+    fn the_solar_table_matches_the_live_physics_every_minute() {
+        // R1: the kernel cannot call physics.rs at tick time, so the clear-sky
+        // surface flux is committed as SOLAR_SURFACE_W_M2. This test is the
+        // drift guard: every entry re-derives from the live readings.
+        let declination = crate::physics::solar_declination_deg(crate::sky::SCENE_DAY_OF_YEAR);
+        for minute in 0..240usize {
+            let tod = minute as f64 / 240.0;
+            let hour_angle = ((tod - 0.5) * 360.0 + 180.0).rem_euclid(360.0) - 180.0;
+            let elevation = crate::physics::solar_elevation_deg(
+                crate::sky::SCENE_LATITUDE_DEG,
+                declination,
+                hour_angle,
+            );
+            let live = crate::physics::surface_irradiance_w_m2(elevation);
+            let tabled = SOLAR_SURFACE_W_M2[minute] as f64;
+            assert!(
+                (tabled - live).abs() <= 1.0,
+                "minute {minute}: table {tabled}, live {live}"
+            );
+        }
+        // Dawn and dusk are dark; noon is the peak of the table.
+        assert_eq!(SOLAR_SURFACE_W_M2[0], 0);
+        assert_eq!(SOLAR_SURFACE_W_M2[239], 0);
+        let noon = (0.5f64 * 240.0) as usize;
+        assert!(SOLAR_SURFACE_W_M2[noon] >= 1000);
+    }
+
+    #[test]
+    fn the_fuel_store_scales_with_density_and_enthalpy() {
+        use crate::blocks::{LEAVES, LOG, PLANT1, PLANT2, PLANKS, SEED, STONE, TALLGRASS};
+        let anchor = FIRE_FUEL_J;
+        assert_eq!(combustion_store_j(LOG), anchor);
+        assert_eq!(combustion_store_j(PLANKS), anchor * 550.0 / 500.0);
+        assert_eq!(combustion_store_j(LEAVES), anchor * (400.0 * 17.0) / (500.0 * 18.0));
+        assert_eq!(combustion_store_j(TALLGRASS), anchor * (400.0 * 17.0) / (500.0 * 18.0));
+        assert_eq!(combustion_store_j(SEED), anchor * (400.0 * 19.0) / (500.0 * 18.0));
+        assert_eq!(combustion_store_j(PLANT1), combustion_store_j(PLANT2));
+        // Non-fuel matter: the declared fallback to the anchor, never zero.
+        assert_eq!(combustion_store_j(STONE), anchor);
+        // The ordering the game reads: planks > log > seed > leaves.
+        assert!(combustion_store_j(PLANKS) > combustion_store_j(LOG));
+        assert!(combustion_store_j(LOG) > combustion_store_j(SEED));
+        assert!(combustion_store_j(SEED) > combustion_store_j(LEAVES));
+    }
+
+    #[test]
+    fn the_dew_point_table_matches_magnus_every_kelvin() {
+        // R1: the law path cannot call the Magnus model, so the curve is
+        // committed as DEW_POINT_DHK at the declared scene humidity. This test
+        // is the drift guard: every entry re-derives from the live reading.
+        for (i, &entry) in DEW_POINT_DHK.iter().enumerate() {
+            let t = 254.0 + i as f64;
+            let live = crate::physics::dew_point_k(t, SCENE_REL_HUMIDITY)
+                .expect("the committed RH inside the Magnus range must evaluate");
+            let tabled = entry as f64 / 10.0;
+            assert!(
+                (tabled - live).abs() <= 0.05,
+                "t {t} K: table {tabled}, live {live}"
+            );
+        }
+        // The declared scene's pre-dawn: 293 K air at 90 % RH — the film forms
+        // around 291 K, exactly where the sealed-scene trace lands at dawn.
+        assert!((dew_point_at_scene_humidity_k(293.0) - 291.3).abs() < 0.1);
+        assert_eq!(dew_point_at_scene_humidity_k(f64::NAN), 0.0);
+        assert_eq!(dew_point_at_scene_humidity_k(200.0), DEW_POINT_DHK[0] as f64 / 10.0);
+        assert_eq!(dew_point_at_scene_humidity_k(400.0), DEW_POINT_DHK[69] as f64 / 10.0);
+    }
+
+    #[test]
+    fn the_sky_exchange_is_signed_and_balanced() {
+        // Noon sun deposits; night deposits nothing; a warm face always loses
+        // more to the sky than a cold one (monotonic in T).
+        let noon = 0.5;
+        let midnight = 0.0;
+        let (sun_n, sky_n) = surface_exchange_w(0.9, 293.0, noon);
+        let (sun_m, sky_m) = surface_exchange_w(0.9, 293.0, midnight);
+        assert!(sun_n > 0.0 && sky_n > 0.0);
+        assert_eq!(sun_m, 0.0);
+        assert!(sky_m > 0.0);
+        // The declared albedo absorbs (1−A) of the sun — noon gain is below
+        // the raw flux, and ABOVE the unrelated εσ loss at the reference.
+        let raw = solar_surface_irradiance_w_m2(noon) * 0.9 * SOLAR_RADIATIVE_GAME_FACTOR;
+        assert!((sun_n - raw * (1.0 - SCENE_SURFACE_ALBEDO)).abs() < 1.0e-9);
+        // Sub-zero sky cannot be outshone below freezing: a very cold face
+        // gains from the sky rather than losing to it.
+        let (_, sky_cold) = surface_exchange_w(0.9, 200.0, midnight);
+        assert!(sky_cold < 0.0, "a 200 K face radiates less than the 245 K sky absorbs");
+        // Monotonicity: hotter face always radiates more outward.
+        let (_, sky_a) = surface_exchange_w(0.9, 293.0, noon);
+        let (_, sky_b) = surface_exchange_w(0.9, 313.0, noon);
+        assert!(sky_b > sky_a);
+        // Unknown or zero emissivity refuses (the sim skips it; here the
+        // function must not invent a number).
+        assert_eq!(surface_exchange_w(f64::NAN, 293.0, noon), (0.0, 0.0));
+        assert_eq!(surface_exchange_w(0.0, 293.0, noon), (0.0, 0.0));
+        // The clock is quantised to the minute and wraps cleanly.
+        assert_eq!(solar_surface_irradiance_w_m2(1.0), solar_surface_irradiance_w_m2(0.0));
+        assert_eq!(solar_surface_irradiance_w_m2(f64::NAN), 0.0);
     }
 }

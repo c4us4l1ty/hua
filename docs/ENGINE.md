@@ -69,8 +69,9 @@ cannot silently rot back into decoration.
 SI heat/gravity/solar integration (D25) at `480997ddec6f82d4`; latent heat (D28), the first
 Information primitives (D27), the finite fire store (D29), substepped heat with the declared
 time-scale unchanged (D30), the steam thinning law fix (D31) and the golden-scenario conservation
-account (D26) at `97b163fd1468c2e6` — unchanged since D31: D32 books only the conservation
-account and D34 only adds read-only readings, neither touching anything the state depends on. |
+account (D26) at `97b163fd1468c2e6`; re-bootstrapped for the valley's day/night breath (D36) at
+`b03fbe0812306db1` — the first law that moves the golden world by design rather than by accident:
+sun-warmed sky-facing faces changed their temperatures. |
 | Table and behaviour agree, and the sim is closed under its laws | Closure battery: `tools/closure-smoke.mjs` (`npm run check:closure`) generates spawn/phase/inert/source expectations from `hua_material_rows` and drives the real world; a seeded soak must reproduce its hash with ids, temperatures and events in bounds and no created bedrock ([`DECISIONS.md`](DECISIONS.md) D20). |
 | A played session replays to the same world | Proof-of-Transformation: `tools/replay-smoke.mjs` (`npm run check:replay`) records a scripted session through the real step/hand/stream/tick path, seals it as a HUS1 scroll (quantized steps with per-frame tick counts, tick+frame-stamped edits, per-frame stream calls+reach, fly/respawn ops) under `hua_state_hash` + `hua_player_state_hash`, and replays it headlessly in a fresh world demanding both hashes; a tampered step and a mutated kernel law must both diverge. The Book of Transformations exports the same scroll from live play ([`DECISIONS.md`](DECISIONS.md) D21). |
 | Knowledge becomes new matter | The Book's asks: `tools/asks-smoke.mjs` (`npm run check:asks`) pins the progression rules in `web/src/asks.js` — the starter set, six ask triples (from→to by cause) with their unlocks, once-only order-free completion, legacy-save migration by entry-proven completion, and starter ∪ unlockable = the hotbar palette exactly. The client dims locked slots; the kernel is untouched except the sand row's declared `melt 1100 → GLASS` ([`DECISIONS.md`](DECISIONS.md) D22). |
@@ -181,13 +182,16 @@ disperse into invisibility: its only exit is condensation once the bill is paid.
 remains the declared gas model and is booked with all the enthalpy it erases.
 
 The conservation account moves exactly what the heat solver moves: every face exchange books `+q` and
-`-q` on closed ENERGY books, with entropy production `q·(1/T_to − 1/T_from) ≥ 0`; combustion is a closed CHEMICAL→ENERGY transfer (D32 — the same joule booked on both books with opposite signs, so a burn leaves `net_j + chemical_j == 0`). Lava while it holds `source_k`, the gas model's 1 K drop and the final numerical clamps are booked as OPEN with their cause names, as is the flame's warm-up of a neighbour and the flame's light and flicker (`radiated light`). This is an account, not a referee: refusals are counted, never silently swallowed, and
+`-q` on closed ENERGY books, with entropy production `q·(1/T_to − 1/T_from) ≥ 0`; combustion is a closed CHEMICAL→ENERGY transfer (D32 — the same joule booked on both books with opposite signs, so a burn leaves `net_j + chemical_j == 0`). Lava while it holds `source_k`, the gas model's 1 K drop and the final numerical clamps are booked as OPEN with their cause names, as is the flame's warm-up of a neighbour and the flame's light and flicker (`radiated light`). The day's exchange is booked too (D36): `sun absorbed (declared clear-sky flux)` and `clear-sky radiation (declared exchange)`, one named aggregate per side per tick — the sun's supply and the sky's heat capacity are not the world's, so both terms ride OPEN. The day's dew is booked the same way (D37): `atmospheric moisture (declared)` — every gram condensed onto an open face, signed both ways, one named aggregate per tick; the golden world measurably films 1–3 pre-dawn cells (peak 144 g), so the term is live in the gate's sealed scenario. This is an account, not a referee: refusals are counted, never silently swallowed, and
 it never blocks a transition. `tools/ledger-smoke.mjs` (in `npm run gate` and CI) runs the golden
-scenario on native and wasm: digest `aef8f7a454ea648f`, 949,003 faces (four substeps of heat per tick, all booked),
-819 named OPEN terms, 0 refusals, closed-book net +897.6 MJ balanced by chemical -897.6 MJ (`net + chemical` exactly 0 in both targets).
+scenario on native and wasm: digest `592893b3fdc1a8f5`, 951,907 faces (four substeps of heat per tick, all booked),
+2,050 named OPEN terms, 0 refusals, closed-book net +897.6 MJ balanced by chemical -897.6 MJ (`net + chemical` exactly 0 in both targets).
 
-**Fire owes a finite debt, and the books now see where it is paid from (D29 + D32).** A flame is a
-store of joules (`Chunk.fuel`): its ignition charges `FIRE_FUEL_J = 6.0e5 J`, drained every tick by
+**Fire owes a finite debt, and the books now see where it is paid from (D29 + D32, per-fuel since D38).** A flame is a
+store of joules (`Chunk.fuel`): its ignition charges `combustion_store_j(kindled_id)` — the D29
+anchor (6.0e5 J, log reference) scaled by density × declared enthalpy of combustion
+(`COMBUSTION_J_PER_KG`, Assumed-class literature LHV ballpark; planks > log > seed > leaves) —
+ drained every tick by
 Helicity's FiniteSource law (`min(remaining, max_power·dt, demand·dt)`) through its own plateau hold
 and a declared idle burn (`3.0e5 W`, chosen so the declared store reproduces the old 24-tick flame
 exactly: 6e5/(3e5·1/12)). Empty store ⇒ the flame ends as `SPENT` (same 25%-ash hash rule as the
@@ -261,6 +265,7 @@ until the next call.
 hua_player_step(p, w, keys, look_dx, look_dy, dt) -> *const i32  // landed, stepped or splashed
 hua_view_stream(v, w, x, z, reach) -> *const u32                 // next mesh to upload, or null
 hua_view_frame(v, p, width, height, tod, reach, grass, forest_permille) -> *const u32  // what to draw
+hua_tod(w) -> f64                                                  // the world's time of day — one clock
 ```
 
 A frame is one block of words: matrices, camera and light, then the chunks to draw, nearest first,

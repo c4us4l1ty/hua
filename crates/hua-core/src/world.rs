@@ -28,6 +28,20 @@ pub const METRES_PER_VOXEL: f64 = 1.0;
 pub const SCENE_ALTITUDE_M: f64 = 1400.0;
 pub const SEA: i32 = 34;
 pub const AMBIENT_K: i16 = 293;
+/// Time of day the scene starts at: 0 = midnight, 1 = midnight. Declared —
+/// the composed first view is a dawn (D15); the client reads the same value
+/// via `hua_tod` so the sun it draws and the sun the laws feel agree.
+pub const START_TOD: f64 = 0.32;
+/// Ticks in one in-game day: 240 s at 12 ticks per second, the client's
+/// DAY_SECONDS calibration. The kernel owns the clock by deriving it from
+/// its own tick counter — time as an argument, never a query (R2).
+pub const DAY_LENGTH_TICKS: u64 = 2880;
+
+/// The scene's time of day from the world's tick counter. Deterministic by
+/// construction; the client reads this instead of keeping its own clock.
+pub fn scene_tod(tick: u64) -> f64 {
+    (START_TOD + tick as f64 / DAY_LENGTH_TICKS as f64).rem_euclid(1.0)
+}
 pub const SIM_RADIUS: i32 = 2; // chunks around the player that simulate
 
 const HALF_X: i32 = WCX / 2;

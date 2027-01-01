@@ -18,7 +18,6 @@ const SAVE_KEY = 'save2';
 const UNOPENED_KEY = 'save2-unopened';
 /** Holds the latest save only while IndexedDB is refusing it. */
 const FALLBACK_KEY = 'hua-unsynced';
-const DAY_SECONDS = 240;
 
 function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -247,8 +246,11 @@ async function main(): Promise<void> {
   const SIM_DT = coarsePointer ? 1 / 10 : 1 / 12;
   let simAcc = 0;
   let entered = false;
-  let tod = 0.32; // morning; held there until the valley is entered, so night
-  // never falls on the title screen (a device report: near-black title view)
+  // The sun the renderer draws is the sun the laws feel: the time of day is
+  // the kernel's own clock, derived from its tick counter. It is held at dawn
+  // on the title screen because the kernel does not tick until the valley is
+  // entered (below), so a saved world opens at its own saved hour.
+  let tod = kernel.tod();
   let last = performance.now();
   let fps = 0;
   let frames = 0;
@@ -432,7 +434,7 @@ async function main(): Promise<void> {
     particles.update(dt);
 
     let ticksThisFrame = 0;
-    if (!simBroken) {
+    if (entered && !simBroken) {
       const ticksBefore = simTicks;
       try {
         kernel.setPlayer(player.pos[0] | 0, player.pos[2] | 0);
@@ -441,9 +443,10 @@ async function main(): Promise<void> {
           kernel.tick(1);
           simTicks++;
           simAcc -= SIM_DT;
-          if (entered) tod = (tod + SIM_DT / DAY_SECONDS) % 1;
         }
         ticksThisFrame = simTicks - ticksBefore;
+        const t = kernel.tod();
+        if (Number.isFinite(t)) tod = t;
         witness();
       } catch (err) {
         simBroken = true;

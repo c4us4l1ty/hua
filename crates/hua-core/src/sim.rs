@@ -691,7 +691,7 @@ impl World {
             KIND_LIQUID => self.process_liquid(x, y, z, id),
             KIND_GAS => self.process_steam(x, y, z),
             KIND_FIRE => self.process_fire(x, y, z),
-            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER | KIND_NOT => {
+            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER | KIND_NOT | KIND_DISPLAY | KIND_REGISTER => {
                 self.process_information(x, y, z)
             }
             _ => {}
@@ -740,6 +740,8 @@ impl World {
         } else if m.kind == KIND_COUNTER && data & 2 != 0 {
             15
         } else if m.kind == KIND_NOT && data & 1 != 0 {
+            15
+        } else if m.kind == KIND_REGISTER && data & 8 != 0 {
             15
         } else {
             0
@@ -867,6 +869,57 @@ impl World {
                 inputs = inputs.saturating_add(1);
             }
         }
+        // The display reads the value of the counter or register beside it
+        // (the first such neighbour in the fixed neighbour order); with none,
+        // it reads zero. It is not an emitter, so nothing feeds back from it.
+        if kind == KIND_DISPLAY {
+            let mut value = 0u8;
+            for (nx, ny, nz) in neighbors6(x, y, z) {
+                let nid = self.get_block(nx, ny, nz);
+                let nd = self.get_data(nx, ny, nz);
+                let read = match mat(nid).kind {
+                    KIND_COUNTER => Some(nd & 3),
+                    KIND_REGISTER => Some(nd & 15),
+                    _ => None,
+                };
+                if let Some(v) = read {
+                    value = v;
+                    break;
+                }
+            }
+            if self.get_data(x, y, z) != value {
+                self.set_data(x, y, z, value);
+            }
+            return;
+        }
+
+        // The register counts: a rising edge at its inputs steps a four-bit
+        // value (bits 0-3, wrapping 15 -> 0) and holds it between edges. Its
+        // top bit (bit 3) is its output; bit 4 is edge memory.
+        if kind == KIND_REGISTER {
+            let mut inputs = 0u8;
+            for (nx, ny, nz) in neighbors6(x, y, z) {
+                if self.feeds((x, y, z), (nx, ny, nz)) > 0 {
+                    inputs = inputs.saturating_add(1);
+                }
+            }
+            let high = inputs > 0;
+            let current = self.get_data(x, y, z);
+            let value = current & 15;
+            let prev = (current >> 4) & 1;
+            let edge = high && prev == 0;
+            let next_value = if edge { (value + 1) & 15 } else { value };
+            let next = next_value | (u8::from(high) << 4);
+            if next != current {
+                self.set_data(x, y, z, next);
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
         // The inverter is the complement of its inputs: lit while no pulse
         // reaches it. It is a level, not an edge, so it needs no memory bit;
         // a change is announced to every neighbour, as a gate's is.
@@ -2490,5 +2543,90 @@ mod tests {
         assert_eq!(not_facing(1), None, "a lone output bit is undirected");
         assert_eq!(not_data(true, [2, 0, 0]), 1, "a non-facing vector is undirected, not a facing");
         assert!(FACINGS.iter().all(|f| not_data(false, *f) >> 1 <= 6), "codes fit in three bits");
+    }
+
+    /// Give the room's pulse input a rising edge: a flame beside the cell at
+    /// (0, SKY, 0), settled, then spent. Returns whether the cell changed.
+    fn pulse_edge(w: &mut World, probe: impl Fn(&World) -> u8, before: u8) -> bool {
+        const SKY: i32 = 80;
+        w.set_block(1, SKY, 0, FIRE);
+        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        let mut changed = false;
+        for _ in 0..20 {
+            w.step();
+            if probe(w) != before {
+                changed = true;
+                break;
+            }
+        }
+        w.set_block(1, SKY, 0, AIR);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..6 {
+            w.step();
+        }
+        changed
+    }
+
+    #[test]
+    fn a_display_shows_the_counter_beside_it_through_a_full_cycle() {
+        // The readout gate: at every state of a full cycle the display's
+        // value is the counter's count, including the wrap back to zero.
+        const SKY: i32 = 80;
+        let mut w = directed_room(9991);
+        w.set_block(0, SKY, 0, COUNTER);
+        w.set_block(-1, SKY, 0, DISPLAY);
+        w.enqueue(0, SKY, 0);
+        w.enqueue(-1, SKY, 0);
+        for _ in 0..4 {
+            w.step();
+        }
+        assert_eq!(w.get_data(-1, SKY, 0), 0, "a fresh counter reads zero");
+        for edge in 1..=8 {
+            let before = w.get_data(0, SKY, 0) & 3;
+            assert!(pulse_edge(&mut w, |w| w.get_data(0, SKY, 0) & 3, before), "edge {edge}: the counter did not step");
+            let count = w.get_data(0, SKY, 0) & 3;
+            assert_eq!(w.get_data(-1, SKY, 0), count, "after edge {edge} the display reads the count");
+            assert_eq!(count, edge % 4, "the counter itself wraps at four");
+        }
+        // The brightness coding is monotone in value, and zero is dark.
+        assert_eq!(row_glow(DISPLAY, 0), 0);
+        assert!(row_glow(DISPLAY, 1) < row_glow(DISPLAY, 2));
+        assert!(row_glow(DISPLAY, 2) < row_glow(DISPLAY, 3));
+    }
+
+    #[test]
+    fn a_four_bit_register_counts_to_sixteen_holds_and_reads_out() {
+        // Sixteen rising edges: the value steps 1..=15 and wraps to zero; it
+        // holds through a long quiet run; its top bit lights a lamp at eight;
+        // the display beside it reads the value at every state.
+        const SKY: i32 = 80;
+        let mut w = directed_room(9992);
+        w.set_block(0, SKY, 0, REGISTER);
+        w.set_block(-1, SKY, 0, DISPLAY);
+        w.set_block(0, SKY, 1, LAMP);
+        w.enqueue(0, SKY, 0);
+        w.enqueue(-1, SKY, 0);
+        w.enqueue(0, SKY, 1);
+        for _ in 0..4 {
+            w.step();
+        }
+        for edge in 1..=16u32 {
+            let before = w.get_data(0, SKY, 0) & 15;
+            assert!(pulse_edge(&mut w, |w| w.get_data(0, SKY, 0) & 15, before), "edge {edge}: the register did not step");
+            let value = w.get_data(0, SKY, 0) & 15;
+            assert_eq!(u32::from(value), edge % 16, "after edge {edge} the value counts and wraps");
+            assert_eq!(w.get_data(-1, SKY, 0) & 15, value, "after edge {edge} the display reads the value");
+            assert_eq!(w.get_data(0, SKY, 1) == 1, value >= 8, "the top bit drives the lamp at eight");
+        }
+        // Hold: no input for a long quiet run, and nothing moves.
+        let held = w.get_data(0, SKY, 0);
+        for _ in 0..100 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY, 0), held, "the register holds between edges");
+        assert_eq!(w.get_data(-1, SKY, 0) & 15, held & 15, "and the display keeps reading it");
     }
 }

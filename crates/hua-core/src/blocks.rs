@@ -6,7 +6,7 @@
 use crate::physics::Quantity;
 
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
-pub const BLOCK_COUNT: usize = 33;
+pub const BLOCK_COUNT: usize = 35;
 
 // ---------------------------------------------------------------- block ids
 pub const AIR: u16 = 0;
@@ -42,6 +42,8 @@ pub const GATE: u16 = 29;
 pub const LATCH: u16 = 30;
 pub const COUNTER: u16 = 31;
 pub const NOT: u16 = 32;
+pub const DISPLAY: u16 = 33;
+pub const REGISTER: u16 = 34;
 
 /// Simulation dispatch class (`Mat::kind`): which processor a cell runs.
 /// The laws dispatch on this row data, never on the block id (DECISIONS D19).
@@ -64,6 +66,14 @@ pub const KIND_COUNTER: u8 = 8;
 /// The only primitive here whose output is the complement of its input, which
 /// is what makes NOT + GATE complete and an odd loop of inverters a clock.
 pub const KIND_NOT: u8 = 9;
+/// A readout: shows the value of the counter or register beside it as its
+/// brightness (`data` holds the value; `row_glow` is the display coding).
+/// It is not an emitter, so it never feeds a pulse back.
+pub const KIND_DISPLAY: u8 = 10;
+/// A four-bit register: `data` bits 0-3 are the value (0-15, wrapping); bit 4
+/// is previous-input-high (edge memory). A rising edge at its inputs steps the
+/// value; it holds between edges; its most significant bit is its output.
+pub const KIND_REGISTER: u8 = 11;
 
 /// The six directions a directed inverter can face (its output side).
 /// `data` bits 1-3 hold `index + 1` for the facing; 0 means no facing, and
@@ -504,6 +514,13 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
     // inverter — lit while no pulse reaches it; `data` bit 0 is its output.
     m(true, false, false, false, KIND_NOT, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-inverter-approximation")),
+    // display — a readout; its brightness is the value of the counter or
+    // register beside it (0 dark, 1..=15 at 4..=18).
+    m(true, false, false, false, KIND_DISPLAY, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-display-approximation")),
+    // register — a four-bit counter; its top bit is its output.
+    m(true, false, false, false, KIND_REGISTER, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-register-approximation")),
 ];
 
 #[inline]
@@ -524,6 +541,12 @@ pub fn row_glow(id: u16, data: u8) -> u8 {
         KIND_LATCH => u8::from(data & 1 != 0) * 7,
         KIND_COUNTER => u8::from(data & 2 != 0) * 7,
         KIND_NOT => u8::from(data & 1 != 0) * 7,
+        // Display coding: 0 is dark; value v (1..=15) lights at 3 + v.
+        KIND_DISPLAY => match data & 15 {
+            0 => 0,
+            v => 3 + v,
+        },
+        KIND_REGISTER => u8::from(data & 8 != 0) * 13,
         _ => m.emissive,
     }
 }
@@ -724,7 +747,7 @@ mod tests {
 
     #[test]
     fn information_rows_are_data_transducers_not_static_glow() {
-        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT] {
+        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT, REGISTER] {
             let row = &MATS[id as usize];
             assert_eq!(row.emissive, 0);
             assert_eq!(row_glow(id, 0), 0);

@@ -181,6 +181,8 @@ export class InputManager {
     if (code === 'Quote') return 16;
     if (code === 'Comma') return 17;
     if (code === 'Period') return 18;
+    if (code === 'Slash') return 19;
+    if (code === 'KeyQ') return 20;
     const m = /^(?:Digit|Numpad)([0-9])$/.exec(code);
     return m ? (Number(m[1]) + 9) % 10 : -1;
   }

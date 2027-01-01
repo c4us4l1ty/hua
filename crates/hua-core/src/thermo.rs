@@ -188,6 +188,8 @@ pub const COMBUSTION_J_PER_KG: [f64; crate::blocks::BLOCK_COUNT] = [
     0.0,      // 30 latch
     0.0,      // 31 counter
     0.0,      // 32 inverter
+    0.0,      // 33 display
+    0.0,      // 34 register
 ];
 
 /// Joules a freshly kindled flame of `fuel_id` carries (DECISIONS D38).

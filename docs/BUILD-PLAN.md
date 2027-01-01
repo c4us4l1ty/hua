@@ -987,3 +987,15 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   `287ea1e8ce3afd6c`, closure 95, asks, perf, replay all UNCHANGED; wasm 322,323 bytes.
 - **Honest meter:** wires are still undirected, and the facing is not drawn on the block.
 
+### 2027-01-01 (Phase 3 rungs P3.3 and P3.4 — the readout and the four-bit register, increments 17-18)
+- **P3.3 (D45):** `显` DISPLAY reads the counter or register beside it and shows its value as
+  brightness (0 dark; 1..15 at 4..18). Gate met: the display equals the counter after every edge
+  of two full cycles.
+- **P3.4 (D46):** `存` REGISTER counts rising edges to fifteen, wraps, holds, and its top bit drives
+  a lamp at eight. Gate met for *count and hold*. **Load is not built** and is recorded as deferred:
+  nothing can yet carry a value into a register from outside.
+- **Gate:** native 75/75; golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak
+  `287ea1e8ce3afd6c`, closure 95, asks, perf, replay all UNCHANGED; glyphs 58; palette 21.
+- **Honest meter:** no load, no device check of the 21-slot palette, readout is brightness not a
+  digit.
+

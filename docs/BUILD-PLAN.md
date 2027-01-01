@@ -529,3 +529,42 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   `Assumed`) material data. Still not ~20% of the multi-year version — call it three or four honest
   rungs on top of the earlier increments, with four deliberate re-baselines recorded against them and
   zero silent hash changes.
+
+### 2027-01-01 (Phase 2 increment 4 — combustion chemical energy booked closed)
+
+- **The named remaining debt is paid, in the smallest honest form.** The heat-and-fire increments
+  (D28–D31) left exactly one unbooked term in the conservation account: the chemical energy a burn
+  spends. D32 closes it. The ledger gains a closed `CHEMICAL` book (`Books::CHEMICAL`, `chemical_j:
+  Sum`, folded into `Ledger::digest`); every joule a flame's store releases into heat crosses as a
+  closed CHEMICAL→ENERGY transfer — the `kindle` first heat and each tick's own plateau top-up —
+  booked `ENERGY +q` / `CHEMICAL -q`, the same two-call shape as `book_face`. A mixed closed/open
+  mask is refused and counted, and refusals still block nothing. The store's *charge* is not a
+  booking (unspent fuel potential has not moved); the store-side OPEN lens is gone; a flame reloaded
+  from a HUA3 save charges a fresh store with no booking — a reload is not a flow. What leaves as
+  light and flicker is a declared OPEN loss, one name, one sign, `radiated light`. The neighbour
+  `+250 K/tick` warm stays OPEN (`flame`) — a store that paid a whole neighbourhood would empty in a
+  few ticks and falsify fire; it is also exactly why per-voxel chemical rows must come first, and
+  that rung stays open by declaration. Lava's `source_k` hold is not combustion and stays OPEN
+  (`declared source`).
+- **The ledger-smoke contract is redefined deliberately, not relaxed.** `hua_ledger_stride` 8→9 (a
+  new `chemical` reading); the closure assertion is now `net + chemical == 0` (the old `net == 0` was
+  only ever true while combustion was unbooked — conduction alone zeroes it, the burn is what breaks
+  it, and now the matching debit is on the books). The old absorbed==released assertion is gone:
+  combustion legitimately injects ENERGY without a matching ENERGY release, and the account now says
+  where those joules came from. The native receipt prints net/chemical bits and both targets must
+  agree bitwise. Golden scenario: digest `aef8f7a454ea648f`, 949,003 faces (unchanged count, as it
+  must be), **819 OPEN** (`kindle` and `fire store` gone, `radiated light` appeared), 0 refusals,
+  net **+897.6 MJ**, chemical **−897.6 MJ**, `net + chemical` exactly 0 in both targets.
+- **Nothing the state depends on moved.** Golden unchanged at `97b163fd1468c2e6`; soak unchanged at
+  `83ba397a0957858f` (259 witnessed); replay unchanged; closure battery 93; asks green; policy
+  R1–R7 green; asks/palette/PALETTE untouched. New proofs: native suite **45/45** (new
+  `combustion_books_closed_across_a_full_burn` — a lava-kindled flame inside a sealed stone room
+  burns to `SPENT` with the closed books netting to 0 to 1e-6 J, chemical strictly negative, zero
+  refusals; plus two ledger unit tests). wasm 301.9 KB.
+- **Honest meter:** combustion→thermal is closed. Still open, by name and not by silence:
+  `radiated light` and the neighbour `flame` warm (both OPEN, both fire), lava's `source_k` hold
+  (declared, not combustion), rows carrying per-fuel combustion enthalpy (J/kg) blocked on a declared
+  voxel mass — the heat model's capacities are per-voxel calibration bounds, not kg-scale, so no row
+  invents one — and measured (not `Assumed`) material data. Still not ~20% of the multi-year
+  version; this is the fifth honest rung of Phase 2 and, like the others, it is a bookkeeping
+  boundary made honest rather than a new feature.

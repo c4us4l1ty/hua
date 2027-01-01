@@ -785,21 +785,26 @@ impl World {
 
     // ------------------------------------------------------------ fire
     fn ignite(&mut self, x: i32, y: i32, z: i32) {
-        // Kindling a fuel is a declared term: the chemical energy that becomes
-        // the flame's first heat is not in the material rows yet (ENGINE §7).
-        // The newborn flame is a store of joules, not a boundary condition:
-        // the store is charged here, depletes as it burns, and the flame ends
-        // when it is empty (D29). The initial charge is booked open by name.
+        // Kindling a fuel releases chemical potential. The first heat is a
+        // closed transfer from chemical to thermal (D32): the same joule is
+        // booked on ENERGY and on CHEMICAL with opposite signs, so a burn
+        // leaves `net_j + chemical_j == 0` in the account. The newborn flame is
+        // a store of joules, not a boundary condition: the store is charged
+        // here and depletes as it burns (D29). The charge itself books
+        // nothing — unspent fuel potential has not moved; the books account
+        // each joule the moment it leaves chemical form.
         let spawn = mat(FIRE).spawn_k;
         if let Some(th) = self.thermal((x, y, z)) {
             let delta = (spawn as f64 - self.get_temp(x, y, z) as f64) * th.capacity;
-            let _ = self.ledger.book_energy(Books::OPEN, delta, Some("kindle"));
+            if delta != 0.0 {
+                let _ = self.ledger.book_energy(Books::ENERGY, delta, None);
+                let _ = self.ledger.book_energy(Books::CHEMICAL, -delta, None);
+            }
         }
         self.transform(x, y, z, FIRE, cause::KINDLE);
         self.set_data(x, y, z, 0);
         self.set_temp(x, y, z, spawn);
         self.set_fuel(x, y, z, FIRE_FUEL_J);
-        let _ = self.ledger.book_energy(Books::OPEN, FIRE_FUEL_J, Some("fire store"));
         self.enqueue(x, y, z);
     }
 
@@ -810,19 +815,22 @@ impl World {
     /// release_j(dt, demand) = min(remaining, max_power·dt, demand·dt). When
     /// the store is empty the fire ends with the same wastes the old age clock
     /// produced (25% ash by declared hash, otherwise air), under `cause::SPENT`.
-    /// The `+250 K per tick` neighbour warm stays an OPEN declaration by name;
-    /// it is far hotter than any voxel of stone's worth of joules this store
-    /// can pay, so the books say so instead of pretending it does not (D29).
+    /// The `+250 K per tick` neighbour warm is a declared OPEN loss by name;
+    /// an entire neighbourhood of voxels cannot be paid from this store, so
+    /// the books say so instead of pretending it does not (D29). What the burn
+    /// pays into heat is a closed CHEMICAL→ENERGY transfer (D32); what leaves
+    /// as light is declared OPEN (`radiated light`).
     fn process_fire(&mut self, x: i32, y: i32, z: i32) {
         let fk = mat(FIRE).source_k;
 
         // HUA3 resets the transient store on load; a flame that survives a
-        // save/reload is charged one fresh declared store, booked by name.
+        // save/reload is charged one fresh declared store. A reload is not a
+        // flow at the ledger boundary, so nothing is booked (D32); the store
+        // pays as it burns, like any other flame.
         let mut remaining = self.fuel_at(x, y, z);
         if remaining <= 0.0 {
             remaining = FIRE_FUEL_J;
             self.set_fuel(x, y, z, remaining);
-            let _ = self.ledger.book_energy(Books::OPEN, remaining, Some("fire store"));
         }
 
         // One release law per tick: the store is a single FiniteSource that
@@ -847,10 +855,11 @@ impl World {
         let hold_j = store.release_j(HEAT_TICK_S, own_need / HEAT_TICK_S);
         if own_need > 0.0 && hold_j > 0.0 {
             if let Some(th) = self.thermal((x, y, z)) {
-                // The hold arrives as borrowed heat into the world's lens of
-                // the books exactly as when the flame was an infinite source
-                // (name kept); the store-side discharge is booked below.
-                let _ = self.ledger.book_energy(Books::OPEN, hold_j, Some("declared source"));
+                // The hold is chemical potential becoming heat in the flame's
+                // own cell: a closed CHEMICAL→ENERGY transfer (D32). The joule
+                // is booked on both books with opposite signs.
+                let _ = self.ledger.book_energy(Books::ENERGY, hold_j, None);
+                let _ = self.ledger.book_energy(Books::CHEMICAL, -hold_j, None);
                 let exact = own_t as f64 + hold_j / th.capacity;
                 self.store_plateau((x, y, z), exact);
             }
@@ -881,17 +890,18 @@ impl World {
             }
         }
 
-        // The declared idle burn: the flame spends even in an empty room.
-        // The store-side discharge books under one sign ("fire store"); the
-        // world's heat books live under their own names — two lenses of one
-        // flow, which is the honest form until chemical rows land (D29).
+        // The declared idle burn: the flame spends even in an empty room. The
+        // joules leave as light and flicker, which leaves the thermal system;
+        // the disappearance is declared open under one name. What the burn
+        // pays into heat is booked above, as it moves (D32); the store's
+        // remaining joules are not a booking — they are fuel potential, and
+        // the books account each joule the moment it leaves chemical form.
         let idle_j = store.release_j(HEAT_TICK_S, FIRE_IDLE_DRAW_W);
         remaining = store.remaining_j();
-        let discharge = hold_j + idle_j;
-        if discharge > 0.0 {
+        if idle_j > 0.0 {
             let _ = self
                 .ledger
-                .book_energy(Books::OPEN, -discharge, Some("fire store"));
+                .book_energy(Books::OPEN, -idle_j, Some("radiated light"));
         }
 
         if remaining <= 0.0 {
@@ -1387,6 +1397,59 @@ mod tests {
         // The events journal witnessed the spending, not a disappearance.
         let spent_event = w.events.iter().find(|e| e.from == FIRE as u8 && e.to == ASH as u8 || e.from == FIRE as u8 && e.to == AIR as u8);
         assert!(spent_event.is_some(), "the transformation to ash/air must be witnessed");
+    }
+
+    #[test]
+    fn combustion_books_closed_across_a_full_burn() {
+        // A complete life of a flame — kindled by lava, burning out to
+        // ash/air — must be payable entirely from chemical potential:
+        // every joule the closed books absorbed came out of the CHEMICAL
+        // book, and the account nets to zero over the whole burn (D32).
+        let mut w = World::new(1313);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        // A sealed stone room: the lava holds the room's heat in, so the
+        // flame's chemistry is what the account is asked to explain.
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    w.set_block(dx, SKY + dy, dz, STONE);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, LOG);
+        w.set_block(1, SKY, 0, LAVA);
+        // Seal the door with the room's own matter so no sea of lava escapes
+        // the room; the log ignites from the lava's heat all the same.
+        let mut burned_out = false;
+        for _ in 1..=2000 {
+            w.step();
+            if burned_out {
+                continue;
+            }
+            let cell = w.get_block(0, SKY, 0);
+            if cell != LOG && cell != FIRE {
+                burned_out = true;
+            }
+        }
+        assert!(burned_out, "the flame must burn out inside the window");
+        let closed = w.ledger.net_j() + w.ledger.chemical_j();
+        assert!(
+            closed.abs() <= 1.0e-6,
+            "closed books are not zero across a burn: net {} chemical {}",
+            w.ledger.net_j(),
+            w.ledger.chemical_j()
+        );
+        assert!(
+            w.ledger.chemical_j() < 0.0,
+            "combustion must debit chemical potential"
+        );
+        assert_eq!(w.ledger.refusals, 0, "no term may be refused");
     }
 
     #[test]

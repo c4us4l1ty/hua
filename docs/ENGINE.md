@@ -69,7 +69,8 @@ cannot silently rot back into decoration.
 SI heat/gravity/solar integration (D25) at `480997ddec6f82d4`; latent heat (D28), the first
 Information primitives (D27), the finite fire store (D29), substepped heat with the declared
 time-scale unchanged (D30), the steam thinning law fix (D31) and the golden-scenario conservation
-account (D26) at `97b163fd1468c2e6`. |
+account (D26) at `97b163fd1468c2e6` — unchanged since D31: D32 books only the conservation
+account, touching nothing the state depends on. |
 | Table and behaviour agree, and the sim is closed under its laws | Closure battery: `tools/closure-smoke.mjs` (`npm run check:closure`) generates spawn/phase/inert/source expectations from `hua_material_rows` and drives the real world; a seeded soak must reproduce its hash with ids, temperatures and events in bounds and no created bedrock ([`DECISIONS.md`](DECISIONS.md) D20). |
 | A played session replays to the same world | Proof-of-Transformation: `tools/replay-smoke.mjs` (`npm run check:replay`) records a scripted session through the real step/hand/stream/tick path, seals it as a HUS1 scroll (quantized steps with per-frame tick counts, tick+frame-stamped edits, per-frame stream calls+reach, fly/respawn ops) under `hua_state_hash` + `hua_player_state_hash`, and replays it headlessly in a fresh world demanding both hashes; a tampered step and a mutated kernel law must both diverge. The Book of Transformations exports the same scroll from live play ([`DECISIONS.md`](DECISIONS.md) D21). |
 | Knowledge becomes new matter | The Book's asks: `tools/asks-smoke.mjs` (`npm run check:asks`) pins the progression rules in `web/src/asks.js` — the starter set, six ask triples (from→to by cause) with their unlocks, once-only order-free completion, legacy-save migration by entry-proven completion, and starter ∪ unlockable = the hotbar palette exactly. The client dims locked slots; the kernel is untouched except the sand row's declared `melt 1100 → GLASS` ([`DECISIONS.md`](DECISIONS.md) D22). |
@@ -180,26 +181,26 @@ disperse into invisibility: its only exit is condensation once the bill is paid.
 remains the declared gas model and is booked with all the enthalpy it erases.
 
 The conservation account moves exactly what the heat solver moves: every face exchange books `+q` and
-`-q` on closed ENERGY books, with entropy production `q·(1/T_to − 1/T_from) ≥ 0`; lava while it holds
-`source_k`, the flame's ignition charge and plateau hold, kindle heat, the flame's warm-up of a
-neighbour, the gas model's 1 K drop and the final numerical clamps are all booked as OPEN with their
-cause names. This is an account, not a referee: refusals are counted, never silently swallowed, and
+`-q` on closed ENERGY books, with entropy production `q·(1/T_to − 1/T_from) ≥ 0`; combustion is a closed CHEMICAL→ENERGY transfer (D32 — the same joule booked on both books with opposite signs, so a burn leaves `net_j + chemical_j == 0`). Lava while it holds `source_k`, the gas model's 1 K drop and the final numerical clamps are booked as OPEN with their cause names, as is the flame's warm-up of a neighbour and the flame's light and flicker (`radiated light`). This is an account, not a referee: refusals are counted, never silently swallowed, and
 it never blocks a transition. `tools/ledger-smoke.mjs` (in `npm run gate` and CI) runs the golden
-scenario on native and wasm: digest `b8d13f111a91f4a6`, 949,003 faces (four substeps of heat per tick, all booked),
-823 named OPEN terms, 0 refusals, closed-book net 0 J.
+scenario on native and wasm: digest `aef8f7a454ea648f`, 949,003 faces (four substeps of heat per tick, all booked),
+819 named OPEN terms, 0 refusals, closed-book net +897.6 MJ balanced by chemical -897.6 MJ (`net + chemical` exactly 0 in both targets).
 
-**Fire owes a debt — but a finite one now (D29).** A flame is a store of joules (`Chunk.fuel`):
-its ignition charges `FIRE_FUEL_J = 6.0e5 J`, drained every tick by Helicity's FiniteSource law
-(`min(remaining, max_power·dt, demand·dt)`) through its own plateau hold and a declared idle burn
-(`3.0e5 W`, chosen so the declared store reproduces the old 24-tick flame exactly: 6e5/(3e5·1/12)).
-Empty store ⇒ the flame ends as `SPENT` (same 25%-ash hash rule as the historic age ceiling), never
-a zombie, and the discharge books OPEN under `fire store`. Charge at ignition books `+FIRE_FUEL_J`
-by name. A flame read back from a HUA3 save charges one fresh declared store (the fuel transient
-resets like `temp_residual`). What the finite store does **not** yet bound is the neighbourhood: the
-`+250 K/tick` warm-up of adjacent cells stays an OPEN declaration (a m³ of stone owes ~5.6e9 J for
-250 K; no honest small store pays that, and silently shrinking it is fake physics — row capacities
-are measured in SI). Lava keeps its declared `source_k` hold, and it shares the plateau law's
-freeze bookkeeping when it leaves source temperature.
+**Fire owes a finite debt, and the books now see where it is paid from (D29 + D32).** A flame is a
+store of joules (`Chunk.fuel`): its ignition charges `FIRE_FUEL_J = 6.0e5 J`, drained every tick by
+Helicity's FiniteSource law (`min(remaining, max_power·dt, demand·dt)`) through its own plateau hold
+and a declared idle burn (`3.0e5 W`, chosen so the declared store reproduces the old 24-tick flame
+exactly: 6e5/(3e5·1/12)). Empty store ⇒ the flame ends as `SPENT` (same 25%-ash hash rule as the
+historic age ceiling), never a zombie. The chemical energy the burn spends is booked closed: the
+`kindle` first heat and each tick's own plateau top-up are CHEMICAL→ENERGY transfers on both books
+with opposite signs; what leaves as light and flicker is a declared OPEN loss, `radiated light`;
+the unspent fuel potential is not booked (no flow has occurred until it does), and a flame reloaded
+from a HUA3 save charges a fresh store with no booking — a reload is not a flow. What the finite
+store does **not** yet bound is the neighbourhood: the `+250 K/tick` warm-up of adjacent cells stays
+an OPEN declaration (a m³ of stone owes ~5.6e9 J for 250 K; no honest small store pays that, and
+silently shrinking it is fake physics — row capacities are measured in SI). Lava keeps its declared
+`source_k` hold, and it shares the plateau law's freeze bookkeeping when it leaves source
+temperature. Neither the gas model's `1 K` step nor the steam path is affected.
 
 **Phase change owes a debt (D28).** The material rows now carry the fusion and vaporisation
 enthalpies (water 3.34e5 / 2.257e6 J/kg; rock class 4.2e5 J/kg; silica 1.5e5 J/kg — declared
@@ -214,9 +215,11 @@ bill from the cooling law itself rather than draining around it. A row held at `
 fire) never reaches its freeze line while the source lives — the hold outranks the phase law,
 declared, the same way the smoke pin does. Consequence accepted with eyes open: transitions that
 cost gigjoules per cubic metre of voxel now take game-sensible time to come in rather than
-flipping on first contact. The remaining unpaid term is the chemical energy of combustion — a
-burning log is still booked by its sensible term only, and it is the only thing standing between
-the table and a closed account.
+flipping on first contact. Combustion's chemical energy is booked closed since D32: the kindle
+heat and the flame's own plateau hold are CHEMICAL→ENERGY transfers, and the books net to zero
+across a full burn. The named leftovers are `radiated light` (the flame's light and flicker, which
+genuinely leaves the thermal system), the neighbour `flame` warm (no store pays a whole
+neighbourhood), and lava's `declared source` hold, which is not combustion.
 
 The Information primitive is a materially stored bit, not a script. `SIGNAL` keeps a level 0..15 in
 its `data[]` row; sources feed it 15; each cell thins it by one; `GATE` counts adjacent pulses and
@@ -229,10 +232,12 @@ Plant growth is a rules model, not a biological simulator. The remaining integra
 
 1. replace bulk `Assumed` material values with sourced measurements where available, retaining
    `Unknown` where no defensible value exists;
-2. close the named OPEN declarations: chemical energy is the remaining one — D29 gives a flame a
-   finite store and a named discharge book (`fire store`), so releases now end and are accounted,
-   but genuinely closing the books needs rows carrying measured combustion enthalpy (chemical energy
-   in/out, booked CLOSED), which no row declares yet;
+2. shrink the named OPEN declarations further: the flame's `+250 K/tick` neighbour warm and the
+   flame's `radiated light` are the remaining fire terms; the lava `source_k` hold rests one explicit
+   declaration away from a closed chemical story for lava (lava is not combustion, so it is out of
+   D32's scope by construction). Rows carrying per-fuel combustion enthalpy (J/kg) wait on a declared
+   voxel mass — the heat model's capacities are per-voxel calibration bounds, not kg-scale, so no row
+   invents one;
 3. replace the declared gas multiplier and integer-kelvin presentation with a finer, sourced model
    if the game budget and measurements justify it.
 

@@ -12,8 +12,15 @@
 //! enthalpy has paid the declared fusion or vaporisation bill, and the energy
 //! that pays it crosses on booked faces — so a phase change now moves exactly
 //! what its sensible term moves plus its accounted latent storage. Chemical
-//! energy of combustion is still not in the rows; a burning log is booked by
-//! its sensible term only, and `ENGINE.md` §7 records that remaining gap.
+//! energy of combustion is booked since the D32 increment: every joule a
+//! flame's store releases into heat crosses as a closed CHEMICAL→ENERGY
+//! transfer (the `kindle` first heat, and each tick's own plateau top-up), so
+//! the closure invariant `net_j + chemical_j == 0` holds across a burn. What
+//! leaves as light and flicker is a declared OPEN loss (`radiated light`),
+//! and the flame's warm-up of neighbouring cells remains a declared OPEN loss
+//! (`flame`) — an entire neighbourhood of voxels cannot be paid from this
+//! store. Lava's `source_k` hold is not combustion and stays declared OPEN
+//! (`declared source`). `ENGINE.md` §7 records the remaining shape of the account.
 //!
 //! This module is on the STATE path (it is read by `sim.rs`): no host
 //! transcendentals, no fused multiply-add, no clock. `ci/kernel-policy.sh` lists it.
@@ -60,7 +67,11 @@ impl Sum {
 }
 
 /// Books a law is allowed to move. OPEN is a declared non-conservation term;
-/// using it requires a cause at the booking site.
+/// using it requires a cause at the booking site. CHEMICAL is the closed book
+/// for chemical potential: a transfer into heat books the same joule on
+/// ENERGY and on CHEMICAL with opposite signs, so a burn leaves
+/// `net_j + chemical_j == 0`. CHEMICAL may not be combined with ENERGY or
+/// OPEN in one booking — the pair is two explicit calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Books(u8);
 
@@ -70,6 +81,7 @@ impl Books {
     pub const MASS: Books = Books(1 << 1);
     pub const ENTROPY: Books = Books(1 << 2);
     pub const OPEN: Books = Books(1 << 3);
+    pub const CHEMICAL: Books = Books(1 << 4);
 
     pub const fn contains(self, asked: Books) -> bool {
         self.0 & asked.0 == asked.0
@@ -107,9 +119,11 @@ pub enum Refusal {
 /// The thermal account of one world.
 ///
 /// `net_j` is the sum over closed (ENERGY) books: a face exchange books `+q`
-/// and `-q`, so conduction must leave it at zero. `open_j` is everything the
-/// game declares as not conserved — a source holding its temperature, a flame
-/// heating its neighbours — and each of those terms carries a cause string at
+/// and `-q`, so conduction must leave it at zero; combustion (D32) adds closed
+/// CHEMICAL→ENERGY transfers, so across a burn `net_j + chemical_j == 0`.
+/// `chemical_j` is the net joules moved out of chemical potential into
+/// thermal form — always non-positive while the world only burns its fuel.
+/// `open_j` is everything the game declares as not conserved — a source holding its temperature, a flame's light and flicker, a flame warming a neighbour — and each of those terms carries a cause string at
 /// the call site. `entropy_j_k` is what the irreversible flow produced.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ledger {
@@ -118,6 +132,9 @@ pub struct Ledger {
     pub released_j: Sum,
     pub open_j: Sum,
     pub entropy_j_k: Sum,
+    /// Joules moved out of chemical potential into thermal form (closed
+    /// CHEMICAL book). Non-positive while the world only burns fuel.
+    pub chemical_j: Sum,
     /// Face exchanges booked.
     pub faces: u64,
     /// Named open terms booked.
@@ -133,6 +150,7 @@ impl Ledger {
         released_j: Sum::ZERO,
         open_j: Sum::ZERO,
         entropy_j_k: Sum::ZERO,
+        chemical_j: Sum::ZERO,
         faces: 0,
         open_terms: 0,
         refusals: 0,
@@ -164,9 +182,11 @@ impl Ledger {
         }
     }
 
-    /// Book one energy term. `allowed` must contain ENERGY (closed book) or
-    /// OPEN with a `cause` (declared non-conservation). Anything else, and any
-    /// non-finite term, is refused and counted.
+    /// Book one energy term. `allowed` must contain exactly one of ENERGY,
+    /// CHEMICAL (closed books) or OPEN with a `cause` (declared
+    /// non-conservation). ENERGY and CHEMICAL are never mixed in one call — a
+    /// transfer is two explicit calls, the same shape as `book_face`. Anything
+    /// else, and any non-finite term, is refused and counted.
     pub fn book_energy(
         &mut self,
         allowed: Books,
@@ -176,6 +196,16 @@ impl Ledger {
         if !delta_j.is_finite() {
             self.refusals += 1;
             return Err(Refusal::NonFinite);
+        }
+        let closed = allowed.contains(Books::ENERGY) || allowed.contains(Books::CHEMICAL);
+        let open = allowed.contains(Books::OPEN);
+        if closed && open {
+            self.refusals += 1;
+            return Err(Refusal::NotInMask(Books::ENERGY));
+        }
+        if allowed.contains(Books::CHEMICAL) {
+            self.chemical_j.add(delta_j);
+            return Ok(());
         }
         if !allowed.contains(Books::ENERGY) {
             if allowed.contains(Books::OPEN) {
@@ -227,6 +257,12 @@ impl Ledger {
         self.open_j.value()
     }
 
+    /// Net joules moved out of chemical potential into thermal form. Zero when
+    /// nothing has burned; non-positive otherwise.
+    pub fn chemical_j(&self) -> f64 {
+        self.chemical_j.value()
+    }
+
     pub fn entropy_j_k(&self) -> f64 {
         self.entropy_j_k.value()
     }
@@ -239,6 +275,7 @@ impl Ledger {
         h = mix64(h ^ self.released_j.bits());
         h = mix64(h ^ self.open_j.bits());
         h = mix64(h ^ self.entropy_j_k.bits());
+        h = mix64(h ^ self.chemical_j.bits());
         h = mix64(h ^ self.faces.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         h = mix64(h ^ self.open_terms.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         h = mix64(h ^ self.refusals.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -269,6 +306,43 @@ mod tests {
         assert!(ledger.book_entropy(1.0).is_ok());
         near(ledger.net_j(), 1.0, 1.0e-12);
         assert_eq!(ledger.refusals, 4, "every refused term is counted");
+    }
+
+    #[test]
+    fn a_combustion_transfer_closes_net_plus_chemical() {
+        // A burn books the same joule twice with opposite signs: ENERGY up,
+        // CHEMICAL down. The closure invariant holds exactly.
+        let mut ledger = Ledger::ZERO;
+        for _ in 0..24 {
+            let q = 2.5e4;
+            ledger.book_energy(Books::ENERGY, q, None).unwrap();
+            ledger.book_energy(Books::CHEMICAL, -q, None).unwrap();
+        }
+        near(ledger.net_j(), 6.0e5, 1.0e-6);
+        near(ledger.chemical_j(), -6.0e5, 1.0e-6);
+        near(ledger.net_j() + ledger.chemical_j(), 0.0, 1.0e-6);
+        assert_eq!(ledger.refusals, 0);
+    }
+
+    #[test]
+    fn chemical_is_closed_alone_and_never_mixed_with_open() {
+        let mut ledger = Ledger::ZERO;
+        // A mixed closed/open mask is a refusal, counted — never silently coerced.
+        assert!(
+            ledger
+                .book_energy(Books::ENERGY.union(Books::OPEN), 1.0, Some("mixed"))
+                .is_err()
+        );
+        assert!(
+            ledger
+                .book_energy(Books::CHEMICAL.union(Books::OPEN), 1.0, Some("mixed"))
+                .is_err()
+        );
+        // Chemical on its own is a closed booking and needs no cause.
+        assert!(ledger.book_energy(Books::CHEMICAL, -1.0e3, None).is_ok());
+        assert!(ledger.book_energy(Books::CHEMICAL, f64::INFINITY, None).is_err());
+        assert_eq!(ledger.refusals, 3);
+        near(ledger.chemical_j(), -1.0e3, 1.0e-9);
     }
 
     #[test]

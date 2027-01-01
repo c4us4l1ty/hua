@@ -31,13 +31,14 @@ kernel is a physically grounded slice with explicitly recorded discretisation an
 not yet an exact real-world simulator (see [`ENGINE.md`](ENGINE.md) §7).
 
 - Build: `npm ci`, `npm run rust:install`, `npm run build:wasm`, then `npm run dev` or `npm run build`.
-- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (42 native physics,
+- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (45 native physics,
   material, ledger and simulation tests), `npm run build:wasm`, `npm run check:physics` (physics ABI and
-  reference readings), `npm run check:ledger` (conservation account books heat's energy/entropy),
+  reference readings), `npm run check:ledger` (conservation account books heat's energy/entropy and
+  combustion's chemical potential),
   `node tools/kernel-smoke.mjs`, `node tools/closure-smoke.mjs` (table-generated closure battery +
   soak), `node tools/replay-smoke.mjs` (Proof-of-Transformation: record → seal → replay → same hash),
   `node tools/asks-smoke.mjs` (the Book's asks: progression rules), `node tools/perf-smoke.mjs`, and
   `node tools/golden.mjs` (native == wasm determinism) — all under `npm run gate`, and in CI
-  (`.github/workflows/ci.yml`; [`DECISIONS.md`](DECISIONS.md) D18, D20–D27).
+  (`.github/workflows/ci.yml`; [`DECISIONS.md`](DECISIONS.md) D18, D20–D32).
 - **Not verified:** frame rate on the baseline hardware. Frames cost several times the first
   build's on the software rasterizer ([`PERFORMANCE.md`](PERFORMANCE.md) §7).

@@ -639,14 +639,16 @@ pub extern "C" fn hua_golden_hash(seed: u32) -> u64 {
 /// Number of f64 values written by `hua_ledger_read`.
 #[no_mangle]
 pub extern "C" fn hua_ledger_stride() -> i32 {
-    8
+    9
 }
 
 /// Tool-facing conservation reading. Row layout is `[net, absorbed, released,
-/// open, entropy, faces, open terms, refusals]`. Counts are f64; they are exact
+/// open, entropy, faces, open terms, refusals, chemical]`. Counts are f64; they are exact
 /// below 2^53, well beyond a live world's run length. The closed ENERGY book
-/// (`net`) is exactly zero for conduction; `open` carries terms the laws declare
-/// as not conserved (sources, kindle, numerical clamps) each under a cause name.
+/// (`net`) is zero for conduction and carries the combustion transfers (D32),
+/// so the closure invariant is `net + chemical == 0`. `open` carries terms the
+/// laws declare as not conserved (sources, radiated light, numerical clamps)
+/// each under a cause name.
 /// Read-only and additive; the game never calls it.
 #[no_mangle]
 pub extern "C" fn hua_ledger_read(w: *const World, out: *mut f64, cap: i32) -> i32 {
@@ -654,10 +656,10 @@ pub extern "C" fn hua_ledger_read(w: *const World, out: *mut f64, cap: i32) -> i
         Some(w) => w,
         None => return 0,
     };
-    if out.is_null() || cap < 8 {
+    if out.is_null() || cap < 9 {
         return 0;
     }
-    let row = unsafe { slice::from_raw_parts_mut(out, 8) };
+    let row = unsafe { slice::from_raw_parts_mut(out, 9) };
     let l = &w.ledger;
     row.copy_from_slice(&[
         l.net_j(),
@@ -668,8 +670,9 @@ pub extern "C" fn hua_ledger_read(w: *const World, out: *mut f64, cap: i32) -> i
         l.faces as f64,
         l.open_terms as f64,
         l.refusals as f64,
+        l.chemical_j(),
     ]);
-    8
+    9
 }
 
 /// A deterministic digest of the conservation account, for cross-target gates.
@@ -684,11 +687,11 @@ pub extern "C" fn hua_ledger_digest(w: *const World) -> u64 {
 /// is the native side. Row layout is `hua_ledger_read`'s.
 #[no_mangle]
 pub extern "C" fn hua_golden_ledger_read(seed: u32, out: *mut f64, cap: i32) -> i32 {
-    if out.is_null() || cap < 8 {
+    if out.is_null() || cap < 9 {
         return 0;
     }
     let ledger = golden::ledger_receipt(seed as u64);
-    let row = unsafe { slice::from_raw_parts_mut(out, 8) };
+    let row = unsafe { slice::from_raw_parts_mut(out, 9) };
     row.copy_from_slice(&[
         ledger.net_j(),
         ledger.absorbed_j(),
@@ -698,8 +701,9 @@ pub extern "C" fn hua_golden_ledger_read(seed: u32, out: *mut f64, cap: i32) -> 
         ledger.faces as f64,
         ledger.open_terms as f64,
         ledger.refusals as f64,
+        ledger.chemical_j(),
     ]);
-    8
+    9
 }
 
 /// A deterministic digest of the golden scenario's conservation account.

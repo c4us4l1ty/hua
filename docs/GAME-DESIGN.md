@@ -101,7 +101,7 @@ is authoritative.
 
 ## 8. Phase 2 opening (current state, 2027-01-01)
 
-The slice ladder is complete at ~1% of the vision; the climb after it has started. Two Phase-2
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Four Phase-2
 increments exist today:
 
 1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
@@ -111,6 +111,12 @@ increments exist today:
    answers one pulse, `门` opens where two meet. They are dispatched by the material table, saved,
    hashed and replayable. They are not "redstone for Hua" and not yet memory/computation; they are
    the smallest primitive set that makes information a thing in the world.
+3. The fire and heat arc (D28–D31): phase change pays its latent bill at pinned plateaus, a flame is
+   a finite chemical store that ends under `SPENT`, the heat pass is honestly substepped, and the
+   steam thinning law is real rather than a no-op.
+4. Combustion chemical energy is booked closed (D32): every joule a burn pays into heat is a closed
+   CHEMICAL→ENERGY transfer, the books net to zero across a full burn, and the leftover losses are
+   named declarations, not hidden exceptions.
 
 The Book still asks for the six natural transformations it always asked; the control rows are
 starter matter so they are discoverable objects rather than hidden quest rewards. The progression

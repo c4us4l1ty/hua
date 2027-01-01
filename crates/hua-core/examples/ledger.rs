@@ -9,10 +9,12 @@ fn main() {
         .unwrap_or(hua_core::golden::GOLDEN_SEED);
     let ledger = hua_core::golden::ledger_receipt(seed);
     println!(
-        "LEDGER {:016x} faces {} open {} refusals {}",
+        "LEDGER {:016x} faces {} open {} refusals {} net {:016x} chemical {:016x}",
         ledger.digest(),
         ledger.faces,
         ledger.open_terms,
-        ledger.refusals
+        ledger.refusals,
+        ledger.net_j().to_bits(),
+        ledger.chemical_j().to_bits()
     );
 }

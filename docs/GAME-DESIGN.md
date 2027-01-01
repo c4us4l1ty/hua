@@ -98,3 +98,20 @@ the tick rate. Refuse to measure: "fun", "immersion", or any adjective that has 
 
 See [`PERFORMANCE.md`](PERFORMANCE.md) for the budgets and [`DECISIONS.md`](DECISIONS.md) for what
 is authoritative.
+
+## 8. Phase 2 opening (current state, 2027-01-01)
+
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Two Phase-2
+increments exist today:
+
+1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
+   moves exactly what the law moves; fire/lava source terms and the known approximations are
+   named OPEN declarations, not hidden exceptions.
+2. Information starts as three declared control rows in the hand: `脉` carries a pulse level, `灯`
+   answers one pulse, `门` opens where two meet. They are dispatched by the material table, saved,
+   hashed and replayable. They are not "redstone for Hua" and not yet memory/computation; they are
+   the smallest primitive set that makes information a thing in the world.
+
+The Book still asks for the six natural transformations it always asked; the control rows are
+starter matter so they are discoverable objects rather than hidden quest rewards. The progression
+principle remains knowledge, not levels.

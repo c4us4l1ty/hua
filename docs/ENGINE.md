@@ -66,7 +66,10 @@ cannot silently rot back into decoration.
 | Same seed + same inputs ⇒ same world | Gate: generate a world twice from one seed and compare a hash (`tools/kernel-smoke.mjs`). |
 | Native and wasm agree bit-for-bit on the state path | Golden gate: `tools/golden.mjs` runs `golden::scenario_hash` natively (`crates/hua-core/examples/golden.rs`) and in wasm (`hua_golden_hash`, same Rust code), and compares both with the committed `tools/golden.txt`. Bootstrapped 2026-12-24 at `67a5db64c87343ac`; re-bootstrapped for S1
 (table-driven laws, [`DECISIONS.md`](DECISIONS.md) D19) at `d7181c2d705d9161`, and for the
-SI heat/gravity/solar integration (D25) at `480997ddec6f82d4`. |
+SI heat/gravity/solar integration (D25) at `480997ddec6f82d4`; latent heat (D28), the first
+Information primitives (D27), the finite fire store (D29), substepped heat with the declared
+time-scale unchanged (D30), the steam thinning law fix (D31) and the golden-scenario conservation
+account (D26) at `97b163fd1468c2e6`. |
 | Table and behaviour agree, and the sim is closed under its laws | Closure battery: `tools/closure-smoke.mjs` (`npm run check:closure`) generates spawn/phase/inert/source expectations from `hua_material_rows` and drives the real world; a seeded soak must reproduce its hash with ids, temperatures and events in bounds and no created bedrock ([`DECISIONS.md`](DECISIONS.md) D20). |
 | A played session replays to the same world | Proof-of-Transformation: `tools/replay-smoke.mjs` (`npm run check:replay`) records a scripted session through the real step/hand/stream/tick path, seals it as a HUS1 scroll (quantized steps with per-frame tick counts, tick+frame-stamped edits, per-frame stream calls+reach, fly/respawn ops) under `hua_state_hash` + `hua_player_state_hash`, and replays it headlessly in a fresh world demanding both hashes; a tampered step and a mutated kernel law must both diverge. The Book of Transformations exports the same scroll from live play ([`DECISIONS.md`](DECISIONS.md) D21). |
 | Knowledge becomes new matter | The Book's asks: `tools/asks-smoke.mjs` (`npm run check:asks`) pins the progression rules in `web/src/asks.js` — the starter set, six ask triples (from→to by cause) with their unlocks, once-only order-free completion, legacy-save migration by entry-proven completion, and starter ∪ unlockable = the hotbar palette exactly. The client dims locked slots; the kernel is untouched except the sand row's declared `melt 1100 → GLASS` ([`DECISIONS.md`](DECISIONS.md) D22). |
@@ -147,11 +150,14 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | **Phase** | block id + temp | Water boils at 373 K; steam condenses at 368; ice and snow melt at 274; stone melts at 1500 and lava sets at 1150. |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage | Given light + water + soil, advance a stage; at the last stage, spread a seed. |
+| **Information** | `SIGNAL` / `GATE` / `LAMP` rows + `data[]` pulse level | A live source (fire, lava) feeds the pulse with level 15; a line thins by one cell; a gate opens where two pulses meet it; a lamp lights on one. Quiet/lit state is in `data[]`, saved and deterministic. |
 
-**Realism status — SI heat and standard-gravity movement are integrated; solar presentation remains
-explicitly approximate.** `physics.rs` provides provenance types, exact SI definitions, sourced
-measured constants, ISA-1976 atmosphere readings, solar geometry, a declared clear-sky approximation,
-radiation, thermal-diffusivity helpers and a minimal conservation ledger. `Mat::physical` carries four
+**Realism status — SI heat and standard-gravity movement are integrated; the first conservation
+account and the first Information primitives are wired; solar presentation remains explicitly
+approximate.** `physics.rs` provides provenance types, exact SI definitions, sourced measured
+constants, ISA-1976 atmosphere readings, solar geometry, a declared clear-sky approximation,
+radiation and thermal-diffusivity helpers. `ledger.rs` is the STATE-path conservation account
+(not a reference model): it is read by `sim.rs` and `World`. `Mat::physical` carries four
 SI quantities per material, and native plus WASM tests cover their contracts.
 
 The heat solver uses SI `rho*cp` capacity and conductivity in an energy-conserving face law. Its
@@ -160,15 +166,73 @@ second or one voxel is a calibrated physical sample. The public state still roun
 the fractional residual is retained for accumulation and included in full-state/golden hashes, but
 HUA3 deliberately resets temperature and residual on load. Rows whose legacy conductivity is zero
 (air and steam) use a declared `GAS_HEAT_CONDUCTIVITY_SCALE` of `0.0004`; their SI conductivity
-readings remain unchanged and the multiplier is a game approximation, not a measurement. The scene
-uses latitude/day solar geometry and packed cardinal horizons with clear-sky/display approximations,
-not local weather. The player uses standard gravity and a gravity-derived jump.
+readings remain unchanged and the multiplier is a game approximation, not a measurement. The scene uses latitude/day solar geometry and packed cardinal horizons with clear-sky/display approximations,
+not local weather. The player uses standard gravity and a gravity-derived jump. The heat pass is substepped
+four times per tick (`HEAT_SUBSTEPS`, D30) with dt/4 — the declared 1/12 s tick becomes narrower per step,
+and stiff faces behave honestly instead of being smeared by the six-neighbour clamp. The declared time-scale
+(`HEAT_TIME_SCALE = 1e5`, an `Assumed` with σ 5e4) is *not* shrunk: it is a named visible-heat calibration,
+not a measurement, and the conservation account does not pretend otherwise.
+
+**Steam's thinning law, exact (D31).** Steam's 1 K/tick thinning reads the exact temperature (residual
+included), not the rounded public kelvin — a one-kelvin loss never crossed the two-kelvin commit band, so
+the law was a silent no-op (steam never actually cooled). Saturated steam, at its 368 K `freeze` row, may not
+disperse into invisibility: its only exit is condensation once the bill is paid. Dispersal above the plateau
+remains the declared gas model and is booked with all the enthalpy it erases.
+
+The conservation account moves exactly what the heat solver moves: every face exchange books `+q` and
+`-q` on closed ENERGY books, with entropy production `q·(1/T_to − 1/T_from) ≥ 0`; lava while it holds
+`source_k`, the flame's ignition charge and plateau hold, kindle heat, the flame's warm-up of a
+neighbour, the gas model's 1 K drop and the final numerical clamps are all booked as OPEN with their
+cause names. This is an account, not a referee: refusals are counted, never silently swallowed, and
+it never blocks a transition. `tools/ledger-smoke.mjs` (in `npm run gate` and CI) runs the golden
+scenario on native and wasm: digest `b8d13f111a91f4a6`, 949,003 faces (four substeps of heat per tick, all booked),
+823 named OPEN terms, 0 refusals, closed-book net 0 J.
+
+**Fire owes a debt — but a finite one now (D29).** A flame is a store of joules (`Chunk.fuel`):
+its ignition charges `FIRE_FUEL_J = 6.0e5 J`, drained every tick by Helicity's FiniteSource law
+(`min(remaining, max_power·dt, demand·dt)`) through its own plateau hold and a declared idle burn
+(`3.0e5 W`, chosen so the declared store reproduces the old 24-tick flame exactly: 6e5/(3e5·1/12)).
+Empty store ⇒ the flame ends as `SPENT` (same 25%-ash hash rule as the historic age ceiling), never
+a zombie, and the discharge books OPEN under `fire store`. Charge at ignition books `+FIRE_FUEL_J`
+by name. A flame read back from a HUA3 save charges one fresh declared store (the fuel transient
+resets like `temp_residual`). What the finite store does **not** yet bound is the neighbourhood: the
+`+250 K/tick` warm-up of adjacent cells stays an OPEN declaration (a m³ of stone owes ~5.6e9 J for
+250 K; no honest small store pays that, and silently shrinking it is fake physics — row capacities
+are measured in SI). Lava keeps its declared `source_k` hold, and it shares the plateau law's
+freeze bookkeeping when it leaves source temperature.
+
+**Phase change owes a debt (D28).** The material rows now carry the fusion and vaporisation
+enthalpies (water 3.34e5 / 2.257e6 J/kg; rock class 4.2e5 J/kg; silica 1.5e5 J/kg — declared
+`Assumed` with σ, never claimed as measurements we took). A cell that stands at or past its
+transition threshold is pinned there and every joule past the plateau is folded into its latent
+bill — an ice laid in warm air absorbs the overshoot into the bill until it is paid, and a face
+flux does the same continuously. The transition fires exactly at the threshold when the bill is
+payed, never before; the cell lands at the threshold, not at the row's spawn temperature, so no
+joule crosses the plateau for free (rows' spawn temperatures no longer inject phantom energy at
+phase flips). Steam's thinning law routes through the same plateau, so it pays its vaporisation
+bill from the cooling law itself rather than draining around it. A row held at `source_k` (lava,
+fire) never reaches its freeze line while the source lives — the hold outranks the phase law,
+declared, the same way the smoke pin does. Consequence accepted with eyes open: transitions that
+cost gigjoules per cubic metre of voxel now take game-sensible time to come in rather than
+flipping on first contact. The remaining unpaid term is the chemical energy of combustion — a
+burning log is still booked by its sensible term only, and it is the only thing standing between
+the table and a closed account.
+
+The Information primitive is a materially stored bit, not a script. `SIGNAL` keeps a level 0..15 in
+its `data[]` row; sources feed it 15; each cell thins it by one; `GATE` counts adjacent pulses and
+opens at two; `LAMP` answers one. The rows are dispatched by `Mat::kind`; the remembered byte is
+part of full-state and saves, so a stop/reload cannot invent or lose a pulse. The first pass is
+deliberately not a programming language: memory (latches/registers), branching composition, read-out
+screens and players' constructions are the next rungs, and none of them is faked as currently built.
 
 Plant growth is a rules model, not a biological simulator. The remaining integration work is:
 
 1. replace bulk `Assumed` material values with sourced measurements where available, retaining
    `Unknown` where no defensible value exists;
-2. wire the conservation ledger into actual transitions rather than leaving it as unused machinery;
+2. close the named OPEN declarations: chemical energy is the remaining one — D29 gives a flame a
+   finite store and a named discharge book (`fire store`), so releases now end and are accounted,
+   but genuinely closing the books needs rows carrying measured combustion enthalpy (chemical energy
+   in/out, booked CLOSED), which no row declares yet;
 3. replace the declared gas multiplier and integer-kelvin presentation with a finer, sourced model
    if the game budget and measurements justify it.
 

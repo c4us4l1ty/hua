@@ -21,9 +21,9 @@ From the brief, made concrete:
 | --- | --- | --- |
 | **Matter** | Blocks with composition, phase, structure, properties. | Stone, water, wood, ore, sand. |
 | **Energy** | Heat + light stored per block, transferred by conduction and radiation. | Lava heats stone; fire heats air. |
-| **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints. | Fire + wood → burn; water + lava → steam + stone. |
+| **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints, and pulse transduction. | Fire + wood → burn; water + lava → steam + stone; fire + signal → a level that thins as it travels. |
 | **Life** | Growth and replication under conditions (light, water, soil). | Seeds become plants; plants spread. |
-| **Information** | *Deferred.* Memory/computation/control are post-slice. | — |
+| **Information** | *First pass built.* `SIGNAL` carries a level 0..15 in `data[]`, `GATE` counts two pulses, `LAMP` answers one; fire and lava are the sources (15). The level is state, saved and hashed. Memory, programmable logic and automation are not built yet. | A signal line lights a lamp beside a flame. |
 | **Time** | A fixed integer tick; causality is the tick order. | Deterministic replay. |
 
 ## 2. The material table (the authored budget)
@@ -69,6 +69,9 @@ The current bulk uncertainties are declared calibration bounds (10% for density/
 0.05 for emissivity), not fitted measurement errors. `hua_material_physics_rows` exposes value,
 sigma and provenance code; the original 24-i32 gameplay row is unchanged.
 
+Rows 27–29 (`SIGNAL`, `LAMP`, `GATE`) are the first declared control primitives, not minerals or
+living matter; their bulk fields are explicitly labelled `game-control-primitive-*-approximation`.
+
 The **authored budget** is roughly 20–40 block rows and a rule set of similar size. Everything the
 player can see, mine, burn, flood or grow is a *consequence* of that table; game-only fields such as
 hardness and fuel remain explicitly `Assumed`, not measurements.
@@ -87,6 +90,7 @@ Each rule is a function of a block and its 6 (or 26) neighbours.
 | **Combustion** | Flammable block at temperature ≥ ignition, adjacent to fire | Ignites; burns to air/ash; emits heat + light. |
 | **Fire spread** | Fire adjacent to flammable | Propagates with probability ∝ fuel. |
 | **Fire death** | Fire with no fuel, or adjacent to water | Extinguishes; may leave smoke/ember. |
+| **Information** | Adjacent pulse source, line, gate or lamp | A pulse feeds 15 at a source, thins one cell; a gate opens at two; a lamp lights on one. |
 | **Cooling** | Hot block adjacent to cold/space | Loses heat; lava → stone/obsidian. |
 | **Growth** | Seed on soil, with water and light, after N ticks | Grows a plant; may spread a seed. |
 
@@ -115,7 +119,7 @@ seed → terrain → resources exposed
      → phase change → steam, ice, lava, stone
      → growth → food, wood, ecosystem
      → the player's constructions
-     → (later) information, automation, civilization
+     → information (first pass: pulse/gate/lamp) → automation, civilization
 ```
 
 Each arrow is a **test site**: the rung's output must be observable in play, or the rung above it is

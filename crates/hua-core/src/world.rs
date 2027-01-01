@@ -36,6 +36,13 @@ pub struct Chunk {
     /// Fractional kelvin retained by the heat solver. The public temperature
     /// remains `temp`; this is transient state and is not part of HUA3 saves.
     pub temp_residual: Vec<f64>,
+    /// Joules invested so far toward the pending transition at a pinned
+    /// plateau (melt/boil/freeze). Enthalpy bookkeeping, not a temperature;
+    /// transient state and not part of HUA3 saves, like `temp_residual`.
+    pub latent: Vec<f64>,
+    /// Joules remaining in a fire cell's declared fuel store. Transient
+    /// state and not part of HUA3 saves, like `temp_residual` and `latent`.
+    pub fuel: Vec<f64>,
     pub data: Vec<u8>,
     /// One bit per cell: matter set down by hand, which keeps a true edge.
     pub shaped: [u64; CHUNK_VOL / 64],
@@ -51,6 +58,8 @@ impl Chunk {
             glow: vec![0; CHUNK_VOL],
             temp: vec![AMBIENT_K; CHUNK_VOL],
             temp_residual: vec![0.0; CHUNK_VOL],
+            latent: vec![0.0; CHUNK_VOL],
+            fuel: vec![0.0; CHUNK_VOL],
             data: vec![0; CHUNK_VOL],
             shaped: [0; CHUNK_VOL / 64],
             emitters: Vec::new(),
@@ -59,7 +68,7 @@ impl Chunk {
 
     /// Call after writing `blocks` directly.
     pub fn find_emitters(&mut self) {
-        let lit = |&(_, &id): &(usize, &u16)| MATS[id as usize].emissive > 0;
+        let lit = |&(i, &id): &(usize, &u16)| crate::blocks::row_glow(id, self.data[i]) > 0;
         self.emitters = self.blocks.iter().enumerate().filter(lit).map(|(i, _)| i as u16).collect();
     }
 }
@@ -109,6 +118,10 @@ pub struct World {
     pub hot: std::collections::BTreeSet<(i32, i32, i32)>,
     /// Transformations witnessed near the player, waiting for the client.
     pub events: Vec<Event>,
+    /// The conservation account: every joule the laws moved, and every term they
+    /// declared as not conserved. Observation only — it never gates a transition,
+    /// so it cannot perturb the world (ENGINE §7).
+    pub ledger: crate::ledger::Ledger,
 }
 
 /// The index of a chunk within the world, or None outside it.
@@ -145,6 +158,7 @@ impl World {
             queued: std::collections::BTreeSet::new(),
             hot: std::collections::BTreeSet::new(),
             events: Vec::new(),
+            ledger: crate::ledger::Ledger::ZERO,
         };
         // Shape the land for this seed, then generate the arrival area.
         w.shape_land();
@@ -348,6 +362,8 @@ impl World {
             chunk.data[idx] = 0;
             chunk.temp[idx] = block_default_temp(id);
             chunk.temp_residual[idx] = 0.0;
+            chunk.latent[idx] = 0.0;
+            chunk.fuel[idx] = 0.0;
             old
         };
         self.modified[s] = true;
@@ -383,7 +399,8 @@ impl World {
                 }
             }
         }
-        // Firelight carries further than a mesh reads.
+        // Firelight carries further than a mesh reads. Information rows carry
+        // only on/off glow and participate through the tracked emitter set.
         let fire = MATS[old as usize].emissive.max(MATS[id as usize].emissive);
         let reach = if fire > 0 {
             fire
@@ -442,7 +459,7 @@ impl World {
         }
     }
 
-    fn mark_relit(&mut self, cx: i32, cy: i32, cz: i32) {
+    pub(crate) fn mark_relit(&mut self, cx: i32, cy: i32, cz: i32) {
         if let Some(s) = slot_of(cx, cy, cz) {
             self.relit[s] = true;
             self.stale[s] = true;
@@ -450,7 +467,7 @@ impl World {
     }
 
     /// Mark as relit every chunk within `d` steps of a cell (d < CHUNK).
-    fn mark_within(&mut self, x: i32, y: i32, z: i32, d: i32) {
+    pub(crate) fn mark_within(&mut self, x: i32, y: i32, z: i32, d: i32) {
         let (cx, cy, cz) = (x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK));
         // steps from the cell to the chunk `o` along one axis
         let away = |v: i32, o: i32| match o {
@@ -1026,7 +1043,7 @@ impl World {
             let n = n as i32;
             let corner = [n % 3 - 1, n / 9 - 1, n / 3 % 3 - 1].map(|d| R + d * CHUNK);
             for &i in &c.emitters {
-                let e = MATS[c.blocks[i as usize] as usize].emissive;
+                let e = crate::blocks::row_glow(c.blocks[i as usize], c.data[i as usize]);
                 let i = i as i32;
                 let p = [corner[0] + i % 16, corner[1] + i / 256, corner[2] + i / 16 % 16];
                 if away(p) < e as i32 {

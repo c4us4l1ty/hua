@@ -6,6 +6,10 @@
 //! or exact. A caller must not silently promote an `Assumed` or `Unknown` quantity
 //! into a measured reading.
 //!
+//! The conservation account that used to live here moved to `ledger.rs`: it is
+//! bookkeeping the STATE path writes, not a reference model the STATE path must
+//! not reach. See `ci/kernel-policy.sh` (STATE now lists `ledger.rs`).
+//!
 //! The distinction is the important part: an exact SI definition, a published
 //! measurement, a derivation, a declared game calibration, and an unknown value
 //! are different kinds of claim. Source metadata travels with measured values.
@@ -773,139 +777,6 @@ pub fn sim_exchange_fraction(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Minimal conservation books. These are infrastructure for a future wired heat
-// ledger; the current cellular simulation does not route every joule through it.
-// -------------------------------------------------------------------------
-
-/// Neumaier compensated running sum.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Sum {
-    total: f64,
-    correction: f64,
-}
-
-impl Sum {
-    pub const ZERO: Sum = Sum {
-        total: 0.0,
-        correction: 0.0,
-    };
-
-    pub fn add(&mut self, x: f64) {
-        let t = self.total + x;
-        if self.total.abs() >= x.abs() {
-            self.correction += (self.total - t) + x;
-        } else {
-            self.correction += (x - t) + self.total;
-        }
-        self.total = t;
-    }
-
-    pub fn value(self) -> f64 {
-        self.total + self.correction
-    }
-
-    pub fn correction(self) -> f64 {
-        self.correction
-    }
-}
-
-/// Books a law is allowed to move. OPEN is a declared non-conservation term;
-/// using it requires a cause at the booking site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Books(u8);
-
-impl Books {
-    pub const NONE: Books = Books(0);
-    pub const ENERGY: Books = Books(1 << 0);
-    pub const MASS: Books = Books(1 << 1);
-    pub const ENTROPY: Books = Books(1 << 2);
-    pub const OPEN: Books = Books(1 << 3);
-
-    pub const fn contains(self, asked: Books) -> bool {
-        self.0 & asked.0 == asked.0
-    }
-
-    pub const fn missing(self, asked: Books) -> Books {
-        Books(asked.0 & !self.0)
-    }
-
-    pub const fn union(self, other: Books) -> Books {
-        Books(self.0 | other.0)
-    }
-
-    pub const fn count(self) -> u32 {
-        self.0.count_ones()
-    }
-}
-
-impl core::ops::BitOr for Books {
-    type Output = Books;
-
-    fn bitor(self, other: Books) -> Books {
-        self.union(other)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    NotInMask(Books),
-    UnnamedCause,
-    EntropyFell,
-    NonFinite,
-}
-
-/// A minimal energy/entropy ledger. It is intentionally not presented as a
-/// complete mass or entropy accounting of the voxel simulation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Ledger {
-    pub energy: Sum,
-    pub entropy_produced: f64,
-}
-
-impl Ledger {
-    pub fn new() -> Self {
-        Ledger {
-            energy: Sum::ZERO,
-            entropy_produced: 0.0,
-        }
-    }
-
-    pub fn book_energy(
-        &mut self,
-        allowed: Books,
-        delta_j: f64,
-        cause: Option<&'static str>,
-    ) -> Result<(), Refusal> {
-        if !delta_j.is_finite() {
-            return Err(Refusal::NonFinite);
-        }
-        if !allowed.contains(Books::ENERGY) && !allowed.contains(Books::OPEN) {
-            return Err(Refusal::NotInMask(Books::ENERGY));
-        }
-        if allowed.contains(Books::OPEN) && cause.is_none() {
-            return Err(Refusal::UnnamedCause);
-        }
-        self.energy.add(delta_j);
-        Ok(())
-    }
-
-    pub fn book_entropy(&mut self, produced: f64) -> Result<(), Refusal> {
-        if !produced.is_finite() {
-            return Err(Refusal::NonFinite);
-        }
-        if produced < 0.0 {
-            return Err(Refusal::EntropyFell);
-        }
-        self.entropy_produced += produced;
-        Ok(())
-    }
-
-    pub fn energy_j(self) -> f64 {
-        self.energy.value()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,27 +896,5 @@ mod tests {
         assert!(thermal_diffusivity(1.0, 0.0, 1.0).is_nan());
         assert!(sim_exchange_fraction(1.0, 1.0, 1.0, 1.0, 0.0).is_nan());
         assert_eq!(sim_exchange_fraction(1.0, 1.0, 1.0, 0.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn ledger_refuses_undeclared_unnamed_and_nonfinite_changes() {
-        let mut ledger = Ledger::new();
-        assert!(ledger.book_energy(Books::NONE, 1.0, None).is_err());
-        assert!(ledger.book_energy(Books::OPEN, 1.0, None).is_err());
-        assert!(ledger.book_energy(Books::ENERGY, 1.0, None).is_ok());
-        assert!(ledger.book_energy(Books::ENERGY, f64::NAN, None).is_err());
-        assert!(ledger.book_entropy(-1.0).is_err());
-        assert!(ledger.book_entropy(f64::NAN).is_err());
-        assert!(ledger.book_entropy(1.0).is_ok());
-        near(ledger.energy_j(), 1.0, 1.0e-12);
-    }
-
-    #[test]
-    fn compensated_sum_retains_small_terms() {
-        let mut sum = Sum::ZERO;
-        for _ in 0..1000 {
-            sum.add(1.0e-10);
-        }
-        near(sum.value(), 1.0e-7, 1.0e-12);
     }
 }

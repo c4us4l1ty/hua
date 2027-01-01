@@ -29,7 +29,9 @@ pub const GOLDEN_SEED: u64 = 12345;
 /// several of its own periods (lava flow, fire spread, growth stages).
 pub const GOLDEN_TICKS: u64 = 600;
 
-pub fn scenario_hash(seed: u64) -> u64 {
+/// The world the gate runs, before the final tick loop. Separated so the tool-
+/// facing ledger receipt runs the identical scenario code — not a copy of it.
+pub fn scenario_world(seed: u64) -> World {
     let mut w = World::new(seed);
     // The origin columns, made resident (whole columns, as in the fixtures).
     for cz in -1..=1 {
@@ -67,6 +69,23 @@ pub fn scenario_hash(seed: u64) -> u64 {
     w.set_block(3, SKY + 1, 1, DIRT);
     w.set_block(3, SKY + 2, 1, SEED);
 
+    w
+}
+
+/// The golden scenario's conservation account after the same 600 ticks. Tool-
+/// facing (`examples/ledger.rs`, `tools/ledger-smoke.mjs`); it runs the same
+/// `scenario_world` the hash uses, so the account is booked against the world
+/// the gate hashes — not a lookalike scenario.
+pub fn ledger_receipt(seed: u64) -> crate::ledger::Ledger {
+    let mut w = scenario_world(seed);
+    for _ in 0..GOLDEN_TICKS {
+        w.step();
+    }
+    w.ledger
+}
+
+pub fn scenario_hash(seed: u64) -> u64 {
+    let mut w = scenario_world(seed);
     for _ in 0..GOLDEN_TICKS {
         w.step();
     }
@@ -84,6 +103,8 @@ pub fn scenario_hash(seed: u64) -> u64 {
             fold(&mut h, c.glow[i] as u64);
             fold(&mut h, (c.temp[i] as u16) as u64);
             fold(&mut h, c.temp_residual[i].to_bits());
+            fold(&mut h, c.latent[i].to_bits());
+            fold(&mut h, c.fuel[i].to_bits());
             fold(&mut h, c.data[i] as u64);
         }
     }

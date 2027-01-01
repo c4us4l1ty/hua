@@ -12,6 +12,9 @@ mod far;
 /// `examples/golden.rs` runs the identical code the wasm export below runs;
 /// the game itself never calls it.
 pub mod golden;
+/// The conservation account: what the laws moved, and what they declared.
+/// Public so `examples/ledger.rs` runs the same code the wasm export does.
+pub mod ledger;
 mod mesh;
 mod noise;
 mod paint;
@@ -26,6 +29,7 @@ mod shade;
 mod sim;
 mod sky;
 mod synth;
+mod thermo;
 mod view;
 mod world;
 
@@ -609,6 +613,8 @@ pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
             fold(&mut h, c.glow[i] as u64);
             fold(&mut h, (c.temp[i] as u16) as u64);
             fold(&mut h, c.temp_residual[i].to_bits());
+            fold(&mut h, c.latent[i].to_bits());
+            fold(&mut h, c.fuel[i].to_bits());
             fold(&mut h, c.data[i] as u64);
         }
         for word in c.shaped {
@@ -626,6 +632,80 @@ pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
 #[no_mangle]
 pub extern "C" fn hua_golden_hash(seed: u32) -> u64 {
     golden::scenario_hash(seed as u64)
+}
+
+// ------------------------------------------------------------ conservation books
+
+/// Number of f64 values written by `hua_ledger_read`.
+#[no_mangle]
+pub extern "C" fn hua_ledger_stride() -> i32 {
+    8
+}
+
+/// Tool-facing conservation reading. Row layout is `[net, absorbed, released,
+/// open, entropy, faces, open terms, refusals]`. Counts are f64; they are exact
+/// below 2^53, well beyond a live world's run length. The closed ENERGY book
+/// (`net`) is exactly zero for conduction; `open` carries terms the laws declare
+/// as not conserved (sources, kindle, numerical clamps) each under a cause name.
+/// Read-only and additive; the game never calls it.
+#[no_mangle]
+pub extern "C" fn hua_ledger_read(w: *const World, out: *mut f64, cap: i32) -> i32 {
+    let w = match unsafe { w.as_ref() } {
+        Some(w) => w,
+        None => return 0,
+    };
+    if out.is_null() || cap < 8 {
+        return 0;
+    }
+    let row = unsafe { slice::from_raw_parts_mut(out, 8) };
+    let l = &w.ledger;
+    row.copy_from_slice(&[
+        l.net_j(),
+        l.absorbed_j(),
+        l.released_j(),
+        l.open_j(),
+        l.entropy_j_k(),
+        l.faces as f64,
+        l.open_terms as f64,
+        l.refusals as f64,
+    ]);
+    8
+}
+
+/// A deterministic digest of the conservation account, for cross-target gates.
+#[no_mangle]
+pub extern "C" fn hua_ledger_digest(w: *const World) -> u64 {
+    unsafe { w.as_ref() }.map_or(0, |w| w.ledger.digest())
+}
+
+/// Tool-facing conservation reading for the golden scenario (seed → 600 scripted
+/// ticks). Runs the same `golden::scenario_world` the hash gate runs, so the tool
+/// never has to restate the scenario. The game never calls this; `examples/ledger.rs`
+/// is the native side. Row layout is `hua_ledger_read`'s.
+#[no_mangle]
+pub extern "C" fn hua_golden_ledger_read(seed: u32, out: *mut f64, cap: i32) -> i32 {
+    if out.is_null() || cap < 8 {
+        return 0;
+    }
+    let ledger = golden::ledger_receipt(seed as u64);
+    let row = unsafe { slice::from_raw_parts_mut(out, 8) };
+    row.copy_from_slice(&[
+        ledger.net_j(),
+        ledger.absorbed_j(),
+        ledger.released_j(),
+        ledger.open_j(),
+        ledger.entropy_j_k(),
+        ledger.faces as f64,
+        ledger.open_terms as f64,
+        ledger.refusals as f64,
+    ]);
+    8
+}
+
+/// A deterministic digest of the golden scenario's conservation account.
+#[no_mangle]
+pub extern "C" fn hua_golden_ledger_digest(seed: u32) -> u64 {
+    golden::ledger_receipt(seed as u64).digest()
 }
 
 // ------------------------------------------------------------ player

@@ -18,7 +18,7 @@ What Hua takes from it:
 | **Provenance is a type, not a comment.** `Measured`, `Defined`, `Derived`, `Assumed`, `Unknown`, with uncertainty and source metadata. | Implemented in `physics.rs`; `Mat::physical` carries the same categories for material rows. Current bulk values are labelled `Assumed`, not measurements. |
 | **The 1976 U.S. Standard Atmosphere layer model.** Hydrostatic pressure, ideal-gas density and a declared validity range. | Implemented as read-only `hua_standard_atmosphere`; native tests pin sea level, layer boundaries and the upper limit. It is not local weather. |
 | **Thermal quantities in SI.** `α = k/(ρ·cp)`, Stefan–Boltzmann radiation and heat capacity. | Arithmetic thermal helpers and read-only exports are implemented; the heat solver uses SI density, specific heat and conductivity in an energy-conserving face law. The legacy zero-conductivity gas rows retain a separately declared game-scale multiplier. |
-| **Conservation books and compensated sums.** Energy/mass/entropy books, with named causes for open terms. | Minimal ledger and compensated sum are implemented and tested, but not wired into every simulation transition. |
+| **Conservation books and compensated sums.** Energy/mass/entropy books, with named causes for open terms. | The heat solver's face exchange now books `+q`/`-q` and entropy; sources, kindle, the declared gas step and numerical clamps are OPEN under named causes (`ledger.rs`, `tools/ledger-smoke.mjs`). Latent/chemical energy is not in the rows yet and remains an OPEN declaration. |
 | **Closure against published values.** Compare the kernel with an independent reference and print misses. | Native reference tests and `tools/physics-smoke.mjs` cover atmosphere, solar, thermal and radiation readings alongside the existing table closure battery. |
 | **The block ladder.** Each rung is playable and judged by playing it. | [`GAME-DESIGN.md`](GAME-DESIGN.md) §2. |
 | **Zero external crates; hand-written boundary.** | [`BUILD-PLAN.md`](BUILD-PLAN.md) §2, [`ENGINE.md`](ENGINE.md) §8. |
@@ -81,12 +81,18 @@ Hua no longer follows it: see [`DECISIONS.md`](DECISIONS.md) D9 and [`ART-DIRECT
 | `static.rust-lang.org` is reachable | `curl` | **fails** (TLS error) |
 | GitHub Actions exists for this repo | `gh api …/contents/.github/workflows` | 404 (no workflow yet); settings unreadable by the token |
 
-## 6. Physics increment verification (2026-12-25)
+## 6. Phase-2 increment verification (2027-01-01, on top of the 2026-12-25 physics work)
 
 | Claim | Method | Result |
 | --- | --- | --- |
-| Provenance and physical reference models | `npm run check:native` | 19 native tests pass, including ISA boundaries, solar quadrants, radiation, thermal ordering, SI face conservation/stability and ledger refusals. |
-| Material SI table | Native table tests + `npm run check:physics` | All 27 rows have explicit provenance; legacy gameplay rows remain unchanged. |
+| Provenance and physical reference models | `npm run check:native` | 42 native tests pass, including ISA boundaries, solar quadrants, radiation, thermal ordering, SI face conservation/stability, ledger refusals and latent-heat plateau tests. |
+| Material SI table | Native table tests + `npm run check:physics` | All 30 rows have explicit provenance; the control rows are named `game-control-primitive-*-approximation`, not measurements. |
 | Read-only WASM readings | Release build + `tools/physics-smoke.mjs` | Atmosphere, solar, material, thermal and radiation ABI checks pass. |
-| SI heat integration | Native conservation/stability tests + kernel/closure smoke | Equal-and-opposite capacity-weighted exchange, six-neighbour stability, sub-kelvin accumulation and HUA3 temperature reset pass; the intentional golden is `480997ddec6f82d4`. |
-| Deterministic world behavior | `npm run gate` | TypeScript, R1–R7, 19 native tests, WASM build, kernel smoke, closure (90), replay, asks, performance and golden all pass. Current soak is `97749fd239b705ef`; replay state/player are `45b8f84b0dd5d944`/`f63ccaaf8260ac6f`. |
+| SI heat integration | Native conservation/stability tests + kernel/closure smoke | Equal-and-opposite capacity-weighted exchange, six-neighbour stability, sub-kelvin accumulation and HUA3 temperature reset pass. |
+| Conservation account | `npm run check:ledger` (in gate + CI) | Golden scenario native==wasm: `b8d13f111a91f4a6`, 949,003 faces (4 substeps booked), 823 OPEN terms, 0 refusals; closed-book net 0 J. |
+| First Information primitives | Native pulse/gate tests + closure table battery | `脉` pulse level thins per cell, `灯` answers one, `门` opens at two; the level is saved/hashed; closure 93 cases; current soak `83ba397a0957858f`. |
+| Latent-heat phase change | Native plateau/bill tests + closure battery | Phase flips are billed and pinned at the plateau; a lava cell pays an ice block's fusion bill (end-to-end test); STONE-dropped-lava cannot slide for free. |
+| Finite fire store | Native flame-lifetime test + release-law tests + gate | A flame charged 6.0e5 J ends as SPENT once its store is empty — never sooner, never immortal; discharge books OPEN under `fire store`. |
+| Substepped heat | Native suite + gate | The heat pass runs 4 substeps/tick with dt/4; stiffer faces behave honestly; the declared 1e5 time-scale stays a named `Assumed` (σ 5e4), not a measurement (D30). |
+| Steam, exact | Native sealed-steam end-to-end test + gate | Its 1 K/tick thinning cools the exact temperature (the old path was a silent no-op); saturated steam condenses at 368 K once its bill is paid; dispersal above the plateau is booked (D31). Golden `97b163fd1468c2e6`. |
+| Deterministic world behavior | `npm run gate` | TypeScript, R1–R7, 42 native tests, WASM build, ledger smoke, kernel smoke, closure (93), replay, asks, performance and golden all pass. Current soak is `83ba397a0957858f`; replay state/player are `5a325777d8f93a0a`/`f63ccaaf8260ac6f`. |

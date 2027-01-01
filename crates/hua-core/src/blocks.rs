@@ -6,7 +6,7 @@
 use crate::physics::Quantity;
 
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
-pub const BLOCK_COUNT: usize = 27;
+pub const BLOCK_COUNT: usize = 30;
 
 // ---------------------------------------------------------------- block ids
 pub const AIR: u16 = 0;
@@ -36,6 +36,9 @@ pub const PLANT1: u16 = 23;
 pub const PLANT2: u16 = 24;
 pub const ASH: u16 = 25;
 pub const SNOW: u16 = 26;
+pub const SIGNAL: u16 = 27;
+pub const LAMP: u16 = 28;
+pub const GATE: u16 = 29;
 
 /// Simulation dispatch class (`Mat::kind`): which processor a cell runs.
 /// The laws dispatch on this row data, never on the block id (DECISIONS D19).
@@ -43,6 +46,9 @@ pub const KIND_SOLID: u8 = 0;
 pub const KIND_LIQUID: u8 = 1;
 pub const KIND_GAS: u8 = 2;
 pub const KIND_FIRE: u8 = 3;
+pub const KIND_SIGNAL: u8 = 4;
+pub const KIND_LAMP: u8 = 5;
+pub const KIND_GATE: u8 = 6;
 
 /// SI bulk properties and their provenance. These are data, not permission to
 /// call an assumed bulk approximation a measurement. The legacy heat fields
@@ -53,6 +59,12 @@ pub struct PhysicalMat {
     pub specific_heat_j_kg_k: Quantity,
     pub thermal_conductivity_w_m_k: Quantity,
     pub emissivity: Quantity,
+    /// Latent heat of fusion, J/kg. `Unknown` where no transition exists or
+    /// no defensible value exists; required for any row with a melt/freeze
+    /// transition (the solver refuses to transition without it).
+    pub latent_fusion_j_kg: Quantity,
+    /// Latent heat of vaporisation, J/kg. `Unknown` likewise.
+    pub latent_vaporisation_j_kg: Quantity,
 }
 
 impl PhysicalMat {
@@ -62,7 +74,17 @@ impl PhysicalMat {
             specific_heat_j_kg_k: Quantity::unknown("J kg^-1 K^-1"),
             thermal_conductivity_w_m_k: Quantity::unknown("W m^-1 K^-1"),
             emissivity: Quantity::unknown("dimensionless"),
+            latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+            latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
         }
+    }
+
+    /// Attach the latent heats this matter's transitions pay with. Values are
+    /// declared, never invented at the call site.
+    const fn with_latent(mut self, fusion: Quantity, vaporisation: Quantity) -> Self {
+        self.latent_fusion_j_kg = fusion;
+        self.latent_vaporisation_j_kg = vaporisation;
+        self
     }
 }
 
@@ -205,6 +227,8 @@ const fn assumed_physical(
             basis,
         ),
         emissivity: Quantity::assumed_static(emissivity, "dimensionless", 0.05, basis),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
     }
 }
 
@@ -231,6 +255,8 @@ const fn gas_physical(density: f64, cp: f64, conductivity: f64, basis: &'static 
             basis,
         ),
         emissivity: Quantity::unknown("dimensionless"),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
     }
 }
 
@@ -258,8 +284,25 @@ const fn air_physical() -> PhysicalMat {
             "dry-air-sea-level-game-approximation",
         ),
         emissivity: Quantity::unknown("dimensionless"),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
     }
 }
+
+/// The declared latent heats, J/kg. Values cited are the standard tabulated
+/// constants for the pure substance; the bulk rows carry them as declared
+/// approximations (their sealed contexts are game-scale, so bulk-class σ bounds
+/// them), not as personal measurements. Rows without a declared fusion or
+/// vaporisation transition carry `Unknown` and cannot be given one by the sim.
+const LATENT_UNKNOWN: Quantity = Quantity::unknown("J kg^-1");
+const LATENT_WATER_FUSION: Quantity =
+    Quantity::assumed_static(3.34e5, "J kg^-1", 1.0e3, "water-fusion-enthalpy-standard-table");
+const LATENT_WATER_VAPOR: Quantity =
+    Quantity::assumed_static(2.257e6, "J kg^-1", 5.0e3, "steam-vaporisation-enthalpy-steam-tables-373K");
+const LATENT_BASALT_FUSION: Quantity =
+    Quantity::assumed_static(4.2e5, "J kg^-1", 1.0e5, "molten-basalt-fusion-enthalpy-game-approximation");
+const LATENT_SILICA_FUSION: Quantity =
+    Quantity::assumed_static(1.5e5, "J kg^-1", 5.0e4, "silica-fusion-enthalpy-game-approximation");
 
 pub static MATS: [Mat; BLOCK_COUNT] = [
     // air
@@ -267,7 +310,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(air_physical()),
     // stone — melts to lava at 1500 K
     m(true, true, false, false, KIND_SOLID, 0, 0, 90, 60, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(2700.0, 790.0, 2.5, 0.90, "granite-bulk-game-approximation")),
+        .with_physical(assumed_physical(2700.0, 790.0, 2.5, 0.90, "granite-bulk-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
     // dirt
     m(true, true, false, false, KIND_SOLID, 0, 0, 40, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1600.0, 800.0, 0.30, 0.90, "dry-soil-bulk-game-approximation")),
@@ -276,10 +319,10 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(1500.0, 800.0, 0.30, 0.90, "dry-turf-bulk-game-approximation")),
     // sand — falls; held in great heat (1100 K, lava-class heat) it melts to glass
     m(true, true, false, false, KIND_SOLID, 0, 0, 35, 30, 96, 1100, GLASS, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
-        .with_physical(assumed_physical(1600.0, 830.0, 0.25, 0.90, "dry-quartz-bulk-game-approximation")),
+        .with_physical(assumed_physical(1600.0, 830.0, 0.25, 0.90, "dry-quartz-bulk-game-approximation").with_latent(LATENT_SILICA_FUSION, LATENT_UNKNOWN)),
     // water — boils 373 K to steam, freezes 270 K to ice; spreads 6, every tick
     m(false, false, true, true, KIND_LIQUID, 0, 0, 0, 80, 255, 0, 0, 373, STEAM, 270, ICE, 0, 0, 1, 6, false, false)
-        .with_physical(assumed_physical(1000.0, 4186.0, 0.60, 0.96, "water-20C-game-bulk-approximation")),
+        .with_physical(assumed_physical(1000.0, 4186.0, 0.60, 0.96, "water-20C-game-bulk-approximation").with_latent(LATENT_WATER_FUSION, LATENT_WATER_VAPOR)),
     // log — burns
     m(true, true, false, false, KIND_SOLID, 90, 0, 60, 40, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(500.0, 1700.0, 0.15, 0.90, "pine-bulk-game-approximation")),
@@ -300,7 +343,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(550.0, 1700.0, 0.15, 0.90, "pine-planks-game-approximation")),
     // cobble — melts to lava at 1500 K
     m(true, true, false, false, KIND_SOLID, 0, 0, 100, 55, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(2800.0, 800.0, 2.0, 0.90, "basalt-bulk-game-approximation")),
+        .with_physical(assumed_physical(2800.0, 800.0, 2.0, 0.90, "basalt-bulk-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
     // brick
     m(true, true, false, false, KIND_SOLID, 0, 0, 110, 55, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1800.0, 840.0, 0.70, 0.90, "fired-clay-game-approximation")),
@@ -309,16 +352,16 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(2500.0, 840.0, 1.0, 0.84, "soda-lime-glass-game-approximation")),
     // ice — melts 274 K to water
     m(true, false, true, false, KIND_SOLID, 0, 0, 30, 60, 128, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(917.0, 2100.0, 2.2, 0.97, "ice-game-bulk-approximation")),
+        .with_physical(assumed_physical(917.0, 2100.0, 2.2, 0.97, "ice-game-bulk-approximation").with_latent(LATENT_WATER_FUSION, LATENT_UNKNOWN)),
     // lava — a heat source at 1300 K; sets to stone at 1150 K; flows every 3rd tick, falls only
     m(false, false, true, true, KIND_LIQUID, 0, 15, 0, 70, 160, 0, 0, 0, 0, 1150, STONE, 1300, 1300, 3, 0, false, false)
-        .with_physical(assumed_physical(2600.0, 1000.0, 1.5, 0.90, "molten-basalt-game-approximation")),
+        .with_physical(assumed_physical(2600.0, 1000.0, 1.5, 0.90, "molten-basalt-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
     // fire — a heat source at 900 K (a flame heats nothing hotter than itself)
     m(false, false, true, false, KIND_FIRE, 0, 12, 0, 20, 16, 0, 0, 0, 0, 0, 0, 900, 900, 0, 0, false, false)
         .with_physical(gas_physical(0.5, 1000.0, 0.05, "flame-gas-game-approximation")),
     // steam — spawns at 400 K (above the condense point, so it lives a while); condenses 368 K
     m(false, false, true, false, KIND_GAS, 0, 0, 0, 0, 32, 0, 0, 0, 0, 368, WATER, 0, 400, 0, 0, false, false)
-        .with_physical(gas_physical(0.60, 2080.0, 0.025, "steam-100C-game-approximation")),
+        .with_physical(gas_physical(0.60, 2080.0, 0.025, "steam-100C-game-approximation").with_latent(LATENT_UNKNOWN, LATENT_WATER_VAPOR)),
     // gravel — falls
     m(true, true, false, false, KIND_SOLID, 0, 0, 50, 45, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
         .with_physical(assumed_physical(1700.0, 800.0, 0.30, 0.90, "dry-gravel-bulk-game-approximation")),
@@ -342,12 +385,36 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(800.0, 800.0, 0.10, 0.90, "burnt-soil-game-approximation")),
     // snow — melts 274 K to water
     m(true, true, false, false, KIND_SOLID, 0, 0, 25, 25, 96, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(250.0, 2100.0, 0.25, 0.97, "settled-snow-game-approximation")),
+        .with_physical(assumed_physical(250.0, 2100.0, 0.25, 0.97, "settled-snow-game-approximation").with_latent(LATENT_WATER_FUSION, LATENT_UNKNOWN)),
+    // signal — an information carrier; `data` is the pulse level (15 at a
+    // source, one less per cell). A declared control primitive, not matter.
+    m(true, false, false, false, KIND_SIGNAL, 0, 0, 4, 10, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(700.0, 900.0, 0.5, 0.70, "game-control-primitive-pulse-approximation")),
+    // lamp — an information → light transducer; `data` 0/1 selects quiet/lit.
+    m(true, false, true, false, KIND_LAMP, 0, 0, 5, 30, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(520.0, 1000.0, 0.8, 0.75, "game-control-primitive-lamp-approximation")),
+    // gate — an information threshold; `data` 1 when two pulses meet it.
+    m(true, false, false, false, KIND_GATE, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-gate-approximation")),
 ];
 
 #[inline]
 pub fn mat(id: u16) -> &'static Mat {
     &MATS[id as usize]
+}
+
+/// A row's light-emission reading for one cell. Information rows are not
+/// material firelight: their `data` byte is the pulse level (0 = quiet, nonzero
+/// = lit); anything else uses the row's declared static emissive level.
+#[inline]
+pub fn row_glow(id: u16, data: u8) -> u8 {
+    let m = &MATS[id as usize];
+    match m.kind {
+        KIND_SIGNAL => u8::from(data != 0) * 4,
+        KIND_GATE => u8::from(data != 0) * 7,
+        KIND_LAMP => u8::from(data != 0) * 13,
+        _ => m.emissive,
+    }
 }
 
 /// Should the face between `self` and `neighbour` be drawn?
@@ -385,6 +452,8 @@ mod tests {
                 row.physical.specific_heat_j_kg_k,
                 row.physical.thermal_conductivity_w_m_k,
                 row.physical.emissivity,
+                row.physical.latent_fusion_j_kg,
+                row.physical.latent_vaporisation_j_kg,
             ];
             assert!(row.physical.density_kg_m3.value() > 0.0, "row {id} density range");
             assert!(row.physical.specific_heat_j_kg_k.value() > 0.0, "row {id} cp range");
@@ -410,6 +479,43 @@ mod tests {
             assert!(!matches!(row.physical.specific_heat_j_kg_k.prov(), Prov::Unknown), "row {id} cp");
             assert!(!matches!(row.physical.thermal_conductivity_w_m_k.prov(), Prov::Unknown), "row {id} k");
         }
+    }
+
+    #[test]
+    fn every_declared_transition_declares_its_latent_heat() {
+        for (id, row) in MATS.iter().enumerate() {
+            if row.melt > 0 && row.melt_to != 0 {
+                let q = row.physical.latent_fusion_j_kg;
+                assert!(!matches!(q.prov(), Prov::Unknown), "row {id} melt without latent fusion");
+                assert!(q.value() > 0.0, "row {id} latent fusion range");
+            }
+            if row.freeze > 0 && row.freeze_to != 0 {
+                let q = if row.kind == KIND_GAS {
+                    row.physical.latent_vaporisation_j_kg
+                } else {
+                    row.physical.latent_fusion_j_kg
+                };
+                assert!(!matches!(q.prov(), Prov::Unknown), "row {id} freeze without latent heat");
+                assert!(q.value() > 0.0, "row {id} freeze latent range");
+            }
+            if row.boil > 0 && row.boil_to != 0 {
+                let q = row.physical.latent_vaporisation_j_kg;
+                assert!(!matches!(q.prov(), Prov::Unknown), "row {id} boil without latent vaporisation");
+                assert!(q.value() > 0.0, "row {id} latent vaporisation range");
+            }
+        }
+    }
+
+    #[test]
+    fn water_ice_and_steam_carry_the_standard_latent_values() {
+        let w = &MATS[WATER as usize].physical;
+        assert_eq!(w.latent_fusion_j_kg.value(), 3.34e5);
+        assert_eq!(w.latent_vaporisation_j_kg.value(), 2.257e6);
+        assert_eq!(MATS[ICE as usize].physical.latent_fusion_j_kg.value(), 3.34e5);
+        assert_eq!(MATS[STEAM as usize].physical.latent_vaporisation_j_kg.value(), 2.257e6);
+        // Rows without transitions carry Unknown latents, not invented numbers.
+        assert!(matches!(MATS[GLASS as usize].physical.latent_fusion_j_kg.prov(), Prov::Unknown));
+        assert!(matches!(MATS[STONE as usize].physical.latent_vaporisation_j_kg.prov(), Prov::Unknown));
     }
 
     #[test]
@@ -443,5 +549,18 @@ mod tests {
             MATS[WATER as usize].physical.specific_heat_j_kg_k.value(),
         );
         assert!(water_alpha > 0.0 && water_alpha.is_finite());
+    }
+
+    #[test]
+    fn information_rows_are_data_transducers_not_static_glow() {
+        for id in [SIGNAL, LAMP, GATE] {
+            let row = &MATS[id as usize];
+            assert_eq!(row.emissive, 0);
+            assert_eq!(row_glow(id, 0), 0);
+            assert!(row_glow(id, 1) > 0);
+        }
+        assert!(MATS[SIGNAL as usize].kind == KIND_SIGNAL);
+        assert!(MATS[LAMP as usize].kind == KIND_LAMP);
+        assert!(MATS[GATE as usize].kind == KIND_GATE);
     }
 }

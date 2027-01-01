@@ -23,7 +23,7 @@ report() { # report <rule> <hits>
 }
 
 SRC=crates/hua-core/src
-STATE="$SRC/blocks.rs $SRC/noise.rs $SRC/save.rs $SRC/sim.rs $SRC/world.rs"
+STATE="$SRC/blocks.rs $SRC/ledger.rs $SRC/noise.rs $SRC/save.rs $SRC/sim.rs $SRC/world.rs"
 
 # R1 — No host transcendentals on the STATE path. WASM does not fix libm
 # semantics (sin/cos/exp/ln/powf/hypot may differ in the last ulp between
@@ -41,6 +41,8 @@ hits=$(grep -nE '\.(sin|cos|tan|asin|acos|atan2|sinh|cosh|tanh|exp|exp2|ln|log2|
 # The physics module also contains read-only solar/atmosphere/display models
 # with libm calls. STATE may use its provenance types and the two arithmetic
 # thermal helpers, but must not import any other physics model indirectly.
+# The conservation account is not a model: it lives in ledger.rs (STATE) and
+# only physics.rs's provenance types sit on the other side of this line.
 hits=$(grep -nE 'crate::physics|physics::' $STATE 2>/dev/null \
   | grep -vE '.*blocks\.rs:[0-9]+:[[:space:]]*use crate::physics::Quantity;' \
   | grep -vE '.*blocks\.rs:[0-9]+:[[:space:]]*use crate::physics::\{thermal_diffusivity, Prov\};' \

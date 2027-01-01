@@ -50,6 +50,9 @@ export const MATTER: Matter[] = [
   m('苗', 'seedling', 0x4f7c2c, 'wood', 'growing'),
   m('灰', 'ash', 0x5d5955, 'earth', 'what fire leaves behind; falls'),
   m('雪', 'snow', 0xe6ebf4, 'water', 'melts at 274 K'),
+  m('脉', 'pulse', 0xd0602a, 'fire', 'the pulse is a level; it thins one step with every cell'),
+  m('灯', 'lamp', 0x6f747c, 'fire', 'it answers the pulse beside it'),
+  m('门', 'gate', 0x405260, 'metal', 'it opens only where two pulses meet'),
 ];
 
 export const WATER = 5;
@@ -71,4 +74,4 @@ export const CAUSES: { glyph: string; text: string }[] = [
 ];
 
 /** What the player can bring into being, in palette order. */
-export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14];
+export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29];

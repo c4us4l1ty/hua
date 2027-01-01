@@ -59,14 +59,14 @@ const F = {
   spread: 20, gravity: 21, plant: 22,
 };
 const STRIDE = ex.hua_material_stride();
-const rowPtr = ex.hua_alloc(27 * STRIDE * 4);
-const rowCount = ex.hua_material_rows(rowPtr, 27 * STRIDE);
-if (rowCount !== 27 || STRIDE !== 24) {
-  console.log(`FAIL  material table export: rows=${rowCount} stride=${STRIDE}, want 27x24`);
+const rowPtr = ex.hua_alloc(30 * STRIDE * 4);
+const rowCount = ex.hua_material_rows(rowPtr, 30 * STRIDE);
+if (rowCount !== 30 || STRIDE !== 24) {
+  console.log(`FAIL  material table export: rows=${rowCount} stride=${STRIDE}, want 30x24`);
   process.exit(1);
 }
-const raw = mem32().subarray(rowPtr / 4, rowPtr / 4 + 27 * STRIDE);
-const ROWS = Array.from({ length: 27 }, (_, i) => {
+const raw = mem32().subarray(rowPtr / 4, rowPtr / 4 + 30 * STRIDE);
+const ROWS = Array.from({ length: 30 }, (_, i) => {
   const r = {};
   for (const [k, off] of Object.entries(F)) r[k] = raw[i * STRIDE + off];
   return r;
@@ -87,20 +87,44 @@ function chamber(w, id, temp) {
   return { id: ex.hua_get_block(w, CX, CY, CZ), temp: ex.hua_get_temp(w, CX, CY, CZ) };
 }
 
-// The row's own phase law, including what runs before phase in the same
-// tick (sim.rs process_cell: processor first, phase last):
-//   - a source material's processor holds it at source_k (step() pin too);
-//   - gas cools 1 K in its processor, so steam set to 369 K stands at 368 K
-//     — its condense threshold — by the time phase is consulted. The battery
-//     caught this interaction on its first run; it is the shipped law, now
-//     modelled here instead of papered over in the sim.
-function predicted(row, temp) {
-  let t = row.source_k > 0 ? row.source_k : temp;
-  if (row.kind === 2) t -= 1; // KIND_GAS: process_steam cools before phase
-  if (row.melt > 0 && t >= row.melt && row.melt_to !== 0) return row.melt_to;
-  if (row.boil > 0 && t >= row.boil && row.boil_to !== 0) return row.boil_to;
-  if (row.freeze > 0 && t <= row.freeze && row.freeze_to !== 0) return row.freeze_to;
-  return row.id;
+// The phase law, declared (DECISIONS D28): a transition fires only when the
+// cell has paid its latent bill — the fusion/vaporisation enthalpy for one
+// cubic metre — and the cell pins at the plateau until it is paid.
+//   - A cell placed AT the threshold with no invested enthalpy cannot flip;
+//     its bill starts at zero.
+//   - A cell placed PAST the threshold folds the excess enthalpy into its
+//     bill on the first tick; with 600 K of overshoot the fold pays a
+//     volumetric bill for any row (checked per row below by the fact that
+//     the flip then happens, not by modelling the joules here).
+//   - Freeze (heat-out) transitions pay the same way with set_temp(0): each
+//     call deposits the whole (threshold - 0) overshoot, which pays a
+//     volumetric bill in a few pumps.
+// The chamber walls sit at 293 K, always colder than a heated plateau cell,
+// so heat out of the cell is free; heat in must come from the pump, which is
+// set_temp itself (the same way the kernel tests pay their bills).
+function probeSetTemp(row, temp, pump) {
+  if (pump === 'paid-heat') return temp + 600;
+  if (pump === 'paid-cold') return 0;
+  return temp;
+}
+function probe(w, row, temp, pump) {
+  // Gas gets a fresh world: steam's stochastic disperse is tick-seeded, and
+  // a fresh world pins it to tick 1 every time (deterministic).
+  const ww = row.kind === 2 ? newWorld(7) : w;
+  const r = chamber(ww, row.id, probeSetTemp(row, temp, pump));
+  let got = r.id;
+  // Freeze bills (water, lava, steam, snow) and heavy melt bills may not
+  // clear in one pump; keep pumping until the flip lands or the bill is spent.
+  for (let pump_no = 0; pump_no < 6 && got === row.id; pump_no++) {
+    if (pump !== 'paid-cold') break;
+    ex.hua_set_temp(ww, CX, CY, CZ, 0);
+    ex.hua_world_set_player(ww, CX, CZ);
+    ex.hua_tick(ww, 1);
+    got = ex.hua_get_block(ww, CX, CY, CZ);
+  }
+  const id_ = got;
+  if (ww !== w) ex.hua_world_free(ww);
+  return id_;
 }
 
 // --------------------------------------------------------------------- spawn
@@ -117,21 +141,32 @@ section('spawn temperatures follow the rows', (expect) => {
 });
 
 // --------------------------------------------------------------------- phase
-section('phase transitions follow the rows at their thresholds', (expect) => {
+section('phase transitions follow the rows once their latent bills are paid', (expect) => {
   const w = newWorld(7);
+  const check = (row, temp, pump, want, why) => {
+    const got = probe(w, row, temp, pump);
+    expect(got === want, `id ${row.id} at ${temp}K (${why}): became ${got}, row predicts ${want}`);
+  };
   for (const row of ROWS) {
-    const probes = [];
-    if (row.melt > 0 && row.melt_to !== 0) probes.push(row.melt - 1, row.melt);
-    if (row.boil > 0 && row.boil_to !== 0) probes.push(row.boil - 1, row.boil);
-    if (row.freeze > 0 && row.freeze_to !== 0) probes.push(row.freeze + 1, row.freeze);
-    for (const temp of probes) {
-      // Gas gets a fresh world: steam's stochastic disperse is tick-seeded,
-      // and a fresh world pins it to tick 1 every time (deterministic).
-      const ww = row.kind === 2 ? newWorld(7) : w;
-      const got = chamber(ww, row.id, temp).id;
-      const want = predicted(row, temp);
-      expect(got === want, `id ${row.id} at ${temp}K: became ${got}, row predicts ${want}`);
-      if (ww !== w) ex.hua_world_free(ww);
+    if (row.melt > 0 && row.melt_to !== 0) {
+      check(row, row.melt - 1, 'stay', row.id, 'below melt, unpaid');
+      check(row, row.melt, 'paid-heat', row.melt_to, 'melt bill paid');
+    }
+    if (row.boil > 0 && row.boil_to !== 0) {
+      check(row, row.boil - 1, 'stay', row.id, 'below boil, unpaid');
+      check(row, row.boil, 'paid-heat', row.boil_to, 'vaporisation bill paid');
+    }
+    if (row.freeze > 0 && row.freeze_to !== 0) {
+      check(row, row.freeze + 1, 'stay', row.id, 'above freeze, unpaid');
+      if (row.source_k > 0) {
+        // A row held at source_k by the declared source law never reaches its
+        // freeze line — the hold outranks the phase law while the source lives
+        // (kernel-smoke holds this the same way). Lava's freeze row is dormant
+        // while the flame holds it; declared, not violated.
+        check(row, row.freeze, 'stay', row.id, 'source hold outranks freeze, unreachable while held');
+      } else {
+        check(row, row.freeze, 'paid-cold', row.freeze_to, 'freeze bill paid');
+      }
     }
   }
   ex.hua_world_free(w);
@@ -187,7 +222,7 @@ function soak() {
       witnessed++;
       const x = v[i * 6], y = v[i * 6 + 1], z = v[i * 6 + 2];
       const from = v[i * 6 + 3], to = v[i * 6 + 4], cause = v[i * 6 + 5];
-      if (from < 0 || from >= 27 || to < 0 || to >= 27 || cause < 1 || cause > 8 || y < 0 || y >= 96) evBad++;
+      if (from < 0 || from >= 30 || to < 0 || to >= 30 || cause < 1 || cause > 8 || y < 0 || y >= 96) evBad++;
     }
   };
   const scan = () => {
@@ -196,7 +231,7 @@ function soak() {
       for (let z = -16; z <= 16; z++)
         for (let y = 76; y <= 92; y++) {
           const id = ex.hua_get_block(w, x, y, z);
-          if (id >= 27) badId++;
+          if (id >= 30) badId++;
           if (id === 20) bedrock++;
           const t = ex.hua_get_temp(w, x, y, z);
           if (t < minT) minT = t;

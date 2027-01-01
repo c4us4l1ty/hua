@@ -23,7 +23,7 @@ From the brief, made concrete:
 | **Energy** | Heat + light stored per block, transferred by conduction and radiation. | Lava heats stone; fire heats air. |
 | **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints, and pulse transduction. | Fire + wood → burn; water + lava → steam + stone; fire + signal → a level that thins as it travels. |
 | **Life** | Growth and replication under conditions (light, water, soil). | Seeds become plants; plants spread. |
-| **Information** | *Second pass built.* `SIGNAL` carries a level 0..15 in `data[]`, `GATE` counts two pulses, `LAMP` answers one; fire and lava are the sources (15); `闩` LATCH is a rising-edge one-bit memory (D33). The level and the bit are state, saved and hashed. Programmable logic, registers, branching composition and automation are not built yet. | A latch holds its bit between pulses and drives a lamp chain. |
+| **Information** | *Third pass built.* `SIGNAL` carries a level 0..15 in `data[]`, `GATE` counts two pulses, `LAMP` answers one; fire and lava are the sources (15); `闩` LATCH is a rising-edge one-bit memory (D33); `计` COUNTER is a two-bit rising-edge counter whose high bit divides a full input cycle by four and holds between edges (D42). The level and the count are state, saved and hashed. Registers beyond two bits, branching composition and automation are not built yet. | A latch holds its bit between pulses and drives a lamp chain; a counter divides the pulse rate by four. |
 | **Time** | A fixed integer tick; causality is the tick order. | Deterministic replay. |
 
 ## 2. The material table (the authored budget)

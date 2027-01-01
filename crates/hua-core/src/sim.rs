@@ -691,7 +691,7 @@ impl World {
             KIND_LIQUID => self.process_liquid(x, y, z, id),
             KIND_GAS => self.process_steam(x, y, z),
             KIND_FIRE => self.process_fire(x, y, z),
-            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH => self.process_information(x, y, z),
+            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER => self.process_information(x, y, z),
             _ => {}
         }
 
@@ -734,6 +734,8 @@ impl World {
         } else if m.kind == KIND_GATE && data != 0 {
             15
         } else if m.kind == KIND_LATCH && data & 1 != 0 {
+            15
+        } else if m.kind == KIND_COUNTER && data & 2 != 0 {
             15
         } else {
             0
@@ -789,6 +791,36 @@ impl World {
             let prev = (current >> 1) & 1;
             let toggle = high && prev == 0;
             let next = (if toggle { state ^ 1 } else { state }) | (u8::from(high) << 1);
+            if next != current {
+                self.set_data(x, y, z, next);
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
+        // The counter counts: every rising edge steps a two-bit count
+        // (bits 0-1); its high bit is its output — a half-period level,
+        // dividing the input rate by four when read as a full cycle.
+        // Bit 3 is the previous input-high reading (edge memory, not
+        // exposed to the game). A static input therefore never advances
+        // the count; only rising edges do.
+        if kind == KIND_COUNTER {
+            let mut inputs = 0u8;
+            for (nx, ny, nz) in neighbors6(x, y, z) {
+                if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                    inputs = inputs.saturating_add(1);
+                }
+            }
+            let high = inputs > 0;
+            let current = self.get_data(x, y, z);
+            let count = current & 3;
+            let prev = (current >> 3) & 1;
+            let edge = high && prev == 0;
+            let next_count = if edge { (count + 1) & 3 } else { count };
+            let next = next_count | (u8::from(high) << 3);
             if next != current {
                 self.set_data(x, y, z, next);
                 self.enqueue(x, y, z);
@@ -1924,6 +1956,111 @@ mod tests {
             w.get_data(1, SKY + 1, 0) > 0,
             "the chain beside a flipped latch must carry its pulse"
         );
+    }
+
+    #[test]
+    fn a_counter_steps_on_rising_edges_wraps_at_four() {
+        // Four flames, four rising edges: the count steps 0 -> 1 -> 2 -> 3 -> 0
+        // and never advances while the input merely stands high.
+        let mut w = World::new(9911);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    w.set_block(dx, SKY + dy, dz, STONE);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, COUNTER);
+        w.enqueue(0, SKY, 0);
+        for edge in 1..=4 {
+            let before = w.get_data(0, SKY, 0) & 3;
+            w.set_block(1, SKY, 0, FIRE);
+            w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+            w.enqueue(1, SKY, 0);
+            w.enqueue(0, SKY, 0);
+            let mut stepped = false;
+            for _ in 1..=20 {
+                w.step();
+                if w.get_data(0, SKY, 0) & 3 != before {
+                    stepped = true;
+                    break;
+                }
+            }
+            assert!(stepped, "edge {edge}: the counter did not step");
+            let settled = w.get_data(0, SKY, 0) & 3;
+            for _ in 0..10 {
+                w.step();
+            }
+            assert_eq!(w.get_data(0, SKY, 0) & 3, settled, "the count advanced without an edge");
+            // Spend the flame; the input falls and the count must hold.
+            w.set_block(1, SKY, 0, AIR);
+            w.enqueue(1, SKY, 0);
+            w.enqueue(0, SKY, 0);
+            for _ in 0..5 {
+                w.step();
+            }
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 3, 0, "four rising edges must wrap the count to zero");
+    }
+
+    #[test]
+    fn a_counter_high_bit_holds_for_two_counts_and_drives_a_lamp() {
+        // The divider's output: high after the second edge, held through the
+        // third, low again after the fourth wraps to zero — and a lamp beside
+        // it answers like any full-strength source.
+        let mut w = World::new(9922);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    w.set_block(dx, SKY + dy, dz, STONE);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, COUNTER);
+        w.set_block(-1, SKY, 0, LAMP);
+        w.enqueue(0, SKY, 0);
+        w.enqueue(-1, SKY, 0);
+        let want_lit = [false, true, true, false];
+        for (edge, &want) in want_lit.iter().enumerate() {
+            let before = w.get_data(0, SKY, 0) & 3;
+            w.set_block(1, SKY, 0, FIRE);
+            w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+            w.enqueue(1, SKY, 0);
+            w.enqueue(0, SKY, 0);
+            let mut stepped = false;
+            for _ in 1..=20 {
+                w.step();
+                if w.get_data(0, SKY, 0) & 3 != before {
+                    stepped = true;
+                    break;
+                }
+            }
+            assert!(stepped, "edge {}: the counter did not step", edge + 1);
+            for _ in 0..5 {
+                w.step();
+            }
+            assert_eq!(w.get_data(-1, SKY, 0) == 1, want, "the lamp beside the counter is wrong after edge {}", edge + 1);
+            w.set_block(1, SKY, 0, AIR);
+            w.enqueue(1, SKY, 0);
+            w.enqueue(0, SKY, 0);
+            for _ in 0..5 {
+                w.step();
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //
 // Block ids and cause ids are the kernel's (blocks.rs / sim.rs `cause`):
 //   AIR 0, STONE 1, DIRT 2, SAND 4, WATER 5, LOG 6, PLANKS 11, GLASS 14,
-//   ICE 15, LAVA 16, FIRE 17, STEAM 18, SEED 22, PLANT1 23, SIGNAL 27, LAMP 28, GATE 29, LATCH 30
+//   ICE 15, LAVA 16, FIRE 17, STEAM 18, SEED 22, PLANT1 23, SIGNAL 27, LAMP 28, GATE 29, LATCH 30, COUNTER 31
 //   HEAT 1, MEET 3, KINDLE 4, QUENCH 6, GROW 7
 //
 // Every ask is achievable with the starter matter plus what the natural
@@ -15,7 +15,7 @@
 // and that starter ∪ unlockable is exactly the hotbar palette.
 
 /** Matter in the hand from the first minute. */
-export const STARTER_UNLOCKS = [2, 1, 4, 5, 6, 22, 11, 27, 28, 29, 30]; // dirt stone sand water log seed planks pulse lamp gate latch
+export const STARTER_UNLOCKS = [2, 1, 4, 5, 6, 22, 11, 27, 28, 29, 30, 31]; // dirt stone sand water log seed planks pulse lamp gate latch counter
 
 /**
  * The asks, in the order the Book teaches them (completion is order-free).

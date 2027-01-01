@@ -491,6 +491,13 @@ impl World {
         for (x, y, z) in cells {
             self.process_cell(x, y, z);
         }
+        // Commit the information writes together: each information cell read
+        // the start-of-tick state, and its neighbours see the new state next
+        // tick. A one-tick pulse is therefore seen by whatever it reaches.
+        let pending = std::mem::take(&mut self.pending_info);
+        for (x, y, z, v) in pending {
+            self.set_data(x, y, z, v);
+        }
 
         self.step_sky();
 
@@ -796,7 +803,7 @@ impl World {
             }
             let current = self.get_data(x, y, z);
             if best != current {
-                self.set_data(x, y, z, best);
+                self.pending_info.push((x, y, z, best));
                 self.enqueue(x, y, z);
                 for (nx, ny, nz) in neighbors6(x, y, z) {
                     self.enqueue(nx, ny, nz);
@@ -824,7 +831,7 @@ impl World {
             let toggle = high && prev == 0;
             let next = (if toggle { state ^ 1 } else { state }) | (u8::from(high) << 1);
             if next != current {
-                self.set_data(x, y, z, next);
+                self.pending_info.push((x, y, z, next));
                 self.enqueue(x, y, z);
                 for (nx, ny, nz) in neighbors6(x, y, z) {
                     self.enqueue(nx, ny, nz);
@@ -854,7 +861,7 @@ impl World {
             let next_count = if edge { (count + 1) & 3 } else { count };
             let next = next_count | (u8::from(high) << 3);
             if next != current {
-                self.set_data(x, y, z, next);
+                self.pending_info.push((x, y, z, next));
                 self.enqueue(x, y, z);
                 for (nx, ny, nz) in neighbors6(x, y, z) {
                     self.enqueue(nx, ny, nz);
@@ -888,7 +895,7 @@ impl World {
                 }
             }
             if self.get_data(x, y, z) != value {
-                self.set_data(x, y, z, value);
+                self.pending_info.push((x, y, z, value));
             }
             return;
         }
@@ -911,7 +918,7 @@ impl World {
             let next_value = if edge { (value + 1) & 15 } else { value };
             let next = next_value | (u8::from(high) << 4);
             if next != current {
-                self.set_data(x, y, z, next);
+                self.pending_info.push((x, y, z, next));
                 self.enqueue(x, y, z);
                 for (nx, ny, nz) in neighbors6(x, y, z) {
                     self.enqueue(nx, ny, nz);
@@ -935,7 +942,7 @@ impl World {
             // Bit 0 is the output; bits 1-3 carry the facing and are kept.
             let next = (current & 0b1110) | u8::from(lit);
             if next != current {
-                self.set_data(x, y, z, next);
+                self.pending_info.push((x, y, z, next));
                 self.enqueue(x, y, z);
                 for (nx, ny, nz) in neighbors6(x, y, z) {
                     self.enqueue(nx, ny, nz);
@@ -948,7 +955,7 @@ impl World {
         let open = if kind == KIND_GATE { inputs >= 2 } else { inputs >= 1 };
         let current = self.get_data(x, y, z) != 0;
         if open != current {
-            self.set_data(x, y, z, u8::from(open));
+            self.pending_info.push((x, y, z, u8::from(open)));
             self.enqueue(x, y, z);
             if kind == KIND_GATE {
                 for (nx, ny, nz) in neighbors6(x, y, z) {
@@ -2417,8 +2424,9 @@ mod tests {
     fn an_inverter_loop_with_three_wires_is_a_clock() {
         // One inverter and three wires close a loop. Nothing scripts the
         // cycle: the output feeds back through the wires into the input, and
-        // the loop settles into a steady cycle. Measured: a period of 8
-        // ticks, lit for one tick in eight. (Parity is not the cause; see
+        // the loop settles into a steady cycle. Measured under the synchronous
+        // law (D47): a period of 16 ticks, lit for two of them. The older
+        // in-place law gave 8. (Parity is not the cause; see
         // `an_inverter_that_drives_a_wire_it_reads_oscillates`.)
         const SKY: i32 = 80;
         let mut w = inverter_room(9942);
@@ -2432,12 +2440,12 @@ mod tests {
         let trace = trace_inverter(&mut w, 200);
         let settled = &trace[64..];
         let rising = settled.windows(2).filter(|p| p[0] == 0 && p[1] == 1).count();
-        assert!(rising >= 10, "the loop must keep switching, got {rising} rising edges");
-        for t in 0..settled.len() - 8 {
-            assert_eq!(settled[t], settled[t + 8], "the loop must repeat with period 8 (tick {t})");
+        assert!(rising >= 8, "the loop must keep switching, got {rising} rising edges");
+        for t in 0..settled.len() - 16 {
+            assert_eq!(settled[t], settled[t + 16], "the loop must repeat with period 16 (tick {t})");
         }
-        let lit = settled[..8].iter().filter(|&&b| b == 1).count();
-        assert_eq!(lit, 1, "in one period of 8 ticks the inverter is lit exactly once");
+        let lit = settled[..16].iter().filter(|&&b| b == 1).count();
+        assert_eq!(lit, 2, "in one period of 16 ticks the inverter is lit exactly twice");
     }
 
     #[test]
@@ -2628,5 +2636,51 @@ mod tests {
         }
         assert_eq!(w.get_data(0, SKY, 0), held, "the register holds between edges");
         assert_eq!(w.get_data(-1, SKY, 0) & 15, held & 15, "and the display keeps reading it");
+    }
+
+    #[test]
+    fn a_clock_built_from_inverters_counts_into_a_register_a_display_reads() {
+        // The composition gate. No script drives the counting: an inverter
+        // ring is a clock; two directed inverters carry its pulse without
+        // letting the register feed back (the first stage narrows the pulse,
+        // the second widens it back); the register counts its rising edges;
+        // the display beside the register reads its value.
+        const SKY: i32 = 80;
+        let mut w = directed_room(9993);
+        w.set_block(0, SKY, 0, NOT);
+        for (x, z) in [(1, 0), (1, 1), (0, 1)] {
+            w.set_block(x, SKY, z, SIGNAL);
+        }
+        w.set_block(2, SKY, 0, NOT);
+        w.set_data(2, SKY, 0, not_data(false, [1, 0, 0]));
+        w.set_block(3, SKY, 0, NOT);
+        w.set_data(3, SKY, 0, not_data(false, [1, 0, 0]));
+        w.set_block(4, SKY, 0, REGISTER);
+        w.set_block(5, SKY, 0, DISPLAY);
+        for x in 0..=5 {
+            w.enqueue(x, SKY, 0);
+        }
+        w.enqueue(0, SKY, 1);
+        w.enqueue(1, SKY, 1);
+        let mut values = Vec::new();
+        let mut prev = 0u8;
+        for _ in 0..480 {
+            w.step();
+            let v = w.get_data(4, SKY, 0) & 15;
+            if values.last() != Some(&v) {
+                values.push(v);
+            }
+            // The readout is one tick behind its register: every cell reads the
+            // start-of-tick state (D47), so the display shows last tick's value.
+            assert_eq!(w.get_data(5, SKY, 0) & 15, prev, "the display shows the register one tick earlier");
+            prev = v;
+        }
+        // Every change is one step on, wrapping at sixteen: the machine counts.
+        assert!(values.len() >= 20, "the register must keep counting, got {} changes", values.len());
+        for pair in values.windows(2) {
+            assert_eq!((pair[0] + 1) & 15, pair[1], "each change is exactly one count: {values:?}");
+        }
+        // It counts once per clock period (16 ticks), so 480 ticks is about 30 counts.
+        assert!(values.len() >= 28 && values.len() <= 32, "about one count per 16 ticks, got {}", values.len());
     }
 }

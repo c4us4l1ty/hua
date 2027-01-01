@@ -51,8 +51,9 @@ primitives are stable, so a declared row is not a moving target.
 
 ## 4. Honest limits we accept for this phase
 
-- The information layer is level-clocked. A pulse that rises and falls between two processings
-  of a cell is missed. This is declared in `DECISIONS.md` and is not fixed by P3.1.
+- The information layer is synchronous (D47): every cell reads the start-of-tick state, so a
+  pulse of at least one tick reaches whatever it touches. The earlier in-place limit is gone.
+  Timing is a tick, and a readout lags its register by one tick.
 - Undirected feedback is a property of the grid, not a bug in one row. P3.2 is the fix; until it
   lands, an inverter must drive only non-emitting matter such as a lamp.
 - No claim of fun, immersion or any other adjective without an instrument (GAME-DESIGN §7).
@@ -64,3 +65,14 @@ primitives are stable, so a declared row is not a moving target.
 3. Run `npm run gate`. Any moved hash is re-baselined only with a row in `DECISIONS.md` that says
    why, and with the old and new values.
 4. Record the increment in `BUILD-PLAN.md` §7 and a decision row in `DECISIONS.md`.
+
+## 6. Progress log (this phase)
+
+- P3.1 inverter (D43) — done.
+- P3.2 directed faces (D44) — done.
+- P3.3 readout (D45) — done.
+- P3.4 four-bit register (D46) — done for count and hold; load deferred.
+- Composition (D47) — a clock built from inverters counts into a register a display reads; this
+  exposed the in-place timing limit, which is fixed by synchronous evaluation.
+- Next: P3.4 load; then P3.5 mesh performance (needs a browser check) and P3.7 definition language.
+

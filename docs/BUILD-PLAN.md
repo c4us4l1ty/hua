@@ -999,3 +999,16 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
 - **Honest meter:** no load, no device check of the 21-slot palette, readout is brightness not a
   digit.
 
+### 2027-01-01 (Phase 3 composition — increment 19: information evaluates synchronously, D47)
+- **The machine:** an inverter ring (clock) → two directed inverters (a buffer that carries a
+  one-tick pulse as a wide one) → a four-bit register → a display. No script counts.
+- **The finding:** the machine stalled at one. The cause was the information timing law: cells
+  were processed in place, so a one-tick pulse was missed by the next cell. That was the declared
+  D33 limit, and it was binding for composition.
+- **The fix:** synchronous evaluation. Information writes commit together at the end of each
+  tick's cell pass (`World::pending_info`). Non-information physics is unchanged.
+- **Consequences, pinned:** ring period 16 ticks (was 8); display lags its register by one tick;
+  the clock counts once per period in order. Gate: native 76/76.
+- **Gate:** golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak `287ea1e8ce3afd6c`,
+  closure 95, replay `6a63a154cf37a4f8` all UNCHANGED; wasm 326,673 bytes.
+

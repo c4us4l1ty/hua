@@ -772,7 +772,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   declared voxel mass) and steam's altitude-shifted condense line all remain open, in that order
   of honesty.
 
-### 2026-01-01 (Day 3, increment 9: the valley's dew)
+### 2027-01-01 (Day 3, increment 9: the valley's dew)
 - **Declared and baked:** `SCENE_SURFACE_ALBEDO = 0.35` (Assumed, basis `measured-march-surface`:
   dry-valley grass, sun 50°, α ≈ 0.28–0.33) and `SCENE_REL_HUMIDITY = 0.90` (Assumed, valley haze
   at dawn). `SOLAR_RADIATIVE_GAME_FACTOR` **retuned 600→1000** to carry the ±6 K visible swing
@@ -822,7 +822,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   whisper, not its storm.
 
 
-### 2026-01-01 (Day 3, increment 10 — per-fuel combustion enthalpy)
+### 2027-01-01 (Day 3, increment 10 — per-fuel combustion enthalpy)
 - **Declared and committed:** the voxel mass block cleared with D35 (1 voxel = 1 m — a cell is
   1 m³). `thermo` gains `FIRE_FUEL_J` (moved, unchanged, the D29 anchor — the fire D29
   calibrated against is still the fire it builds), `COMBUSTION_J_PER_KG` (committed 31-slot
@@ -852,7 +852,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   combustion. Information rungs above memory and the weather system remain open.
 
 
-### 2026-01-01 (Day 3, increment 11 — the water row stops being an approximation)
+### 2027-01-01 (Day 3, increment 11 — the water row stops being an approximation)
 - **The rung and its shape:** "measured (not `Assumed`) material data" lands first for the
   **water row** — the load-bearing row of the thermal arc (the film pays `LATENT_WATER_VAPOR`,
   the dew tables, the boil line, the face exchange). Method: CoolProp 8.2.0 (PyPI wheel,
@@ -891,7 +891,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   same treatment whenever a cited method is committed for it. No row anywhere claims
   measurement.
 
-### 2026-01-01 (Day 3, increment 13 — the Book asks for a seventh transformation)
+### 2027-01-01 (Day 3, increment 13 — the Book asks for a seventh transformation)
 - **The rung:** D31/D35/D39/D40 made steam fully honest matter; the world already performs
   condensation — so the Book now asks for it. `It condenses` (`it-condenses`): witness
   `STEAM → WATER` by cause `COLD` (deterministic — the freeze-side path), unlocking `汽`
@@ -905,7 +905,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   (snow crust by COLD on cold matter; ash by SPENT). The asks stay small on purpose —
   they are the world's verbs, not a quest track.
 
-### 2026-01-01 (Day 3, increment 14 — the Information rung grows a second bit: `计`)
+### 2027-01-01 (Day 3, increment 14 — the Information rung grows a second bit: `计`)
 - **The rung:** D33 shipped one-bit memory; the declared open frontier is registers and
   automation. The honest next primitive is a two-bit counter — the same rising-edge clock,
   the same `data` byte, no directed faces. `KIND_COUNTER = 8`; bits 0-1 count rising edges
@@ -924,3 +924,28 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   and no persistence of a partial count through a save migration (it is ordinary `data` and
   rides the save like the latch's bit). A pulse faster than two processings between edges is
   still missed — level-clocked, declared.
+
+### 2027-01-01 (Day 3, bug hunt — no increment number, no law moved)
+- **The hunt:** static warnings (all 16 `cargo check` warnings are never-used
+  public API/const lints — no dead logic in law paths, and no `unwrap`/`expect`
+  on any runtime law path; every one sits in tests or on static finite
+  constants), FFI boundary review (`unsafe` confined to `lib.rs`, alloc/dealloc
+  pairs symmetric), palette/key wiring re-verified end-to-end (PALETTE 18,
+  ui key-label string length 18 — `1…0 - = [ ] \ ; ' ,`), asks invariants
+  re-pinned by the shared smoke, and a stale-constant sweep across
+  tools/kernel/closure (31→32 carried everywhere; `physics.rs` Clapeyron
+  constants are the committed 373.15 K/0 °C anchors by construction and now
+  say so in comments — the D39/D40 row derivations are different, declared
+  state points, not drift).
+- **What it found and fixed:** (1) the 법 (laws) panel never taught the new
+  `计` law — the D42 row reaches the Book/asks but the panel is the teaching
+  surface; it now does. (2) the help overlay still listed only `1–9 0 - =` —
+  now lists all slot keys through `'` and `,`. (3) `tools/physics-smoke.mjs`
+  pinned the water row (D39) but not the steam row (D40) — the steam slice is
+  now asserted end to end (values, `Derived` codes 2/2/2, emissivity
+  `Unknown`/NaN). (4) Five BUILD-PLAN increment headers were dated
+  2026-01-01 (increments 9, 10, 11, 13, 14) — all are 2027 work; corrected.
+- **Hashes:** none move — every change is documentation, an assertion-only
+  smoke addition, or comments. Gate re-run green after the fixes (native
+  66/66, golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak
+  `287ea1e8ce3afd6c`, closure 95, asks, perf, replay unchanged).

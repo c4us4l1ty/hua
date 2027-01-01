@@ -738,11 +738,22 @@ pub fn surface_gravity_ms2(latitude_deg: f64, height_m: f64) -> Option<f64> {
 const T_BOIL_REF_K: f64 = 373.15;
 const P_REF_PA: f64 = 101_325.0;
 /// Specific latent heat of vaporisation at 100 °C, J/kg (IAPWS reference).
+/// Deliberately the 100 °C anchor: `boiling_point_k` / `saturation_vapour_pressure_pa`
+/// are anchored at the definition of the normal boiling point (373.15 K at
+/// 101 325 Pa). The matter table's LATENT_WATER_VAPOR is the D39-derived
+/// value at 368.15 K (the valley's altitude-adjusted T_sat, 2.2695248e6 J/kg);
+/// the two are one principle evaluated at two declared state points — the
+/// Clapeyron integration stays consistent with its own 373.15 K anchor.
 const L_VAP_J_KG: f64 = 2_257_000.0;
 /// Specific gas constant of water vapour, J/(kg·K): R / M(H₂O).
 const R_VAPOUR_J_KG_K: f64 = 461.5;
 /// Latent heat of fusion of ice at 0 °C, J/kg (IAPWS reference).
 const L_FUSION_J_KG: f64 = 333_500.0;
+// The Clapeyron Δv anchor must sit at the fusion point: water at 0 °C and
+// ice at 0 °C, one standard atmosphere — NOT the 293.15 K row the D39-derived
+// matter table carries (998.207 kg/m³). The matter table and these reference
+// anchors are different state points by construction, not drift; both are
+// cited and neither is a measurement claim.
 const RHO_WATER_KG_M3: f64 = 999.84;
 const RHO_ICE_KG_M3: f64 = 916.7;
 

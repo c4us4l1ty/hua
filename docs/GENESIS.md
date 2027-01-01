@@ -46,7 +46,7 @@ Gameplay and physical fields as built in `crates/hua-core/src/blocks.rs` (policy
 | `flammable` | 0..255 fuel value | 0 |
 | `hardness` | 0 instant … 255 unbreakable | 0 |
 | `conductivity` / `heat_capacity` | legacy 0..255 gameplay calibrations; zero conductivity selects the declared gas approximation | 80 / 255 |
-| `melt`→`melt_to`, `boil`→`boil_to` | K threshold + target id at/above it; 0 = never | — / 373→steam |
+| `melt`→`melt_to`, `boil`→`boil_to` | K threshold + target id at/above it; 0 = never | — / 373→steam (sea-level row; the valley rides the altitude-adjusted line, 368 K — see DECISIONS D35) |
 | `freeze`→`freeze_to` | K threshold + target id at/below it (freeze/condense/set); hysteresis lives in these rows | 270→ice |
 | `emissive` | 0..15 light level | 0 |
 | `source_k` / `spawn_k` | temperature held while existing / temperature at creation; 0 = none / ambient | 0 / 0 |

@@ -72,6 +72,39 @@ const ROWS = Array.from({ length: 31 }, (_, i) => {
   return r;
 });
 const AMBIENT = 293; // world.rs AMBIENT_K — spawn_k 0 means ambient
+// Declared scene calibration (DECISIONS D35): 1 voxel = 1 m, the valley bowl
+// at 1 400 m above the ellipsoid. The vaporisation line rides the water
+// Clausius–Clapeyron slope; the fusion line does not. Mirror of thermo.rs
+// BOIL_WATER_K (floor kelvin per 100 m band) — the native suite re-derives
+// every entry from the live ISA + Clapeyron functions.
+const SCENE_ALTITUDE_M = 1400;
+const METRES_PER_VOXEL = 1;
+const BOIL_WATER_K = [
+  373, 372, 372, 372, 371, 371, 371, 370, 370, 370, 369, 369, 369, 368, 368, 368, 367, 367,
+  367, 366, 366, 366, 365, 365, 365, 364, 364, 363, 363, 363, 362, 362, 362, 361, 361, 361,
+  360, 360, 360, 359, 359, 359, 358, 358, 358, 357, 357, 357, 356, 356, 356,
+];
+const boilAdjustK = (y) => {
+  const alt = SCENE_ALTITUDE_M + y * METRES_PER_VOXEL;
+  const band = Math.min(50, Math.max(0, Math.floor(alt / 100)));
+  return 373 - BOIL_WATER_K[band];
+};
+// Cross-check: JS ISA + integrated Clapeyron against the committed table
+// (within 1 K everywhere) so the mirror cannot drift silently.
+{
+  const P0 = 101325, T0 = 288.15, g = 9.80665, R = 287.05, L = -0.0065;
+  for (let band = 0; band <= 50; band++) {
+    const h = band * 100;
+    const T = T0 + L * h;
+    const P = P0 * Math.pow(T / T0, -g / (R * L));
+    const invT = 1 / 373.15 - (461.5 / 2257000) * Math.log(P / 101325);
+    const floorK = Math.floor(1 / invT);
+    if (Math.abs(floorK - BOIL_WATER_K[band]) > 1) {
+      console.log(`soak mirror mismatch at band ${h} m: JS ${floorK} K vs table ${BOIL_WATER_K[band]} K`);
+      process.exit(1);
+    }
+  }
+}
 
 // A stone chamber with one cell in the middle: enclosed so liquids cannot
 // spread, gas cannot rise, and only the centre cell's laws are exercised.
@@ -153,8 +186,9 @@ section('phase transitions follow the rows once their latent bills are paid', (e
       check(row, row.melt, 'paid-heat', row.melt_to, 'melt bill paid');
     }
     if (row.boil > 0 && row.boil_to !== 0) {
-      check(row, row.boil - 1, 'stay', row.id, 'below boil, unpaid');
-      check(row, row.boil, 'paid-heat', row.boil_to, 'vaporisation bill paid');
+      const eff = row.boil - boilAdjustK(CY);
+      check(row, eff - 1, 'stay', row.id, 'below vaporisation plateau, unpaid');
+      check(row, eff, 'paid-heat', row.boil_to, 'vaporisation bill paid at the altitude-adjusted plateau');
     }
     if (row.freeze > 0 && row.freeze_to !== 0) {
       check(row, row.freeze + 1, 'stay', row.id, 'above freeze, unpaid');

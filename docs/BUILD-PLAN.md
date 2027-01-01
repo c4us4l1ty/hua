@@ -646,3 +646,47 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   Still open by name: measured (not `Assumed`) material data, per-fuel combustion enthalpy (blocked
   on a declared voxel mass), `radiated light` and the neighbour `flame` warm (OPEN), lava's
   `source_k` hold, and the Information rungs above memory (registers, branching, automation).
+
+### 2027-01-01 (Phase 2 increment 7 — boiling vs altitude, the first consuming law)
+
+- **D34's named first consuming law landed, for the vaporisation line only.** Two declared
+  calibrations, both extensions of the declared location/date scene calibration (27.7 N, day 80):
+  **1 voxel = 1 m** (consistent with the gravity-derived 1.25 m playable jump) and **the scene's
+  absolute altitude is 1 400 m** — the valley bowl the reference image has always shown (a hazy,
+  low-sun river valley with a snow range; at 27.7 N that is the Kathmandu valley floor, ringed by
+  higher ridges). Neither is a measurement claim about any real place on any given day.
+- **The mechanism:** `world.rs` declares `METRES_PER_VOXEL = 1.0` and `SCENE_ALTITUDE_M = 1400.0`.
+  `thermo.rs` gains `BOIL_WATER_K`, a committed 51-band floor-kelvin table of the integrated
+  Clausius–Clapeyron boiling line against ISA pressure (0–5 000 m absolute), with
+  `boil_adjust_k(y)` → how far below the sea-level row the vaporisation line sits at voxel `y`.
+  The kernel cannot call `physics.rs` from STATE (R1), so the physics functions are not on the
+  path; a native test re-derives every table entry from the live `standard_atmosphere` +
+  `boiling_point_k` (51/51, exact floor equality) — the table cannot drift silently.
+- **Scope, declared:** every vaporisation line rides the water Clapeyron slope until per-material
+  measurements exist; the **fusion line is pressure-independent** (7e-3 K/MPa, and ice-under-
+  pressure lives in `ice_melting_k` for the rare load case) and stays un-shifted. The steam
+  condense pin stays at the row's 368 K — in the valley both branches now read the one saturation
+  line exactly (368 K), which is the correct integer T_sat at 1 480 m; at sea level the 373/368
+  gap remains untouched. Consequence: in this world, water boils at 368 K everywhere (the whole
+  96-voxel altitude span rounds to the same 100 m band).
+- **Touched laws:** the boil flip (`phase_completed` — plateau, bill and landing temperature all
+  altitude-adjusted), the sensible/latent fold (`deposit_latent` — the overshoot pin), the
+  warm-up worklist (`transition_near`), and nothing else. Freeze, fusion, combustion, the ledger,
+  the information rows, worldgen, saves: untouched. `boil_adjust_k` is pure f64 multiply and an
+  integer table read — no host transcendentals; R1 green.
+- **Gate:** native **54/54** (new `a_valley_water_cell_boils_at_the_altitude_adjusted_plateau` —
+  a sealed valley water cell flips to STEAM and lands at 368 K; plus
+  `the_boil_table_matches_the_live_physics_every_band` — 51/51 bands; plus the D35 assertions in
+  `phase_completed`'s unit test at sea level (adjust 0, 373 K) and in-band (adjust 5, 368 K)).
+- **Golden `97b163fd1468c2e6` UNCHANGED** — the golden scenario never crosses the boil line;
+  ledger `aef8f7a454ea648f` unchanged (949,003 faces, 819 OPEN); soak `4b20b194beda84b9` unchanged;
+  replay unchanged; closure 94 cases (the boil checks now assert the altitude-adjusted plateau,
+  mirrored as `BOIL_WATER_K` in the tool with an in-tool ISA/Clapeyron cross-check, within 1 K,
+  on every run); asks green; policy R1–R7 green. wasm 305.5 KB. **No hashes moved.**
+- Web text follows the world: the water tooltip says "boils at 368 K up here"; the laws blurb
+  explains the valley's boiling point; ENGINE/GENESIS/REFERENCE record the altitude-adjusted line.
+- **Honest meter:** the reading is consumed for boiling; it is not a license to pretend the valley
+  is a weather model. Frost/dew remains its own open law (pressure-independent here), measured
+  (not `Assumed`) material data is still open, per-fuel combustion enthalpy still waits on a
+  declared voxel mass, and the Information rungs above memory (registers, branching, automation)
+  are still open. This is the seventh honest rung of Phase 2.

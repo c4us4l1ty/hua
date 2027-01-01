@@ -23,8 +23,47 @@
 //! Scope, stated plainly: constant per-phase heat capacities, pure-substance
 //! transition temperatures, no pressure dependence of the melting point, and
 //! no new material modelling in Hua's rows until the measurements exist.
+//! Vaporisation lines are pressure-dependent vs altitude through the
+//! committed per-100 m band table (`BOIL_WATER_K`); the fusion line is not
+//! (see above).
 
 use crate::physics::STEFAN_BOLTZMANN;
+
+// ---------------------------------------------------------------------------
+// Vaporisation line vs altitude (the scene sits ~1.4 km up).
+//
+// The kernel cannot call physics.rs from STATE (kernel policy R1: no host
+// transcendentals, no read-only model imports), so the integrated
+// Clausius–Clapeyron reading of water's boiling line — the same law as
+// `physics::boiling_point_k` fed `physics::standard_atmosphere` — is
+// committed here as a per-100 m band of floor-kelvin values, 0–5 000 m
+// absolute altitude. A native test re-derives every entry from the live
+// physics functions, so the table cannot drift silently. The declared
+// assumption: every vaporisation line in this world rides the water
+// Clausius–Clapeyron slope until per-material measurements exist. The fusion
+// line (ice↔water, lava→stone) is pressure-independent to ~7e-3 K/MPa and
+// stays un-shifted.
+// ---------------------------------------------------------------------------
+
+/// Floor of the Clapeyron boiling line, K, for absolute altitude in 100 m
+/// bands from 0 to 5 000 m. Entry 0 is the exact 373 K sea-level convention;
+/// entry 14 (the scene's valley floor band) is 368 K.
+pub const BOIL_WATER_K: [i16; 51] = [
+    373, 372, 372, 372, 371, 371, 371, 370, 370, 370, 369, 369, 369, 368, 368, 368, 367, 367,
+    367, 366, 366, 366, 365, 365, 365, 364, 364, 363, 363, 363, 362, 362, 362, 361, 361, 361,
+    360, 360, 360, 359, 359, 359, 358, 358, 358, 357, 357, 357, 356, 356, 356,
+];
+
+const SEA_LEVEL_BOIL_K: i16 = 373;
+
+/// How far below sea level the vaporisation line sits at voxel `y` in this
+/// world, in whole kelvin. Non-negative; zero at sea level; committed-table
+/// read, no float math beyond one multiply and a truncation (both exact).
+pub fn boil_adjust_k(y: i32) -> i16 {
+    let alt = crate::world::SCENE_ALTITUDE_M + (y as f64) * crate::world::METRES_PER_VOXEL;
+    let band = (alt.clamp(0.0, 5000.0) * 0.01) as usize;
+    SEA_LEVEL_BOIL_K - BOIL_WATER_K[band.min(50)]
+}
 
 /// Why a material description or a source was refused. A refusal with a name,
 /// like everywhere in the kernel: the caller decides what it means; the module
@@ -533,5 +572,32 @@ mod tests {
         assert!(s.exhausted());
         assert_eq!(s.release_j(1.0, 1e12), 0.0);
         assert!(FiniteSource::new(-1.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn the_boil_table_matches_the_live_physics_every_band() {
+        // The kernel cannot call physics.rs from STATE (R1), so the
+        // Clapeyron/ISA reading is committed as BOIL_WATER_K. This test is
+        // the drift guard: every entry re-derives from the live functions.
+        for (band, &entry) in BOIL_WATER_K.iter().enumerate() {
+            let alt = band as f64 * 100.0;
+            let air = crate::physics::standard_atmosphere(alt)
+                .unwrap_or_else(|| panic!("ISA refused {alt} m"));
+            let kelvin = crate::physics::boiling_point_k(air.pressure.value())
+                .expect("boiling reading must be declared at this pressure")
+                .floor();
+            assert_eq!(
+                entry as f64,
+                kelvin,
+                "band {alt} m: table {entry}, Clapeyron {kelvin}"
+            );
+        }
+        // Sea level is the anchor (the convention this table extends).
+        assert_eq!(BOIL_WATER_K[0], 373);
+        // The scene's valley bands and everything else above 5 km refuse
+        // (the caller clamps).
+        assert_eq!(boil_adjust_k(80), 5, "the playable band is 1 400-1 495 m");
+        assert_eq!(boil_adjust_k(0), 5, "the valley floor sits at band 14");
+        assert_eq!(boil_adjust_k(10_000), 17, "alt clamped to the declared 5 km table top");
     }
 }

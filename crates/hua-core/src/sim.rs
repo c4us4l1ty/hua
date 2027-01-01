@@ -94,9 +94,11 @@ pub struct Event {
 /// What matter turns into when its plateau bill is paid, and why. Read
 /// entirely from the row (DECISIONS D19): `melt`/`boil` are the intake
 /// transitions, `freeze` the release one. Hysteresis lives in the rows:
-/// water boils at 373 K but steam only condenses at 368 K; stone melts at
-/// 1500 K but lava only sets at 1150 K. A threshold of 0, or a target of 0,
-/// means "never".
+/// stone melts at 1500 K but lava only sets at 1150 K; water's vaporisation
+/// line rides the declared altitude adjustment (`thermo::boil_adjust_k`,
+/// 368 K in this valley) while its condense pin stays at the steam row's
+/// 368 K — the same saturation line (DECISIONS D35). A threshold of 0, or a
+/// target of 0, means "never".
 ///
 /// A KIND_GAS row can never flip on warm-up through a `boil` row — a gas does
 /// not vaporise — so both this flip and `deposit_latent`'s vaporisation fold
@@ -108,8 +110,11 @@ pub struct Event {
 /// after the invested enthalpy has reached the row's latent heat per kilogram
 /// times the voxel's mass — no arrival with extra sensible heat skips the
 /// plateau, and no transition ever pays or receives for free.
-fn phase_completed(id: u16, t: i16, latent_j: f64) -> Option<(u16, u8, i16)> {
+fn phase_completed(id: u16, t: i16, latent_j: f64, boil_adjust: i16) -> Option<(u16, u8, i16)> {
     let m = mat(id);
+    // The vaporisation line shifts with absolute altitude (DECISIONS D35);
+    // the fusion line does not.
+    let boil = m.boil - boil_adjust;
     let mass_kg = m.physical.density_kg_m3.value() * HEAT_BLOCK_M * HEAT_BLOCK_M * HEAT_BLOCK_M;
     let unlimited = !mass_kg.is_finite() || mass_kg <= 0.0;
     let paid = |l_j_kg: f64| {
@@ -124,11 +129,11 @@ fn phase_completed(id: u16, t: i16, latent_j: f64) -> Option<(u16, u8, i16)> {
     if m.kind != KIND_GAS
         && m.boil > 0
         && m.boil_to != 0
-        && t >= m.boil
+        && t >= boil
         && latent_j > 0.0
         && paid(m.physical.latent_vaporisation_j_kg.value())
     {
-        return Some((m.boil_to, cause::HEAT, m.boil));
+        return Some((m.boil_to, cause::HEAT, boil));
     }
     if m.melt > 0 && m.melt_to != 0 && t >= m.melt && latent_j > 0.0 && paid(m.physical.latent_fusion_j_kg.value()) {
         return Some((m.melt_to, cause::HEAT, m.melt));
@@ -148,9 +153,9 @@ fn phase_completed(id: u16, t: i16, latent_j: f64) -> Option<(u16, u8, i16)> {
 
 /// Whether a cell of this matter at this temperature is anywhere near a
 /// declared transition, so the worklist should keep it warm.
-fn transition_near(id: u16, t: i16) -> bool {
+fn transition_near(id: u16, t: i16, boil_adjust: i16) -> bool {
     let m = mat(id);
-    (m.melt > 0 && t >= m.melt) || (m.boil > 0 && t >= m.boil) || (m.freeze > 0 && t <= m.freeze)
+    (m.melt > 0 && t >= m.melt) || (m.boil > 0 && t >= m.boil - boil_adjust) || (m.freeze > 0 && t <= m.freeze)
 }
 
 impl World {
@@ -401,7 +406,7 @@ impl World {
             }
         }
         if row.kind != KIND_GAS && row.boil > 0 && row.boil_to != 0 {
-            let thr = row.boil as f64;
+            let thr = (row.boil - crate::thermo::boil_adjust_k(y)) as f64;
             if exact > thr {
                 deposit += (exact - thr) * a.capacity;
                 exact = thr;
@@ -1105,7 +1110,7 @@ impl World {
             } else {
                 // Warmth needs looking at only where it could change something.
                 let id = self.get_block(x, y, z);
-                if transition_near(id, t) || (MATS[id as usize].flammable > 0 && t >= IGNITION_K) {
+                if transition_near(id, t, crate::thermo::boil_adjust_k(y)) || (MATS[id as usize].flammable > 0 && t >= IGNITION_K) {
                     self.enqueue(x, y, z);
                 }
             }
@@ -1132,7 +1137,8 @@ impl World {
         }
         let t = self.get_temp(x, y, z);
         let lat = self.latent_at(x, y, z);
-        if let Some((to, why, threshold)) = phase_completed(id, t, lat) {
+        let boil_adjust = crate::thermo::boil_adjust_k(y);
+        if let Some((to, why, threshold)) = phase_completed(id, t, lat, boil_adjust) {
             self.transform(x, y, z, to, why);
             // set_block restores nature's shape and takes the accumulated
             // bill with it; the cell lands at the threshold, never at the
@@ -1241,20 +1247,25 @@ mod tests {
         let vapor_water = 1000.0 * 2.257e6;
         let fusion_lava = 2600.0 * 4.2e5;
         let vapor_steam = 0.6 * 2.257e6;
-        assert!(phase_completed(WATER, 373, vapor_water - 1.0).is_none());
-        assert_eq!(phase_completed(WATER, 373, vapor_water).map(|(to, _, _)| to), Some(STEAM));
-        assert_eq!(phase_completed(ICE, 274, 917.0 * 3.34e5).map(|(to, _, _)| to), Some(WATER));
-        assert!(phase_completed(ICE, 274, 917.0 * 3.34e5 - 1.0).is_none());
+        assert!(phase_completed(WATER, 373, vapor_water - 1.0, 0).is_none());
+        assert_eq!(phase_completed(WATER, 373, vapor_water, 0).map(|(to, _, _)| to), Some(STEAM));
+        // In the valley (1 480 m band, DECISIONS D35) the vaporisation line
+        // sits 5 K lower: 368 K, exactly where the steam condense pin rests.
+        assert!(phase_completed(WATER, 367, vapor_water, 5).is_none());
+        assert_eq!(phase_completed(WATER, 368, vapor_water, 5).map(|(to, _, t)| (to, t)), Some((STEAM, 368)));
+        assert!(phase_completed(WATER, 373, -vapor_water, 0).is_none());
+        assert_eq!(phase_completed(ICE, 274, 917.0 * 3.34e5, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(ICE, 274, 917.0 * 3.34e5 - 1.0, 0).is_none());
         // Heat-out transitions: a negative bill is the mirror image.
-        assert_eq!(phase_completed(WATER, 270, -fusion_water).map(|(to, _, _)| to), Some(ICE));
-        assert!(phase_completed(WATER, 270, -fusion_water + 1.0).is_none());
-        assert_eq!(phase_completed(LAVA, 1150, -fusion_lava).map(|(to, _, _)| to), Some(STONE));
-        assert!(phase_completed(LAVA, 1150, -fusion_lava + 1.0).is_none());
-        assert_eq!(phase_completed(STEAM, 368, -vapor_steam).map(|(to, _, _)| to), Some(WATER));
-        assert!(phase_completed(STEAM, 368, -vapor_steam + 1.0).is_none());
+        assert_eq!(phase_completed(WATER, 270, -fusion_water, 0).map(|(to, _, _)| to), Some(ICE));
+        assert!(phase_completed(WATER, 270, -fusion_water + 1.0, 0).is_none());
+        assert_eq!(phase_completed(LAVA, 1150, -fusion_lava, 0).map(|(to, _, _)| to), Some(STONE));
+        assert!(phase_completed(LAVA, 1150, -fusion_lava + 1.0, 0).is_none());
+        assert_eq!(phase_completed(STEAM, 368, -vapor_steam, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(STEAM, 368, -vapor_steam + 1.0, 0).is_none());
         // A transition never fires the wrong way round or off-plateau.
-        assert!(phase_completed(WATER, 374, -vapor_water).is_none());
-        assert!(phase_completed(WATER, 373, 0.0).is_none());
+        assert!(phase_completed(WATER, 374, -vapor_water, 0).is_none());
+        assert!(phase_completed(WATER, 373, 0.0, 0).is_none());
     }
 
     #[test]
@@ -1283,9 +1294,40 @@ mod tests {
         w.enqueue(0, SKY, 0);
         w.step();
         assert_eq!(w.get_block(0, SKY, 0), WATER);
-        assert_eq!(w.get_temp(0, SKY, 0), 373);
+        // The valley sits at 1 480 m: the vaporisation line is 5 K lower.
+        assert_eq!(w.get_temp(0, SKY, 0), 368);
         // The whole overshoot landed in the bill, so the plateau holds on.
         assert!(w.latent_at(0, SKY, 0) > 3.0e8);
+    }
+
+    #[test]
+    fn a_valley_water_cell_boils_at_the_altitude_adjusted_plateau() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in [-1, 1] {
+            w.set_block(dx, SKY, 0, STONE);
+        }
+        for dz in [-1, 1] {
+            w.set_block(0, SKY, dz, STONE);
+        }
+        w.set_block(0, SKY - 1, 0, STONE);
+        w.set_block(0, SKY + 1, 0, STONE);
+        w.set_block(0, SKY, 0, WATER);
+        // 1000 K once: the overshoot past 368 K pays the vaporisation bill
+        // in the first pass; the queued pass then lands the flip at the
+        // valley plateau, 368 K (DECISIONS D35).
+        w.set_temp(0, SKY, 0, 1000);
+        w.enqueue(0, SKY, 0);
+        w.step();
+        w.step();
+        assert_eq!(w.get_block(0, SKY, 0), STEAM);
+        assert_eq!(w.get_temp(0, SKY, 0), 368);
     }
 
     #[test]

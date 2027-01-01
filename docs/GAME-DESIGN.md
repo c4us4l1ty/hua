@@ -101,7 +101,7 @@ is authoritative.
 
 ## 8. Phase 2 opening (current state, 2027-01-01)
 
-The slice ladder is complete at ~1% of the vision; the climb after it has started. Six Phase-2
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Seven Phase-2
 increments exist today:
 
 1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
@@ -122,10 +122,13 @@ increments exist today:
    Registers, branching composition and automation are open rungs.
 6. The surface-environment readings exist (D34): local gravity by place and altitude (Somigliana
    normal gravity plus free-air), water's boiling point at the ISA pressure, the Magnus humidity
-   ceiling and dew point at the ISA temperature, all exposed tool-side against altitude. No Hua
-   law consumes them yet, so nothing is wired in to decoration; the first law that earns one
-   (frost/fog decisions reading a dew point, boiling at elevation) flips it on with a declared
-   provenance.
+   ceiling and dew point at the ISA temperature, all exposed tool-side against altitude.
+7. The first reading has earned its law (D35): the scene declares its absolute altitude (the
+   valley bowl at 1 400 m, 1 voxel = 1 m — the same declared location/date calibration as the
+   sun), and water's vaporisation line now rides the water Clausius–Clapeyron slope against the
+   ISA pressure at the cell's altitude. In this valley water boils at 368 K — exactly where the
+   steam condense pin already sat, so in the valley both branches read the one saturation line.
+   The fusion line is pressure-independent and un-shifted. Frost/dew still awaits its law.
 
 The Book still asks for the six natural transformations it always asked; the control rows are
 starter matter so they are discoverable objects rather than hidden quest rewards. The progression

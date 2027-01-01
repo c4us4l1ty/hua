@@ -13,6 +13,19 @@ pub const WCY: i32 = 6; // chunk layers vertically
 pub const WCX: i32 = 16; // chunk columns in x
 pub const WCZ: i32 = 16; // chunk columns in z
 pub const WORLD_H: i32 = WCY * CHUNK; // 96
+/// Metres per voxel, declared: 1. A voxel is a metre — consistent with the
+/// declared 1.25 m playable jump (gravity-derived) and the ~2 m player.
+pub const METRES_PER_VOXEL: f64 = 1.0;
+/// The scene's absolute altitude, metres above the ellipsoid, declared:
+/// 1400 — the Kathmandu-valley floor. The scene is already a declared
+/// calibration, not a measured place (27.7 N latitude, day 80, hazy low-sun
+/// valley with a snow range — see sky.rs and ART-DIRECTION): at 27.7 N the
+/// valley bowl sits ~1.4 km up, every surrounding ridge higher. Altitude in
+/// the world (1 m per voxel) moves absolute altitude within one 100 m band
+/// from the floor to the crest, so the integer saturation temperature is
+/// 368 K here, not 373 K. Declared, not measured; the ISA + Clapeyron
+/// reading is tool-side honesty in physics.rs.
+pub const SCENE_ALTITUDE_M: f64 = 1400.0;
 pub const SEA: i32 = 34;
 pub const AMBIENT_K: i16 = 293;
 pub const SIM_RADIUS: i32 = 2; // chunks around the player that simulate

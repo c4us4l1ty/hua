@@ -28,7 +28,7 @@ export const MATTER: Matter[] = [
   m('土', 'soil', 0x664a30, 'earth', 'plants take root in it'),
   m('草', 'turf', 0x496a26, 'wood', 'living skin of the land'),
   m('沙', 'sand', 0xbba576, 'earth', 'falls when nothing holds it'),
-  m('水', 'water', 0x1f3c50, 'water', 'flows and falls; boils at 373 K'),
+  m('水', 'water', 0x1f3c50, 'water', 'flows and falls; boils at 368 K up here'),
   m('木', 'wood', 0x4d3a2a, 'wood', 'burns'),
   m('叶', 'leaves', 0x2b441e, 'wood', 'burns'),
   m('炭', 'coal seam', 0x7b7773, 'fire', 'stone veined with black'),

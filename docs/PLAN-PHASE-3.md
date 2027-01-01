@@ -38,7 +38,7 @@ test is decoration. So progress is measured against three things that can be che
 | **P3.2 Directed faces** | A facing for inverters, so a driver does not read its own output. Set by the hand. Wires stay undirected. | Causality, compositionality | A three-inverter chain computes NOT³ across a wire with no self-oscillation, over the full truth table. Existing latch/counter/gate tests unchanged. | **Done (increment 16, D44)** |
 | **P3.3 Read-out** | A world cell that shows a register's value so a player can read a circuit without the panel. | Extensibility (players make instruments) | A player-built counter's value is readable from a display cell; the readout matches the register at every state of a full cycle. | **Done (increment 17, D45)** |
 | **P3.4 Four-bit register** | Wider memory: four bits in `data`, counting, holding, and reading out. Load is a later rung. | Compositionality | Sixteen edges step 1..15 and wrap; the value holds through 100 quiet ticks; the top bit drives a lamp. **Load** (a value supplied from outside) is deferred until a rung supplies a value source. | **Done for count and hold (increment 18, D46); load deferred** |
-| **P3.5 Geometry of the sim** | Measured frame budget: reduce mesh triangles for the baseline (greedy or merged faces for flat, unsmoothed matter only; surface-net natural matter kept). | Potato-first (law 6) | `perf-smoke` triangle count for the standard 150-chunk scene drops by a recorded margin with visible surfaces unchanged (per-face count and normals compared). Golden unchanged (mesh is not STATE). | Planned (high visual risk: needs a browser check) |
+| **P3.5 Mesh cost (re-scoped, D48)** | Measured first: 91.8% of the spawn scene's triangles are natural surface, 8.1% foliage, 0% crafted. Greedy merging of crafted faces is refuted as the lever. Next: measure frame time on the baseline device, then choose between a coarser near-LOD and fewer surface quads. | Potato-first (law 6) | A device frame-time measurement on the baseline, recorded in `PERFORMANCE.md`; the chosen lever is then gated by `perf-smoke` triangle counts. | **Re-scoped: needs a device** |
 | **P3.6 Plant integration** | The four open items in [`ENGINE.md`](ENGINE.md) §7 (sourced values where they exist, `Unknown` where they do not). | Realism with provenance | Each row's provenance code is checked by `physics-smoke`; no new `Assumed` value without a basis string. | Planned |
 | **P3.7 Definition language (v0)** | A constrained, data-only way to declare a new row (name, kind from the existing list, constants). Not code; no engine access. | Extensibility (the vision's law 4) | A row declared in a data file loads, passes the material-table tests, and behaves like a built-in row of the same kind. Refuses unknown kinds. | Planned (largest; needs P3.2 first) |
 
@@ -74,5 +74,10 @@ primitives are stable, so a declared row is not a moving target.
 - P3.4 four-bit register (D46) — done for count and hold; load deferred.
 - Composition (D47) — a clock built from inverters counts into a register a display reads; this
   exposed the in-place timing limit, which is fixed by synchronous evaluation.
-- Next: P3.4 load; then P3.5 mesh performance (needs a browser check) and P3.7 definition language.
+- Next: choose the P3.4 load design (D50, a decision for the owner), and measure P3.5 on a device.
+- Persistence of a running machine (D49): a mid-count machine resumes in a reloaded world and
+  agrees with the original tick for tick. Gate met.
+- P3.5 refuted as planned (D48): crafted matter is 0% of the spawn scene's triangles. Re-scoped to
+  a device measurement.
+- P3.4 load blocked by the six-face cell budget (D50); the choice is a design decision, not a hack.
 

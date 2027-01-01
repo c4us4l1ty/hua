@@ -2683,4 +2683,57 @@ mod tests {
         // It counts once per clock period (16 ticks), so 480 ticks is about 30 counts.
         assert!(values.len() >= 28 && values.len() <= 32, "about one count per 16 ticks, got {}", values.len());
     }
+
+    /// The clock machine of D47 in the directed room at SKY: ring, buffer,
+    /// register, display. Returns nothing; the world holds it.
+    fn clock_machine(w: &mut World) {
+        const SKY: i32 = 80;
+        w.set_block(0, SKY, 0, NOT);
+        for (x, z) in [(1, 0), (1, 1), (0, 1)] {
+            w.set_block(x, SKY, z, SIGNAL);
+        }
+        w.set_block(2, SKY, 0, NOT);
+        w.set_data(2, SKY, 0, not_data(false, [1, 0, 0]));
+        w.set_block(3, SKY, 0, NOT);
+        w.set_data(3, SKY, 0, not_data(false, [1, 0, 0]));
+        w.set_block(4, SKY, 0, REGISTER);
+        w.set_block(5, SKY, 0, DISPLAY);
+        for x in 0..=5 {
+            w.enqueue(x, SKY, 0);
+        }
+        w.enqueue(0, SKY, 1);
+        w.enqueue(1, SKY, 1);
+    }
+
+    #[test]
+    fn a_machine_survives_save_and_reload_and_keeps_counting() {
+        // Persistence on a running machine: save mid-count, reload into a
+        // fresh world from the same seed, run both on, and the two worlds
+        // must agree tick for tick. The machine must not stop on reload.
+        const SKY: i32 = 80;
+        let mut a = directed_room(9994);
+        clock_machine(&mut a);
+        for _ in 0..100 {
+            a.step();
+        }
+        let bytes = a.save();
+        let mut b = World::new(9994);
+        assert!(b.load(&bytes), "the save must load");
+        let before = a.get_data(4, SKY, 0) & 15;
+        let mut changed = 0;
+        let mut last = before;
+        for _ in 0..200 {
+            a.step();
+            b.step();
+            let va = a.get_data(4, SKY, 0) & 15;
+            let vb = b.get_data(4, SKY, 0) & 15;
+            assert_eq!(va, vb, "the reloaded machine must agree with the original");
+            assert_eq!(a.get_data(5, SKY, 0) & 15, b.get_data(5, SKY, 0) & 15, "and its display");
+            if va != last {
+                changed += 1;
+                last = va;
+            }
+        }
+        assert!(changed >= 8, "the reloaded machine must keep counting, got {changed} changes");
+    }
 }

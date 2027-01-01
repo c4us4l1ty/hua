@@ -6,7 +6,7 @@
 use crate::physics::Quantity;
 
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
-pub const BLOCK_COUNT: usize = 30;
+pub const BLOCK_COUNT: usize = 31;
 
 // ---------------------------------------------------------------- block ids
 pub const AIR: u16 = 0;
@@ -39,6 +39,7 @@ pub const SNOW: u16 = 26;
 pub const SIGNAL: u16 = 27;
 pub const LAMP: u16 = 28;
 pub const GATE: u16 = 29;
+pub const LATCH: u16 = 30;
 
 /// Simulation dispatch class (`Mat::kind`): which processor a cell runs.
 /// The laws dispatch on this row data, never on the block id (DECISIONS D19).
@@ -49,6 +50,9 @@ pub const KIND_FIRE: u8 = 3;
 pub const KIND_SIGNAL: u8 = 4;
 pub const KIND_LAMP: u8 = 5;
 pub const KIND_GATE: u8 = 6;
+/// A pulse memory cell: a rising edge at its inputs flips its remembered
+/// bit; the bit is held until the next rising edge flips it back.
+pub const KIND_LATCH: u8 = 7;
 
 /// SI bulk properties and their provenance. These are data, not permission to
 /// call an assumed bulk approximation a measurement. The legacy heat fields
@@ -396,6 +400,11 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
     // gate — an information threshold; `data` 1 when two pulses meet it.
     m(true, false, false, false, KIND_GATE, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-gate-approximation")),
+    // latch — a one-bit memory; a rising edge flips it, it holds until the
+    // next edge. `data` bit 0 is the remembered state, bit 1 the previous
+    // input-high reading (edge memory, not exposed to the game).
+    m(true, false, false, false, KIND_LATCH, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-latch-approximation")),
 ];
 
 #[inline]
@@ -413,6 +422,7 @@ pub fn row_glow(id: u16, data: u8) -> u8 {
         KIND_SIGNAL => u8::from(data != 0) * 4,
         KIND_GATE => u8::from(data != 0) * 7,
         KIND_LAMP => u8::from(data != 0) * 13,
+        KIND_LATCH => u8::from(data & 1 != 0) * 7,
         _ => m.emissive,
     }
 }
@@ -553,7 +563,7 @@ mod tests {
 
     #[test]
     fn information_rows_are_data_transducers_not_static_glow() {
-        for id in [SIGNAL, LAMP, GATE] {
+        for id in [SIGNAL, LAMP, GATE, LATCH] {
             let row = &MATS[id as usize];
             assert_eq!(row.emissive, 0);
             assert_eq!(row_glow(id, 0), 0);
@@ -562,5 +572,9 @@ mod tests {
         assert!(MATS[SIGNAL as usize].kind == KIND_SIGNAL);
         assert!(MATS[LAMP as usize].kind == KIND_LAMP);
         assert!(MATS[GATE as usize].kind == KIND_GATE);
+        assert!(MATS[LATCH as usize].kind == KIND_LATCH);
+        // The latch remembers in bit 0 only; glow follows the remembered bit.
+        assert_eq!(row_glow(LATCH, 0b010), 0, "edge memory alone does not glow");
+        assert!(row_glow(LATCH, 0b001) > 0, "the remembered bit glows");
     }
 }

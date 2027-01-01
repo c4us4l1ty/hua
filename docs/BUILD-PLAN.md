@@ -568,3 +568,81 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   invents one — and measured (not `Assumed`) material data. Still not ~20% of the multi-year
   version; this is the fifth honest rung of Phase 2 and, like the others, it is a bookkeeping
   boundary made honest rather than a new feature.
+
+### 2027-01-01 (Phase 2 increment 5 — Information gains memory: `闩`)
+
+- **Information's second rung is one bit on purpose.** D27's three control rows make information a
+  thing in the world; they do not remember anything. The smallest honest memory composable from the
+  existing pulse machinery is a flip-flop, and flip-flop latch is what shipped: `Mat::kind`
+  `KIND_LATCH = 7`, row id 30 `闩`, `BLOCK_COUNT` 31. `process_information`'s latch branch reads
+  adjacent pulse sources (heat sources, `脉`, open `门`, another latch — the usual definition),
+  detects a **rising edge** on the combined inputs, and flips the remembered bit; with no edge the
+  bit holds. `data` bit 0 is the remembered state — it feeds `row_glow` (lit when high, exactly
+  like the other info rows) and `pulse_input` as a full-strength 15 source. `data` bit 1 is
+  previous-input-high, edge memory, exposed nowhere. No directed faces, no second pulse phase, no
+  new verb; the pulse law is level-clocked, so an edge that rises and falls between two
+  processings is missed — declared, not hidden.
+- **`闩` is starter matter** alongside `脉`/`门`/`灯` (asks.js STARTER_UNLOCKS + hotbar keys
+  extended; slots 12–15 now answer `[` `]` `\` `;` — `Backquote` was already the debug toggle and
+  stays out of the palette; the key legend follows). Glyph regenerated (`闩`, Ma Shan Zheng ships
+  it); `web/src/glyphs.ts` now carries 55 glyphs. The laws panel teaches the rule in one sentence.
+  Glow flows through the same emitter set as the other info rows; `data` is ordinary state —
+  saved, hashed, replayed, rehashed.
+- **Client fix in passing, recorded not hidden:** the fragment shader's `u_albedo[27]` was smaller
+  than the material table since the information rows landed (rows 28–30 sampled out of bounds);
+  the array is now `MATTER.length` by construction (`uniform vec3 u_albedo[MATTER_COUNT]`), so the
+  two can never drift again.
+- **Native suite grew 45 → 47** (`a_latch_toggles_on_rising_edge_and_holds_between_pulses`,
+  `a_latch_drives_a_signal_chain_and_lamp_like_a_source`; the blocks.rs information-row test grew
+  the latch and its bit-0/bit-1 glow assertions). Golden UNCHANGED at `97b163fd1468c2e6`; ledger
+  digest unchanged `aef8f7a454ea648f` (949,003 faces, 819 OPEN, 0 refusals); closure battery grew
+  93 → **94** cases (the soak's table-derived placement set grew the latch row; the soak hash
+  deliberately re-baselined `83ba397a0957858f` → `4b20b194beda84b9`, 249 witnessed transformations);
+  replay unchanged; asks green; policy R1–R7 green; wasm 303.8 KB. Zero dependencies; no helicity
+  dependency.
+- **Honest meter:** memory exists; registers, branching composition and automation are the open
+  rungs. A level-clocked cell misses an edge shorter than one processing interval — that is the
+  declared limit of this rung, not a bug to patch silently.
+
+### 2027-01-01 (Phase 2 increment 6 — surface-environment readings, tool-side first)
+
+- **HUA-INTEGRATION §4 (`helicity_astro::surface_env`) is ported as read-only readings, not wired
+  into any law.** No Hua feature consumes them yet, so nothing was wired in to decoration — the
+  port is the physics layer plus tool-facing ABI, exactly where D24 put the first read-only
+  increment. Ported: Somigliana normal gravity on WGS 84 plus the free-air correction
+  (`surface_gravity_ms2`, accuracy ≈ 5e-5 m/s²; 9.80665 is the 45° sea-level value, not a
+  convention), water's boiling line from integrated Clausius–Clapeyron anchored at the exact
+  373.15 K / 101 325 Pa definition (`boiling_point_k`, 10–200 kPa declared), the Magnus humidity
+  ceiling over liquid water (`humidity_saturation_pressure_pa`, −20…+50 °C) with
+  `relative_humidity` and `dew_point_k` (supersaturation reads > 1, never clamped), and the exact
+  Clapeyron statement for ice under pressure (`ice_melting_k`; ice melts *colder*, and it refuses
+  below 0.1 MPa rather than extrapolate). `saturation_vapour_pressure_pa` comes along as the
+  integrated-Clapeyron room-temperature refusal (80–120 °C only) — the complement Magnus does not
+  cover.
+- **The “vs altitude” cluster is one tool-facing call.** `hua_surface_env(latitude_deg,
+  altitude_m, relative_humidity, …)` (stride 6, `hua_surface_env_stride()`): gravity, ISA pressure,
+  ISA temperature, boiling point at that pressure, Magnus saturation pressure at that temperature,
+  dew point at that temperature and RH — one place, one altitude, one humidity fraction, derived
+  against the same ISA the atmosphere reading already serves. Declared over 0–5 000 m: the game's
+  terrain, and the ISA temperature at 5 km (255.65 K) still inside the Magnus range; above that the
+  combined reading refuses rather than mixing ranges. Ice-under-pressure stays a standalone
+  primitive — its declared range starts an order of magnitude above ISA pressures and it answers a
+  compression question, not an atmosphere one.
+- **Refusal discipline throughout:** every reading returns `None` outside its declared range
+  (Somigliana |lat| ≤ 90° and 0–10 km; Clapeyron 10–200 kPa; Magnus 253.15–323.15 K; dew point
+  RH ∈ (0, 1]; ice 0.1–50 MPa) and the ABI returns 0 rather than a number it cannot stand behind.
+  Sun geometry, irradiance and colour deliberately stay at the D25 readings — §4's Meeus/Kasten–Young
+  alternatives are not a drop-in and are not smuggled in as an "upgrade".
+- **Native suite grew 47 → 52** (gravity/Somigliana vs the conventional values, boiling anchor and
+  steam-table slopes, ice Clapeyron slope, Magnus vs steam tables, dew-point psychrometric points,
+  and the combined altitude cluster vs the ISA profile). The physics ABI smoke (`npm run
+  check:physics`) asserts sea level, 3 km and the refusals. Golden UNCHANGED at `97b163fd1468c2e6`;
+  ledger digest unchanged `aef8f7a454ea648f`; soak unchanged `4b20b194beda84b9`; replay unchanged;
+  closure 94; asks green; policy R1–R7 green; wasm 312,392 bytes (305.1 KiB). Zero dependencies;
+  no helicity dependency — ported code with provenance, not a dependency.
+- **Honest meter:** the readings exist; nothing consumes them yet. The first law that earns one
+  flips it on with a declared provenance — frost/fog decisions reading a dew point, or boiling at
+  elevation in a mountain scene. Until then they are tool- and Book-facing honesty, not gameplay.
+  Still open by name: measured (not `Assumed`) material data, per-fuel combustion enthalpy (blocked
+  on a declared voxel mass), `radiated light` and the neighbour `flame` warm (OPEN), lava's
+  `source_k` hold, and the Information rungs above memory (registers, branching, automation).

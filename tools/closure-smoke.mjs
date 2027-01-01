@@ -59,14 +59,14 @@ const F = {
   spread: 20, gravity: 21, plant: 22,
 };
 const STRIDE = ex.hua_material_stride();
-const rowPtr = ex.hua_alloc(30 * STRIDE * 4);
-const rowCount = ex.hua_material_rows(rowPtr, 30 * STRIDE);
-if (rowCount !== 30 || STRIDE !== 24) {
-  console.log(`FAIL  material table export: rows=${rowCount} stride=${STRIDE}, want 30x24`);
+const rowPtr = ex.hua_alloc(31 * STRIDE * 4);
+const rowCount = ex.hua_material_rows(rowPtr, 31 * STRIDE);
+if (rowCount !== 31 || STRIDE !== 24) {
+  console.log(`FAIL  material table export: rows=${rowCount} stride=${STRIDE}, want 31x24`);
   process.exit(1);
 }
-const raw = mem32().subarray(rowPtr / 4, rowPtr / 4 + 30 * STRIDE);
-const ROWS = Array.from({ length: 30 }, (_, i) => {
+const raw = mem32().subarray(rowPtr / 4, rowPtr / 4 + 31 * STRIDE);
+const ROWS = Array.from({ length: 31 }, (_, i) => {
   const r = {};
   for (const [k, off] of Object.entries(F)) r[k] = raw[i * STRIDE + off];
   return r;
@@ -222,7 +222,7 @@ function soak() {
       witnessed++;
       const x = v[i * 6], y = v[i * 6 + 1], z = v[i * 6 + 2];
       const from = v[i * 6 + 3], to = v[i * 6 + 4], cause = v[i * 6 + 5];
-      if (from < 0 || from >= 30 || to < 0 || to >= 30 || cause < 1 || cause > 8 || y < 0 || y >= 96) evBad++;
+      if (from < 0 || from >= 31 || to < 0 || to >= 31 || cause < 1 || cause > 8 || y < 0 || y >= 96) evBad++;
     }
   };
   const scan = () => {
@@ -231,7 +231,7 @@ function soak() {
       for (let z = -16; z <= 16; z++)
         for (let y = 76; y <= 92; y++) {
           const id = ex.hua_get_block(w, x, y, z);
-          if (id >= 30) badId++;
+          if (id >= 31) badId++;
           if (id === 20) bedrock++;
           const t = ex.hua_get_temp(w, x, y, z);
           if (t < minT) minT = t;

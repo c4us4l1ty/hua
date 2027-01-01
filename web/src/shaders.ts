@@ -1,7 +1,11 @@
+import { MATTER } from './matter';
+
 // GLSL. One light, one air: a low warm sun with shadows baked into the meshes,
 // cool light from the sky, and a haze that turns distance blue. Lighting and
 // haze are settled per vertex, so each pixel pays for little more than one
 // texture read.
+
+const MATTER_COUNT = MATTER.length;
 
 const HEAD = `#version 300 es
 precision highp float;
@@ -88,7 +92,7 @@ uniform vec3 u_chunk;
 uniform vec3 u_right;
 uniform vec3 u_up;
 uniform float u_time;
-uniform vec3 u_albedo[27];
+uniform vec3 u_albedo[${MATTER_COUNT}];
 ${AIR}
 out vec3 v_world;
 out mediump vec3 v_normal;

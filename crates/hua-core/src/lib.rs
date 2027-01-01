@@ -273,6 +273,52 @@ pub extern "C" fn hua_standard_atmosphere(
     6
 }
 
+/// Number of f64 values written by `hua_surface_env`.
+#[no_mangle]
+pub extern "C" fn hua_surface_env_stride() -> i32 {
+    6
+}
+
+/// Tool-facing surface-environment reading at a place and altitude.
+/// Inputs: geodetic latitude (degrees), geometric altitude above the ellipsoid
+/// (metre), relative humidity (fraction, 0..1]. Writes gravity (m/s^2), ISA
+/// pressure (Pa), ISA temperature (K), water boiling point (K, at that
+/// pressure), Magnus saturation pressure at the ISA temperature (Pa) and dew
+/// point (K, at that temperature and RH). Declared over 0..=5 000 m; returns
+/// zero outside that or on non-finite input. A reference reading, not local
+/// weather; no Hua law consumes it yet.
+#[no_mangle]
+pub extern "C" fn hua_surface_env(
+    latitude_deg: f64,
+    altitude_m: f64,
+    relative_humidity: f64,
+    out: *mut f64,
+    cap: i32,
+) -> i32 {
+    if out.is_null() || cap < 6 {
+        return 0;
+    }
+    let Some(env) = physics::surface_environment(latitude_deg, altitude_m, relative_humidity)
+    else {
+        return 0;
+    };
+    let values = [
+        env.gravity_ms2,
+        env.pressure_pa,
+        env.temperature_k,
+        env.boiling_point_k,
+        env.humidity_saturation_pressure_pa,
+        env.dew_point_k,
+    ];
+    if values.iter().any(|v| !v.is_finite()) {
+        return 0;
+    }
+    unsafe {
+        slice::from_raw_parts_mut(out, 6).copy_from_slice(&values);
+    }
+    6
+}
+
 /// Number of f64 values written by `hua_solar_state`.
 #[no_mangle]
 pub extern "C" fn hua_solar_stride() -> i32 {

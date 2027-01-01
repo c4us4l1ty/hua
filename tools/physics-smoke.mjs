@@ -72,6 +72,30 @@ assert.equal(night.values[4], 0);
 assert.equal(night.values[5], 0);
 assert.equal(night.values[6], 0);
 
+assert.equal(ex.hua_surface_env_stride(), 6);
+const seaEnv = f64Reading(6 * 8, (pointer) =>
+  ex.hua_surface_env(45.0, 0.0, 1.0, pointer, 6),
+);
+assert.equal(seaEnv.count, 6);
+assert.ok(Math.abs(seaEnv.values[0] - 9.80665) < 1e-3, 'gravity at sea level, 45 deg');
+assert.ok(Math.abs(seaEnv.values[1] - 101325) < 1e-6, 'sea-level pressure');
+assert.ok(Math.abs(seaEnv.values[2] - 288.15) < 1e-9, 'sea-level ISA temperature');
+assert.ok(Math.abs(seaEnv.values[3] - 373.15) < 1e-9, 'boiling anchors at definition');
+assert.ok(Math.abs(seaEnv.values[5] - seaEnv.values[2]) < 1e-9, 'saturated dew point is the air temperature');
+const aloftEnv = f64Reading(6 * 8, (pointer) =>
+  ex.hua_surface_env(45.0, 3000.0, 0.5, pointer, 6),
+);
+assert.equal(aloftEnv.count, 6);
+assert.ok(aloftEnv.values[1] < seaEnv.values[1], 'pressure falls with altitude');
+assert.ok(aloftEnv.values[3] < seaEnv.values[3], 'boiling point falls with altitude');
+assert.ok(aloftEnv.values[0] < seaEnv.values[0], 'gravity falls with altitude');
+assert.ok(aloftEnv.values[5] < seaEnv.values[5], 'dew point falls with altitude at fixed RH');
+const badPointer = ex.hua_alloc(6 * 8);
+assert.equal(ex.hua_surface_env(45.0, -1.0, 0.5, badPointer, 6), 0);
+assert.equal(ex.hua_surface_env(45.0, 5001.0, 0.5, badPointer, 6), 0, 'above the declared range refuses');
+assert.equal(ex.hua_surface_env(45.0, 1000.0, 0.0, badPointer, 6), 0, 'RH 0 is refused, not clamped');
+ex.hua_free(badPointer, 6 * 8);
+
 const diffusivity = ex.hua_thermal_diffusivity(0.6, 1000, 4186);
 assert.ok(Math.abs(diffusivity - 0.6 / (1000 * 4186)) < 1e-18);
 assert.ok(Number.isNaN(ex.hua_thermal_diffusivity(1, 0, 1)));

@@ -101,7 +101,7 @@ is authoritative.
 
 ## 8. Phase 2 opening (current state, 2027-01-01)
 
-The slice ladder is complete at ~1% of the vision; the climb after it has started. Four Phase-2
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Six Phase-2
 increments exist today:
 
 1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
@@ -117,6 +117,15 @@ increments exist today:
 4. Combustion chemical energy is booked closed (D32): every joule a burn pays into heat is a closed
    CHEMICAL→ENERGY transfer, the books net to zero across a full burn, and the leftover losses are
    named declarations, not hidden exceptions.
+5. Information memory has its first cell (D33): `闩`, a rising-edge flip-flop. One pulse flips it,
+   the bit holds between pulses, and it drives honest circuits of the existing pulse machinery.
+   Registers, branching composition and automation are open rungs.
+6. The surface-environment readings exist (D34): local gravity by place and altitude (Somigliana
+   normal gravity plus free-air), water's boiling point at the ISA pressure, the Magnus humidity
+   ceiling and dew point at the ISA temperature, all exposed tool-side against altitude. No Hua
+   law consumes them yet, so nothing is wired in to decoration; the first law that earns one
+   (frost/fog decisions reading a dew point, boiling at elevation) flips it on with a declared
+   provenance.
 
 The Book still asks for the six natural transformations it always asked; the control rows are
 starter matter so they are discoverable objects rather than hidden quest rewards. The progression

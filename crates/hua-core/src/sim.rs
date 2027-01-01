@@ -531,7 +531,7 @@ impl World {
             KIND_LIQUID => self.process_liquid(x, y, z, id),
             KIND_GAS => self.process_steam(x, y, z),
             KIND_FIRE => self.process_fire(x, y, z),
-            KIND_SIGNAL | KIND_LAMP | KIND_GATE => self.process_information(x, y, z),
+            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH => self.process_information(x, y, z),
             _ => {}
         }
 
@@ -573,6 +573,8 @@ impl World {
             data.min(15)
         } else if m.kind == KIND_GATE && data != 0 {
             15
+        } else if m.kind == KIND_LATCH && data & 1 != 0 {
+            15
         } else {
             0
         }
@@ -601,6 +603,34 @@ impl World {
             let current = self.get_data(x, y, z);
             if best != current {
                 self.set_data(x, y, z, best);
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
+        // The latch remembers: a rising edge at its inputs flips its stored
+        // bit; the bit is held until the next rising edge flips it back. The
+        // previous-input bit (bit 1) is what makes the edge detectable and is
+        // edge memory, not state the game can read; the remembered bit is
+        // bit 0, which is what glow and pulse_input read.
+        if kind == KIND_LATCH {
+            let mut inputs = 0u8;
+            for (nx, ny, nz) in neighbors6(x, y, z) {
+                if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                    inputs = inputs.saturating_add(1);
+                }
+            }
+            let high = inputs > 0;
+            let current = self.get_data(x, y, z);
+            let state = current & 1;
+            let prev = (current >> 1) & 1;
+            let toggle = high && prev == 0;
+            let next = (if toggle { state ^ 1 } else { state }) | (u8::from(high) << 1);
+            if next != current {
+                self.set_data(x, y, z, next);
                 self.enqueue(x, y, z);
                 for (nx, ny, nz) in neighbors6(x, y, z) {
                     self.enqueue(nx, ny, nz);
@@ -1530,6 +1560,118 @@ mod tests {
         }
         assert!((1..=8).all(|x| w.get_data(x, SKY + 1, 0) == 0), "the line did not go quiet");
         assert_eq!(w.get_data(9, SKY + 1, 0), 0, "the lamp stayed lit without a source");
+    }
+
+    #[test]
+    fn a_latch_toggles_on_rising_edge_and_holds_between_pulses() {
+        // A one-bit memory: place a flame beside a 闩 and it flips; the flame
+        // dies; the bit holds. A fresh flame flips it back. The clock is the
+        // rising edge, never a timeout.
+        let mut w = World::new(7171);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    w.set_block(dx, SKY + dy, dz, STONE);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, LATCH);
+        w.set_block(1, SKY, 0, FIRE);
+        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        let mut flipped_up = false;
+        for _ in 1..=10 {
+            w.step();
+            if w.get_data(0, SKY, 0) & 1 == 1 {
+                flipped_up = true;
+                break;
+            }
+        }
+        assert!(flipped_up, "a rising edge beside the latch must flip its bit");
+        // Let the flame burn out inside the room; the latch must not forget.
+        let mut spent = false;
+        for _ in 1..=200 {
+            w.step();
+            let cell = w.get_block(1, SKY, 0);
+            if cell != FIRE {
+                spent = true;
+                break;
+            }
+        }
+        assert!(spent, "the flame must burn out inside the window");
+        for _ in 0..40 {
+            w.step();
+        }
+        assert!(w.get_data(0, SKY, 0) & 1 == 1, "the latch forgot once the pulse ended");
+        // A fresh flame is a new rising edge: the bit flips back.
+        w.set_block(1, SKY, 0, FIRE);
+        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        let mut flipped_down = false;
+        for _ in 1..=10 {
+            w.step();
+            if w.get_data(0, SKY, 0) & 1 == 0 {
+                flipped_down = true;
+                break;
+            }
+        }
+        assert!(flipped_down, "the second rising edge must flip the bit back");
+    }
+
+    #[test]
+    fn a_latch_drives_a_signal_chain_and_lamp_like_a_source() {
+        // The remembered bit is a pulse source: a chain of 脉 beside a flipped
+        // 闩 carries 15 from it, thins as usual, and a 灯 at the end answers.
+        let mut w = World::new(8181);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -6..=12 {
+            w.set_block(dx, SKY, 0, STONE);
+        }
+        w.set_block(0, SKY + 1, 0, LATCH);
+        w.set_block(-1, SKY + 1, 0, FIRE); // flips the latch once
+        w.set_temp(-1, SKY + 1, 0, mat(FIRE).spawn_k);
+        w.enqueue(-1, SKY + 1, 0);
+        w.enqueue(0, SKY + 1, 0);
+        for x in 1..=4 {
+            w.set_block(x, SKY + 1, 0, SIGNAL);
+        }
+        w.set_block(5, SKY + 1, 0, LAMP);
+        for _ in 0..30 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY + 1, 0) & 1, 1, "the latch did not flip");
+        // Remove the flame; nothing feeds the chain now except the latch.
+        w.set_block(-1, SKY + 1, 0, AIR);
+        w.enqueue(-1, SKY + 1, 0);
+        w.enqueue(0, SKY + 1, 0);
+        let mut lit = 0u8;
+        for _ in 0..30 {
+            w.step();
+            if w.get_data(5, SKY + 1, 0) == 1 {
+                lit += 1;
+                break;
+            }
+        }
+        assert_eq!(lit, 1, "the lamp did not answer the latch");
+        assert!(
+            w.get_data(1, SKY + 1, 0) > 0,
+            "the chain beside a flipped latch must carry its pulse"
+        );
     }
 
     #[test]

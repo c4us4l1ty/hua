@@ -11,7 +11,7 @@ import opentype from 'opentype.js';
 
 const CHARS = [...new Set(
   // matter (by block id)        causes          verbs and title
-  '虚石土草沙水木叶炭铁金板磊砖璃冰熔火汽砾磐茅种芽苗灰雪脉灯门' + '热寒合燃尽灭长散' + '化生书法入跃飞存响气神形谭峭消观',
+  '虚石土草沙水木叶炭铁金板磊砖璃冰熔火汽砾磐茅种芽苗灰雪脉灯门闩' + '热寒合燃尽灭长散' + '化生书法入跃飞存响气神形谭峭消观',
 )];
 
 const dir = fileURLToPath(new URL('../node_modules/@fontsource/ma-shan-zheng/files/', import.meta.url));

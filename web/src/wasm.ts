@@ -15,6 +15,7 @@ interface Exports {
   hua_get_block(w: number, x: number, y: number, z: number): number;
   hua_get_light(w: number, x: number, y: number, z: number): number;
   hua_get_temp(w: number, x: number, y: number, z: number): number;
+  hua_tod(w: number): number;
   hua_state_hash(w: number): bigint;
   hua_tick(w: number, n: number): void;
   hua_take_events(w: number, out: number, max: number): number;
@@ -121,6 +122,12 @@ export class HuaKernel {
 
   getTemp(x: number, y: number, z: number): number {
     return this.ex.hua_get_temp(this.w, x | 0, y | 0, z | 0);
+  }
+
+  /** The world's own time of day (0 midnight .. 1 midnight) — time moves only
+   *  when the kernel ticks, so the sun drawn and the sun felt cannot drift apart. */
+  tod(): number {
+    return this.ex.hua_tod(this.w);
   }
 
   setPlayer(x: number, z: number): void {

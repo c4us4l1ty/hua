@@ -6,6 +6,10 @@
 //! or exact. A caller must not silently promote an `Assumed` or `Unknown` quantity
 //! into a measured reading.
 //!
+//! The conservation account that used to live here moved to `ledger.rs`: it is
+//! bookkeeping the STATE path writes, not a reference model the STATE path must
+//! not reach. See `ci/kernel-policy.sh` (STATE now lists `ledger.rs`).
+//!
 //! The distinction is the important part: an exact SI definition, a published
 //! measurement, a derivation, a declared game calibration, and an unknown value
 //! are different kinds of claim. Source metadata travels with measured values.
@@ -692,6 +696,189 @@ pub fn standard_atmosphere(geometric_altitude_m: f64) -> Option<AtmosphericState
 }
 
 // ---------------------------------------------------------------------------
+// Earth's surface environment (HUA-INTEGRATION §4 / helicity surface_env).
+//
+// Readings, not behaviour: no Hua law consumes these yet — nothing is wired in
+// for decoration. The closed forms match the odderon kernel's declared ranges
+// and refusal discipline. Latents are the IAPWS reference values at the normal
+// transition points; the declared ranges keep the constant-latent integration
+// error small, and outside them the readings refuse rather than extrapolate.
+// ---------------------------------------------------------------------------
+
+/// Somigliana formula constants (WGS 84), m/s^2 and dimensionless.
+const GRAVITY_GAMMA_E_MS2: f64 = 9.780_325_335_9;
+const GRAVITY_K: f64 = 0.001_931_852_652_41;
+const GRAVITY_E2: f64 = 0.006_694_379_990_14;
+/// Free-air gravity gradient, m/s^2 per metre (3.086 mGal/m).
+const FREE_AIR_GRADIENT_MS2_PER_M: f64 = 3.086e-6;
+/// Altitude above which the free-air gradient itself changes character; the
+/// reading refuses rather than extrapolating (the game world is ~2 km).
+pub const SURFACE_ALTITUDE_MAX_M: f64 = 10_000.0;
+
+/// Somigliana (1982) normal gravity on the WGS 84 ellipsoid at geodetic
+/// `latitude_deg`, plus the free-air correction for `height_m`. Accuracy
+/// ≈ 5e-5 m/s^2 against closed-form geodesy; this is the *normal* gravity of
+/// the ellipsoid plus height, not a local anomaly measurement. 9.80665 — the
+/// conventional [`STANDARD_GRAVITY`] — is this at 45° latitude, sea level.
+/// Refuses outside |lat| ≤ 90° and 0..=10 000 m, and on non-finite input.
+pub fn surface_gravity_ms2(latitude_deg: f64, height_m: f64) -> Option<f64> {
+    if !latitude_deg.is_finite()
+        || !height_m.is_finite()
+        || latitude_deg.abs() > 90.0
+        || !(0.0..=SURFACE_ALTITUDE_MAX_M).contains(&height_m)
+    {
+        return None;
+    }
+    let sin_lat = latitude_deg.to_radians().sin();
+    let sin2 = sin_lat * sin_lat;
+    let g = GRAVITY_GAMMA_E_MS2 * (1.0 + GRAVITY_K * sin2) / (1.0 - GRAVITY_E2 * sin2).sqrt();
+    Some(g - FREE_AIR_GRADIENT_MS2_PER_M * height_m)
+}
+
+const T_BOIL_REF_K: f64 = 373.15;
+const P_REF_PA: f64 = 101_325.0;
+/// Specific latent heat of vaporisation at 100 °C, J/kg (IAPWS reference).
+const L_VAP_J_KG: f64 = 2_257_000.0;
+/// Specific gas constant of water vapour, J/(kg·K): R / M(H₂O).
+const R_VAPOUR_J_KG_K: f64 = 461.5;
+/// Latent heat of fusion of ice at 0 °C, J/kg (IAPWS reference).
+const L_FUSION_J_KG: f64 = 333_500.0;
+const RHO_WATER_KG_M3: f64 = 999.84;
+const RHO_ICE_KG_M3: f64 = 916.7;
+
+/// Boiling temperature of water at `pressure_pa`, kelvin, from the integrated
+/// Clausius–Clapeyron relation with constant latent heat, anchored at the
+/// definition of the normal boiling point (373.15 K at 101 325 Pa — exact).
+/// Declared range 10–200 kPa (≈ 45–120 °C), where it tracks the steam tables
+/// to ≲ 0.5 K; outside it the latent heat's own temperature dependence is no
+/// longer a detail, so the reading refuses.
+pub fn boiling_point_k(pressure_pa: f64) -> Option<f64> {
+    if !pressure_pa.is_finite() || !(10_000.0..=200_000.0).contains(&pressure_pa) {
+        return None;
+    }
+    let ln_p = (pressure_pa / P_REF_PA).ln();
+    let inv_t = 1.0 / T_BOIL_REF_K - (R_VAPOUR_J_KG_K / L_VAP_J_KG) * ln_p;
+    if inv_t <= 0.0 {
+        return None;
+    }
+    Some(1.0 / inv_t)
+}
+
+/// Saturated vapour pressure at `temperature_k`, kelvin, inverting
+/// [`boiling_point_k`]. Declared range 353.15–393.15 K (80–120 °C); outside
+/// that the constant-L integration is not a humidity ceiling (use
+/// [`humidity_saturation_pressure_pa`] for room temperature).
+pub fn saturation_vapour_pressure_pa(temperature_k: f64) -> Option<f64> {
+    if !temperature_k.is_finite() || !(353.15..=393.15).contains(&temperature_k) {
+        return None;
+    }
+    let ln_p = -(L_VAP_J_KG / R_VAPOUR_J_KG_K) * (1.0 / temperature_k - 1.0 / T_BOIL_REF_K);
+    Some(P_REF_PA * ln_p.exp())
+}
+
+/// Melting temperature of pure ice under pressure, kelvin, from the exact
+/// Clapeyron slope dT/dp = T·Δv/L (Δv = 1/ρ_water − 1/ρ_ice < 0): ice melts
+/// *colder* under pressure. Anchored at 273.15 K at one standard atmosphere.
+/// Declared range 0.1–50 MPa, accurate to ~0.01 K there.
+pub fn ice_melting_k(pressure_pa: f64) -> Option<f64> {
+    if !pressure_pa.is_finite() || !(100_000.0..=50_000_000.0).contains(&pressure_pa) {
+        return None;
+    }
+    let dv = 1.0 / RHO_WATER_KG_M3 - 1.0 / RHO_ICE_KG_M3;
+    let slope = ZERO_CELSIUS_K * dv / L_FUSION_J_KG;
+    Some(ZERO_CELSIUS_K + slope * (pressure_pa - P_REF_PA))
+}
+
+/// Saturated vapour pressure of water at `temperature_k`, kelvin, from the
+/// Magnus formula over liquid water (Alduchov & Eskridge 1996):
+/// `610.94 · exp(17.625·t / (243.04 + t))` Pa, `t` in °C. The room-temperature
+/// humidity ceiling, complementary to [`saturation_vapour_pressure_pa`]:
+/// Magnus −20…+50 °C, Clapeyron 80–120 °C, neither claims the other's range.
+pub fn humidity_saturation_pressure_pa(temperature_k: f64) -> Option<f64> {
+    if !temperature_k.is_finite() || !(253.15..=323.15).contains(&temperature_k) {
+        return None;
+    }
+    let t_c = temperature_k - ZERO_CELSIUS_K;
+    Some(610.94 * (17.625 * t_c / (243.04 + t_c)).exp())
+}
+
+/// Relative humidity at `temperature_k` for `vapour_pressure_pa` of water
+/// vapour, as a fraction. Above 1 is returned as-is: supersaturation is a
+/// physical reading, not an error to clamp.
+pub fn relative_humidity(vapour_pressure_pa: f64, temperature_k: f64) -> Option<f64> {
+    if !vapour_pressure_pa.is_finite() || vapour_pressure_pa < 0.0 {
+        return None;
+    }
+    Some(vapour_pressure_pa / humidity_saturation_pressure_pa(temperature_k)?)
+}
+
+/// Dew point, kelvin, for air at `temperature_k` and `relative_humidity` in
+/// (0, 1], by inverting the Magnus formula (`α = ln RH + a·t/(b+t)`,
+/// `T_d = b·α/(a−α)`). Declared for the Magnus range; at very dry air the
+/// formula extrapolates below −20 °C and says so here rather than silently.
+pub fn dew_point_k(temperature_k: f64, relative_humidity: f64) -> Option<f64> {
+    if !temperature_k.is_finite()
+        || !(253.15..=323.15).contains(&temperature_k)
+        || !relative_humidity.is_finite()
+        || relative_humidity <= 0.0
+        || relative_humidity > 1.0
+    {
+        return None;
+    }
+    let t_c = temperature_k - ZERO_CELSIUS_K;
+    let alpha = relative_humidity.ln() + 17.625 * t_c / (243.04 + t_c);
+    Some(243.04 * alpha / (17.625 - alpha) + ZERO_CELSIUS_K)
+}
+
+/// The tool-facing combined reading at a place and altitude. This is the
+/// "gravity/boiling/dew-point vs altitude" cluster: one call, six readings,
+/// all derived from one place, one geometric altitude and one humidity fraction. Declared over 0..=5 000 m — the game's terrain and the Magnus
+/// input range (ISA temperature at 5 km is 255.65 K, inside 253.15..=323.15 K);
+/// above that the combined reading refuses rather than mixing ranges. Sun
+/// geometry, irradiance and colour deliberately stay where D25 put them.
+/// Ice-under-pressure ([`ice_melting_k`]) is a standalone primitive: its
+/// declared range starts at 0.1 MPa, an order of magnitude above the ISA
+/// pressures this cluster reads with altitude, and it answers a compression
+/// question, not an atmosphere one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceEnvironment {
+    pub gravity_ms2: f64,
+    pub pressure_pa: f64,
+    pub temperature_k: f64,
+    pub boiling_point_k: f64,
+    pub humidity_saturation_pressure_pa: f64,
+    pub dew_point_k: f64,
+}
+
+pub const SURFACE_ENV_ALTITUDE_MAX_M: f64 = 5_000.0;
+
+/// Read [`SurfaceEnvironment`]. Inputs: geodetic `latitude_deg`, geometric
+/// `altitude_m` above the ellipsoid, and `relative_humidity` for the dew-point
+/// reading. Six values, field for field as the struct lists them. Refuses
+/// (None) outside the declared ranges or on non-finite input.
+pub fn surface_environment(
+    latitude_deg: f64,
+    altitude_m: f64,
+    relative_humidity: f64,
+) -> Option<SurfaceEnvironment> {
+    if !altitude_m.is_finite() || !(0.0..=SURFACE_ENV_ALTITUDE_MAX_M).contains(&altitude_m) {
+        return None;
+    }
+    let air = standard_atmosphere(altitude_m)?;
+    let gravity = surface_gravity_ms2(latitude_deg, altitude_m)?;
+    let pressure = air.pressure.value();
+    let temperature = air.temperature.value();
+    Some(SurfaceEnvironment {
+        gravity_ms2: gravity,
+        pressure_pa: pressure,
+        temperature_k: temperature,
+        boiling_point_k: boiling_point_k(pressure)?,
+        humidity_saturation_pressure_pa: humidity_saturation_pressure_pa(temperature)?,
+        dew_point_k: dew_point_k(temperature, relative_humidity)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Radiation and conduction.
 // -------------------------------------------------------------------------
 
@@ -770,139 +957,6 @@ pub fn sim_exchange_fraction(
         fraction
     } else {
         f64::NAN
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Minimal conservation books. These are infrastructure for a future wired heat
-// ledger; the current cellular simulation does not route every joule through it.
-// -------------------------------------------------------------------------
-
-/// Neumaier compensated running sum.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Sum {
-    total: f64,
-    correction: f64,
-}
-
-impl Sum {
-    pub const ZERO: Sum = Sum {
-        total: 0.0,
-        correction: 0.0,
-    };
-
-    pub fn add(&mut self, x: f64) {
-        let t = self.total + x;
-        if self.total.abs() >= x.abs() {
-            self.correction += (self.total - t) + x;
-        } else {
-            self.correction += (x - t) + self.total;
-        }
-        self.total = t;
-    }
-
-    pub fn value(self) -> f64 {
-        self.total + self.correction
-    }
-
-    pub fn correction(self) -> f64 {
-        self.correction
-    }
-}
-
-/// Books a law is allowed to move. OPEN is a declared non-conservation term;
-/// using it requires a cause at the booking site.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Books(u8);
-
-impl Books {
-    pub const NONE: Books = Books(0);
-    pub const ENERGY: Books = Books(1 << 0);
-    pub const MASS: Books = Books(1 << 1);
-    pub const ENTROPY: Books = Books(1 << 2);
-    pub const OPEN: Books = Books(1 << 3);
-
-    pub const fn contains(self, asked: Books) -> bool {
-        self.0 & asked.0 == asked.0
-    }
-
-    pub const fn missing(self, asked: Books) -> Books {
-        Books(asked.0 & !self.0)
-    }
-
-    pub const fn union(self, other: Books) -> Books {
-        Books(self.0 | other.0)
-    }
-
-    pub const fn count(self) -> u32 {
-        self.0.count_ones()
-    }
-}
-
-impl core::ops::BitOr for Books {
-    type Output = Books;
-
-    fn bitor(self, other: Books) -> Books {
-        self.union(other)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    NotInMask(Books),
-    UnnamedCause,
-    EntropyFell,
-    NonFinite,
-}
-
-/// A minimal energy/entropy ledger. It is intentionally not presented as a
-/// complete mass or entropy accounting of the voxel simulation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Ledger {
-    pub energy: Sum,
-    pub entropy_produced: f64,
-}
-
-impl Ledger {
-    pub fn new() -> Self {
-        Ledger {
-            energy: Sum::ZERO,
-            entropy_produced: 0.0,
-        }
-    }
-
-    pub fn book_energy(
-        &mut self,
-        allowed: Books,
-        delta_j: f64,
-        cause: Option<&'static str>,
-    ) -> Result<(), Refusal> {
-        if !delta_j.is_finite() {
-            return Err(Refusal::NonFinite);
-        }
-        if !allowed.contains(Books::ENERGY) && !allowed.contains(Books::OPEN) {
-            return Err(Refusal::NotInMask(Books::ENERGY));
-        }
-        if allowed.contains(Books::OPEN) && cause.is_none() {
-            return Err(Refusal::UnnamedCause);
-        }
-        self.energy.add(delta_j);
-        Ok(())
-    }
-
-    pub fn book_entropy(&mut self, produced: f64) -> Result<(), Refusal> {
-        if !produced.is_finite() {
-            return Err(Refusal::NonFinite);
-        }
-        if produced < 0.0 {
-            return Err(Refusal::EntropyFell);
-        }
-        self.entropy_produced += produced;
-        Ok(())
-    }
-
-    pub fn energy_j(self) -> f64 {
-        self.energy.value()
     }
 }
 
@@ -1016,6 +1070,99 @@ mod tests {
     }
 
     #[test]
+    fn surface_gravity_matches_somigliana_and_the_convention() {
+        let g45 = surface_gravity_ms2(45.0, 0.0).expect("45 deg sea level");
+        near(g45, 9.806_65, 1.0e-3);
+        near(surface_gravity_ms2(0.0, 0.0).expect("equator"), 9.780_325_335_9, 1.0e-9);
+        near(surface_gravity_ms2(90.0, 0.0).expect("pole"), 9.832_184_937_8, 1.0e-9);
+        // Free-air gradient: 3.086e-6 m/s^2 per metre.
+        let at_1km = surface_gravity_ms2(45.0, 1_000.0).expect("45 deg 1 km");
+        near(g45 - at_1km, 3.086e-3, 1.0e-9);
+        assert!(surface_gravity_ms2(91.0, 0.0).is_none());
+        assert!(surface_gravity_ms2(0.0, -1.0).is_none());
+        assert!(surface_gravity_ms2(0.0, 10_001.0).is_none());
+        assert!(surface_gravity_ms2(f64::NAN, 0.0).is_none());
+    }
+
+    #[test]
+    fn boiling_and_saturation_anchor_at_the_definition() {
+        let at_std = boiling_point_k(P_REF_PA).expect("1 atm");
+        near(at_std, T_BOIL_REF_K, 1.0e-9);
+        let at_70 = boiling_point_k(70_100.0).expect("70.1 kPa");
+        near(at_70, 363.15, 0.6); // steam table 89.95 C; Clapeyron lands ~89.8
+        let at_50 = boiling_point_k(50_000.0).expect("50 kPa");
+        near(at_50, 354.48, 0.6); // steam table 81.33 C
+        assert!(boiling_point_k(5_000.0).is_none());
+        assert!(boiling_point_k(250_000.0).is_none());
+        // Inversion: saturation pressure at 373.15 K is the reference atmosphere.
+        near(
+            saturation_vapour_pressure_pa(T_BOIL_REF_K).expect("100 C"),
+            P_REF_PA,
+            1.0e-6,
+        );
+        near(saturation_vapour_pressure_pa(353.15).expect("80 C"), 47_390.0, 1_200.0);
+        assert!(saturation_vapour_pressure_pa(298.15).is_none());
+    }
+
+    #[test]
+    fn ice_melts_colder_under_pressure() {
+        near(ice_melting_k(P_REF_PA).expect("1 atm"), 273.15, 1.0e-9);
+        // Clapeyron slope ≈ −7.43e-8 K/Pa, about −0.74 K at 10 MPa.
+        near(ice_melting_k(10_000_000.0).expect("10 MPa"), 273.15 - 0.735, 0.05);
+        assert!(ice_melting_k(50_000.0).is_none());
+        assert!(ice_melting_k(60_000_000.0).is_none());
+    }
+
+    #[test]
+    fn magnus_saturation_and_dew_point_match_the_tables() {
+        near(humidity_saturation_pressure_pa(273.15).expect("0 C"), 611.2, 3.0);
+        near(humidity_saturation_pressure_pa(298.15).expect("25 C"), 3_169.9, 16.0);
+        near(humidity_saturation_pressure_pa(303.15).expect("30 C"), 4_246.5, 21.0);
+        assert!(humidity_saturation_pressure_pa(350.0).is_none());
+        assert!(humidity_saturation_pressure_pa(240.0).is_none());
+        // Saturated air reads RH 1; supersaturation reads > 1 rather than clamped.
+        let p25 = humidity_saturation_pressure_pa(298.15).expect("p_sat 25 C");
+        near(relative_humidity(p25, 298.15).expect("rh"), 1.0, 1.0e-12);
+        assert!(relative_humidity(p25 * 1.2, 298.15).expect("rh") > 1.0);
+        assert!(relative_humidity(-1.0, 298.15).is_none());
+        // Standard psychrometric points.
+        near(dew_point_k(298.15, 0.5).expect("25 C 50 %"), 287.0, 0.4);
+        near(dew_point_k(293.15, 0.65).expect("20 C 65 %"), 286.4, 0.4);
+        near(dew_point_k(298.15, 1.0).expect("saturated"), 298.15, 1.0e-9);
+        assert!(dew_point_k(298.15, 0.0).is_none());
+        assert!(dew_point_k(298.15, 1.5).is_none());
+    }
+
+    #[test]
+    fn surface_environment_reads_gravity_boiling_and_dew_point_against_altitude() {
+        let sea_level = surface_environment(45.0, 0.0, 1.0).expect("sea level");
+        near(sea_level.gravity_ms2, 9.806_65, 1.0e-3);
+        near(sea_level.pressure_pa, 101_325.0, 1.0e-6);
+        near(sea_level.temperature_k, 288.15, 1.0e-9);
+        near(sea_level.boiling_point_k, 373.15, 1.0e-9);
+        // Saturated air: the dew point is the air temperature.
+        near(sea_level.dew_point_k, sea_level.temperature_k, 1.0e-9);
+        // Altitude lowers pressure, hence the boiling point; lowers gravity;
+        // and, at fixed humidity, the dew point.
+        let aloft = surface_environment(45.0, 3_000.0, 0.5).expect("3 km");
+        assert!(aloft.pressure_pa < sea_level.pressure_pa);
+        assert!(aloft.boiling_point_k < sea_level.boiling_point_k);
+        assert!(aloft.gravity_ms2 < sea_level.gravity_ms2);
+        assert!(aloft.dew_point_k < sea_level.dew_point_k);
+        near(aloft.gravity_ms2, sea_level.gravity_ms2 - FREE_AIR_GRADIENT_MS2_PER_M * 3_000.0, 1.0e-9);
+        // Boiling at 3 km against the Clapeyron reading of the ISA pressure there.
+        near(
+            aloft.boiling_point_k,
+            boiling_point_k(aloft.pressure_pa).expect("boiling at 3 km"),
+            1.0e-12,
+        );
+        assert!(surface_environment(45.0, -1.0, 1.0).is_none());
+        assert!(surface_environment(45.0, 5_001.0, 1.0).is_none());
+        assert!(surface_environment(45.0, 1_000.0, 0.0).is_none());
+        assert!(surface_environment(f64::NAN, 1_000.0, 0.5).is_none());
+    }
+
+    #[test]
     fn diffusivity_has_physical_ordering_and_validates_inputs() {
         let copper = thermal_diffusivity(401.0, 8960.0, 385.0);
         let stone = thermal_diffusivity(2.5, 2700.0, 790.0);
@@ -1025,27 +1172,5 @@ mod tests {
         assert!(thermal_diffusivity(1.0, 0.0, 1.0).is_nan());
         assert!(sim_exchange_fraction(1.0, 1.0, 1.0, 1.0, 0.0).is_nan());
         assert_eq!(sim_exchange_fraction(1.0, 1.0, 1.0, 0.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn ledger_refuses_undeclared_unnamed_and_nonfinite_changes() {
-        let mut ledger = Ledger::new();
-        assert!(ledger.book_energy(Books::NONE, 1.0, None).is_err());
-        assert!(ledger.book_energy(Books::OPEN, 1.0, None).is_err());
-        assert!(ledger.book_energy(Books::ENERGY, 1.0, None).is_ok());
-        assert!(ledger.book_energy(Books::ENERGY, f64::NAN, None).is_err());
-        assert!(ledger.book_entropy(-1.0).is_err());
-        assert!(ledger.book_entropy(f64::NAN).is_err());
-        assert!(ledger.book_entropy(1.0).is_ok());
-        near(ledger.energy_j(), 1.0, 1.0e-12);
-    }
-
-    #[test]
-    fn compensated_sum_retains_small_terms() {
-        let mut sum = Sum::ZERO;
-        for _ in 0..1000 {
-            sum.add(1.0e-10);
-        }
-        near(sum.value(), 1.0e-7, 1.0e-12);
     }
 }

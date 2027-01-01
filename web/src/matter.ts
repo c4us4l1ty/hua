@@ -28,7 +28,7 @@ export const MATTER: Matter[] = [
   m('土', 'soil', 0x664a30, 'earth', 'plants take root in it'),
   m('草', 'turf', 0x496a26, 'wood', 'living skin of the land'),
   m('沙', 'sand', 0xbba576, 'earth', 'falls when nothing holds it'),
-  m('水', 'water', 0x1f3c50, 'water', 'flows and falls; boils at 373 K'),
+  m('水', 'water', 0x1f3c50, 'water', 'flows and falls; boils at 368 K up here'),
   m('木', 'wood', 0x4d3a2a, 'wood', 'burns'),
   m('叶', 'leaves', 0x2b441e, 'wood', 'burns'),
   m('炭', 'coal seam', 0x7b7773, 'fire', 'stone veined with black'),
@@ -50,6 +50,10 @@ export const MATTER: Matter[] = [
   m('苗', 'seedling', 0x4f7c2c, 'wood', 'growing'),
   m('灰', 'ash', 0x5d5955, 'earth', 'what fire leaves behind; falls'),
   m('雪', 'snow', 0xe6ebf4, 'water', 'melts at 274 K'),
+  m('脉', 'pulse', 0xd0602a, 'fire', 'the pulse is a level; it thins one step with every cell'),
+  m('灯', 'lamp', 0x6f747c, 'fire', 'it answers the pulse beside it'),
+  m('门', 'gate', 0x405260, 'metal', 'it opens only where two pulses meet'),
+  m('闩', 'latch', 0x3a4654, 'metal', 'a rising edge flips it; it holds until the next edge'),
 ];
 
 export const WATER = 5;
@@ -71,4 +75,4 @@ export const CAUSES: { glyph: string; text: string }[] = [
 ];
 
 /** What the player can bring into being, in palette order. */
-export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14];
+export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30];

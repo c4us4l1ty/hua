@@ -6,6 +6,7 @@
 // happened near it.
 
 use crate::blocks::*;
+use crate::ledger::Books;
 use crate::noise::hash01;
 use crate::world::{neighbors6, World, AMBIENT_K};
 
@@ -24,10 +25,30 @@ const HEAT_BLOCK_M: f64 = 1.0;
 const HEAT_TICK_S: f64 = 1.0 / 12.0;
 /// Sum of the explicit face coefficients at one cell must not exceed this.
 const HEAT_STABILITY_LIMIT: f64 = 0.5;
+/// The heat pass is substepped this many times per tick. Hua's declared
+/// calibration HEAT_TIME_SCALE (in `physics.rs`, an honest `Assumed`, σ 5e4,
+/// "visible-heat-calibration-not-a-measurement") keeps game heat moving at a
+/// visible pace; the Helicity hand-off's own instruction is to keep the honesty
+/// and shrink the fudge as substeps grow. With SUBSTEPS the explicit exchange
+/// applies α·Δt/SUBSTEPS n times — identical to one pass for unclamped faces,
+/// but the stiff faces that used to clamp at HEAT_STABILITY_LIMIT now transfer
+/// honestly instead of being smeared by the clamp. Declared, not measured;
+/// the number is in the hash via the golden gate. (ENGINE §7, DECISIONS D30)
+const HEAT_SUBSTEPS: u32 = 4;
 /// Game-scale conduction multiplier for rows whose legacy conductivity is zero
 /// (air and steam). Their SI readings remain available; this is a declared
 /// voxel-game approximation, not a measured gas conductivity.
 const GAS_HEAT_CONDUCTIVITY_SCALE: f64 = 0.0004;
+/// The D29 anchor store lives in `thermo` (D38): the log reference's declared
+/// 6.0e5 J. Other fuels scale from it by density × declared enthalpy of
+/// combustion (`thermo::combustion_store_j`).
+/// What a flame burns doing nothing: its light, heat shimmer and flicker
+/// dissipation into the surroundings, declared (300 kW at voxel scale).
+const FIRE_IDLE_DRAW_W: f64 = 3.0e5;
+/// The store cannot release faster than this, ever — Helicity's FiniteSource
+/// cap. Generous on purpose (a neighbour demand of that size would not fit in
+/// a voxel's declared store); the cap is the guardrail, not the mechanism.
+const FIRE_MAX_POWER_W: f64 = 5.0e6;
 
 /// Temperature and the two SI quantities needed by the finite-volume face law.
 /// `capacity` is rho*cp (J m^-3 K^-1); `conductance` is
@@ -68,23 +89,71 @@ pub struct Event {
     pub cause: u8,
 }
 
-/// What matter of this kind turns into at this temperature, and why.
-/// Read entirely from the material row (DECISIONS D19): `melt`/`boil` are the
-/// high-temperature transitions, `freeze` the low-temperature one (freezing,
-/// condensing, setting — one law). Hysteresis lives in the rows: water boils
-/// at 373 K but steam only condenses at 368 K; stone melts at 1500 K but lava
-/// only sets at 1150 K. A threshold of 0, or a target of 0, means "never".
-fn phase(id: u16, t: i16) -> Option<(u16, u8)> {
+/// What matter turns into when its plateau bill is paid, and why. Read
+/// entirely from the row (DECISIONS D19): `melt`/`boil` are the intake
+/// transitions, `freeze` the release one. Hysteresis lives in the rows:
+/// stone melts at 1500 K but lava only sets at 1150 K; water's vaporisation
+/// line rides the declared altitude adjustment (`thermo::boil_adjust_k`,
+/// 368 K in this valley) while its condense pin stays at the steam row's
+/// 368 K — the same saturation line (DECISIONS D35). A threshold of 0, or a
+/// target of 0, means "never".
+///
+/// A KIND_GAS row can never flip on warm-up through a `boil` row — a gas does
+/// not vaporise — so both this flip and `deposit_latent`'s vaporisation fold
+/// exclude it; liquids and solids carrying a declared boil line still bill it.
+/// The two selection rules are identical by construction: same plateaus, same
+/// signs, same kind exclusion.
+///
+/// The flip happens exactly at the threshold where `t` still rests, and only
+/// after the invested enthalpy has reached the row's latent heat per kilogram
+/// times the voxel's mass — no arrival with extra sensible heat skips the
+/// plateau, and no transition ever pays or receives for free.
+fn phase_completed(id: u16, t: i16, latent_j: f64, boil_adjust: i16) -> Option<(u16, u8, i16)> {
     let m = mat(id);
-    if m.melt > 0 && t >= m.melt && m.melt_to != 0 {
-        Some((m.melt_to, cause::HEAT))
-    } else if m.boil > 0 && t >= m.boil && m.boil_to != 0 {
-        Some((m.boil_to, cause::HEAT))
-    } else if m.freeze > 0 && t <= m.freeze && m.freeze_to != 0 {
-        Some((m.freeze_to, cause::COLD))
-    } else {
-        None
+    // The vaporisation line shifts with absolute altitude (DECISIONS D35);
+    // the fusion line does not.
+    let boil = m.boil - boil_adjust;
+    let mass_kg = m.physical.density_kg_m3.value() * HEAT_BLOCK_M * HEAT_BLOCK_M * HEAT_BLOCK_M;
+    let unlimited = !mass_kg.is_finite() || mass_kg <= 0.0;
+    let paid = |l_j_kg: f64| {
+        if !l_j_kg.is_finite() || l_j_kg <= 0.0 || unlimited {
+            // No declared bill: fall back to the declared threshold law
+            // rather than starve a transition forever.
+            true
+        } else {
+            latent_j.abs() >= mass_kg * l_j_kg
+        }
+    };
+    if m.kind != KIND_GAS
+        && m.boil > 0
+        && m.boil_to != 0
+        && t >= boil
+        && latent_j > 0.0
+        && paid(m.physical.latent_vaporisation_j_kg.value())
+    {
+        return Some((m.boil_to, cause::HEAT, boil));
     }
+    if m.melt > 0 && m.melt_to != 0 && t >= m.melt && latent_j > 0.0 && paid(m.physical.latent_fusion_j_kg.value()) {
+        return Some((m.melt_to, cause::HEAT, m.melt));
+    }
+    if m.freeze > 0 && m.freeze_to != 0 && t <= m.freeze && latent_j < 0.0 {
+        let q = if m.kind == KIND_GAS {
+            m.physical.latent_vaporisation_j_kg.value()
+        } else {
+            m.physical.latent_fusion_j_kg.value()
+        };
+        if paid(q) {
+            return Some((m.freeze_to, cause::COLD, m.freeze));
+        }
+    }
+    None
+}
+
+/// Whether a cell of this matter at this temperature is anywhere near a
+/// declared transition, so the worklist should keep it warm.
+fn transition_near(id: u16, t: i16, boil_adjust: i16) -> bool {
+    let m = mat(id);
+    (m.melt > 0 && t >= m.melt) || (m.boil > 0 && t >= m.boil - boil_adjust) || (m.freeze > 0 && t <= m.freeze)
 }
 
 impl World {
@@ -117,8 +186,30 @@ impl World {
         let lx = x.rem_euclid(crate::world::CHUNK) as usize;
         let ly = y.rem_euclid(crate::world::CHUNK) as usize;
         let lz = z.rem_euclid(crate::world::CHUNK) as usize;
+        let mut relit_reach = 0u8;
         if let Some(c) = self.chunk_mut(cx, cy, cz) {
-            c.data[crate::world::lidx(lx, ly, lz)] = v;
+            let i = crate::world::lidx(lx, ly, lz);
+            let old = c.data[i];
+            if old == v {
+                return;
+            }
+            let id = c.blocks[i];
+            let old_glow = crate::blocks::row_glow(id, old);
+            let new_glow = crate::blocks::row_glow(id, v);
+            if (old_glow > 0) != (new_glow > 0) {
+                if old_glow > 0 {
+                    c.emitters.retain(|&j| j != i as u16);
+                } else {
+                    c.emitters.push(i as u16);
+                }
+                // Glow membership is part of lighting. Intensity is binary
+                // for information rows, so only a quiet/lit crossing relights.
+                relit_reach = old_glow.max(new_glow);
+            }
+            c.data[i] = v;
+        }
+        if relit_reach > 2 {
+            self.mark_within(x, y, z, relit_reach as i32);
         }
     }
 
@@ -152,7 +243,15 @@ impl World {
     /// Store an integer temperature from a law or the public ABI. An
     /// unresident cell is untouched and cannot become a phantom heat source.
     fn write_temp(&mut self, x: i32, y: i32, z: i32, t: i16) -> bool {
+        let raw = t;
         let t = t.clamp(0, 3000);
+        // A clamped write creates or destroys energy. The guard is numerical,
+        // not physical, so the books name it rather than hide it.
+        let clamp_capacity = if t != raw {
+            self.thermal((x, y, z)).map(|th| th.capacity)
+        } else {
+            None
+        };
         if y < 0 || y >= crate::world::WORLD_H {
             return false;
         }
@@ -166,6 +265,13 @@ impl World {
         let i = crate::world::lidx(lx, ly, lz);
         c.temp[i] = t;
         c.temp_residual[i] = 0.0;
+        if let Some(capacity) = clamp_capacity {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                (t - raw) as f64 * capacity,
+                Some("numerical clamp"),
+            );
+        }
         (t as i32 - AMBIENT_K as i32).abs() > HOT_BAND_K
     }
 
@@ -178,7 +284,13 @@ impl World {
             self.hot.remove(&at);
             return;
         }
+        let raw = exact;
         let exact = exact.clamp(0.0, 3000.0);
+        let clamp_capacity = if exact != raw {
+            self.thermal(at).map(|th| th.capacity)
+        } else {
+            None
+        };
         let rounded = exact.round().clamp(0.0, 3000.0) as i16;
         let cx = x.div_euclid(crate::world::CHUNK);
         let cy = y.div_euclid(crate::world::CHUNK);
@@ -201,11 +313,124 @@ impl World {
             c.temp_residual[i] = exact - previous as f64;
         }
         let committed = c.temp[i];
+        if let Some(capacity) = clamp_capacity {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                (exact - raw) * capacity,
+                Some("numerical clamp"),
+            );
+        }
         if (committed as i32 - AMBIENT_K as i32).abs() > HOT_BAND_K {
             self.hot.insert(at);
         } else {
             self.hot.remove(&at);
         }
+    }
+
+    /// Joules remaining in a fire cell's declared fuel store. Fires are a
+    /// finite store of chemical energy, not a boundary condition: the store
+    /// depletes every tick they burn (DECISIONS D29).
+    fn fuel_at(&self, x: i32, y: i32, z: i32) -> f64 {
+        if y < 0 || y >= crate::world::WORLD_H {
+            return 0.0;
+        }
+        use crate::world::{lidx, CHUNK};
+        let idx = lidx(
+            x.rem_euclid(CHUNK) as usize,
+            y.rem_euclid(CHUNK) as usize,
+            z.rem_euclid(CHUNK) as usize,
+        );
+        self.chunk(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK))
+            .map(|c| c.fuel[idx])
+            .unwrap_or(0.0)
+    }
+
+    fn set_fuel(&mut self, x: i32, y: i32, z: i32, joules: f64) {
+        if y < 0 || y >= crate::world::WORLD_H {
+            return;
+        }
+        use crate::world::{lidx, CHUNK};
+        let idx = lidx(
+            x.rem_euclid(CHUNK) as usize,
+            y.rem_euclid(CHUNK) as usize,
+            z.rem_euclid(CHUNK) as usize,
+        );
+        self.chunk_mut(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK))
+            .map(|c| c.fuel[idx] = joules);
+    }
+
+    /// Joules invested toward the pending transition in this cell right now.
+    fn latent_at(&self, x: i32, y: i32, z: i32) -> f64 {
+        if y < 0 || y >= crate::world::WORLD_H {
+            return 0.0;
+        }
+        let cx = x.div_euclid(crate::world::CHUNK);
+        let cy = y.div_euclid(crate::world::CHUNK);
+        let cz = z.div_euclid(crate::world::CHUNK);
+        let idx = crate::world::lidx(
+            x.rem_euclid(crate::world::CHUNK) as usize,
+            y.rem_euclid(crate::world::CHUNK) as usize,
+            z.rem_euclid(crate::world::CHUNK) as usize,
+        );
+        self.chunk(cx, cy, cz).map(|c| c.latent[idx]).unwrap_or(0.0)
+    }
+
+    /// Fold the enthalpy that lies past a declared plateau into the cell's
+    /// latent storage. Every joule above `melt`/`boil` (or below `freeze`)
+    /// becomes progress on the bill instead of phantom sensible heat crossing
+    /// the transition; the sensible temperature pins at the plateau. Returns
+    /// the sensible temperature to store — pinned at the threshold whenever
+    /// the cell stands past it, however it got there.
+    fn deposit_latent(&mut self, at: (i32, i32, i32), a: &Thermal, exact: f64) -> f64 {
+        let (x, y, z) = at;
+        if y < 0 || y >= crate::world::WORLD_H || !exact.is_finite() {
+            return exact;
+        }
+        let id = self.get_block(x, y, z);
+        let row = mat(id);
+        if row.melt == 0 && row.boil == 0 && row.freeze == 0 {
+            return exact;
+        }
+        let mut exact = exact;
+        let mut deposit = 0.0;
+        // Funding in order: fusion (lower plateau) then vaporisation. The fold
+        // is absolute — any enthalpy past the plateau belongs to the bill, not
+        // to the moment it happened to arrive.
+        if row.melt > 0 && row.melt_to != 0 {
+            let thr = row.melt as f64;
+            if exact > thr {
+                deposit += (exact - thr) * a.capacity;
+                exact = thr;
+            }
+        }
+        if row.kind != KIND_GAS && row.boil > 0 && row.boil_to != 0 {
+            let thr = (row.boil - crate::thermo::boil_adjust_k(y)) as f64;
+            if exact > thr {
+                deposit += (exact - thr) * a.capacity;
+                exact = thr;
+            }
+        }
+        if row.freeze > 0 && row.freeze_to != 0 {
+            let thr = row.freeze as f64;
+            if exact < thr {
+                deposit -= (thr - exact) * a.capacity;
+                exact = thr;
+            }
+        }
+        if deposit != 0.0 {
+            let cx = x.div_euclid(crate::world::CHUNK);
+            let cy = y.div_euclid(crate::world::CHUNK);
+            let cz = z.div_euclid(crate::world::CHUNK);
+            let idx = crate::world::lidx(
+                x.rem_euclid(crate::world::CHUNK) as usize,
+                y.rem_euclid(crate::world::CHUNK) as usize,
+                z.rem_euclid(crate::world::CHUNK) as usize,
+            );
+            if let Some(c) = self.chunk_mut(cx, cy, cz) {
+                c.latent[idx] += deposit;
+            }
+        }
+        exact
     }
 
     #[inline]
@@ -267,6 +492,8 @@ impl World {
             self.process_cell(x, y, z);
         }
 
+        self.step_sky();
+
         self.step_heat();
 
         // Sources hold their own temperature — their row's `source_k`.
@@ -274,9 +501,182 @@ impl World {
         for (x, y, z) in hot {
             let sk = mat(self.get_block(x, y, z)).source_k;
             if sk > 0 {
-                self.set_temp(x, y, z, sk);
+                self.hold_source(x, y, z, sk);
             }
         }
+    }
+
+    /// A source holds its row's `source_k`. The energy that takes is a declared
+    /// non-conservation term: the game says molten stone is hot and does not
+    /// yet model what keeps it so, so the books say so by name instead of
+    /// pretending the joules came from somewhere. Fire is deliberately not on
+    /// this path — a flame is `process_fire`, a finite store (D29).
+    fn hold_source(&mut self, x: i32, y: i32, z: i32, sk: i16) {
+        let before = self.get_temp(x, y, z);
+        if let Some(th) = self.thermal((x, y, z)) {
+            let delta = (sk as f64 - before as f64) * th.capacity;
+            if delta != 0.0 {
+                let _ = self
+                    .ledger
+                    .book_energy(Books::OPEN, delta, Some("declared source"));
+            }
+        }
+        self.set_temp(x, y, z, sk);
+    }
+
+    /// The sun does not wait for the matter queue. Every column in the
+    /// gameplay neighbourhood has exactly one face open to the sky (its
+    /// topmost non-air cell); this pass finds each of those faces every tick
+    /// and books the exchange. Sitting outside the queue is deliberate — the
+    /// event-driven band hugs terrain for processing matter, but sky-facing
+    /// rock above it still warms in the sun. One bounded column scan per
+    /// column; WORLD_H bounds it.
+    fn step_sky(&mut self) {
+        let r = 2i32; // the neighbourhood enqueue_area keeps alive
+        let py = self.height_at(self.px, self.pz);
+        let mut sun_total = 0.0f64;
+        let mut sky_total = 0.0f64;
+        let mut film_total = 0.0f64;
+        for dz in -r..=r {
+            for dx in -r..=r {
+                let x = self.px + dx;
+                let z = self.pz + dz;
+                let mut face = None;
+                let mut y = crate::world::WORLD_H - 1;
+                while y >= py - 4 {
+                    if self.get_block(x, y, z) != AIR {
+                        face = Some(y);
+                        break;
+                    }
+                    y -= 1;
+                }
+                let Some(y) = face else { continue };
+                let id = self.get_block(x, y, z);
+                let (sun_j, sky_j, film_j) = self.process_sky_exposure(x, y, z, id);
+                sun_total += sun_j;
+                sky_total += sky_j;
+                film_total += film_j;
+            }
+        }
+        // One named OPEN entry per side per tick — the books say what the
+        // world took from the sky, not one line per column they took it in.
+        if sun_total != 0.0 {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                sun_total,
+                Some("sun absorbed (declared clear-sky flux)"),
+            );
+        }
+        if sky_total != 0.0 {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                -sky_total,
+                Some("clear-sky radiation (declared exchange)"),
+            );
+        }
+        if film_total != 0.0 {
+            let _ = self.ledger.book_energy(
+                Books::OPEN,
+                film_total,
+                Some("atmospheric moisture (declared)"),
+            );
+        }
+    }
+
+    /// A metre of horizontal face open to the sky: clear-sky sunlight in,
+    /// blackbody exchange with the effective sky out. Both terms are sources
+    /// and sinks from *outside* the world — the sun's supply and the sky's
+    /// heat capacity are not modelled here — so they are booked OPEN, each
+    /// under its own name; the closed books stay untouched. Matter whose row
+    /// declares no emissivity does not couple this increment (a named gap,
+    /// not a deployed zero). The cell keeps its residual; a face standing at
+    /// a phase plateau pays its bill with the arriving joules like any other.
+    fn process_sky_exposure(&mut self, x: i32, y: i32, z: i32, id: u16) -> (f64, f64, f64) {
+        // Only the cell open to the sky feels it: anything above, and it is
+        // shade, not sky exposure. The top of the world is open sky by
+        // construction (get_block returns AIR).
+        if self.get_block(x, y + 1, z) != AIR {
+            return (0.0, 0.0, 0.0);
+        }
+        let emissivity = mat(id).physical.emissivity.value();
+        if !emissivity.is_finite() || emissivity <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let Some(th) = self.thermal((x, y, z)) else {
+            return (0.0, 0.0, 0.0);
+        };
+        let tod = crate::world::scene_tod(self.tick);
+        let (sun_w, sky_w) = crate::thermo::surface_exchange_w(emissivity, th.temp, tod);
+        // One tick of time; the declared game factor is inside surface_exchange_w.
+        let dt = HEAT_TICK_S;
+        let sun_j = sun_w * dt;
+        let sky_j = sky_w * dt;
+        if sun_j == 0.0 && sky_j == 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let capacity = th.capacity;
+        let exact = th.temp + (sun_j - sky_j) / capacity;
+        let folded = self.deposit_latent((x, y, z), &th, exact);
+        self.store_heat((x, y, z), folded);
+        let film_j = self.process_dew(x, y, z, id, folded);
+        (sun_j, sky_j, film_j)
+    }
+
+    /// A skin of dew on the metre of sky-facing face. Below the dew point of
+    /// the air cell directly above (read as exact state, not a global mean —
+    /// the film tracks the drifting valley instead of a fossilised 293 K),
+    /// the face takes on a film; above it, the film evaporates back and can
+    /// chill the face by the water row's own declared latent heat. The film
+    /// lives in the cell's `data` byte in whole grams (1 g = 2.2695 kJ) — both
+    /// directions are integer-atomic, so no sub-gram progress hides anywhere.
+    /// Condensation enthalpy enters the face; evaporation enthalpy leaves it.
+    /// Both ride one named OPEN aggregate per tick (`atmospheric moisture
+    /// (declared)`) — the air's humidity is not the world's. The atmosphere
+    /// is unmodeled beyond the one declared scene humidity constant.
+    fn process_dew(&mut self, x: i32, y: i32, z: i32, id: u16, t_face: f64) -> f64 {
+        let m = mat(id);
+        // Rows whose `data` byte carries declared gameplay meaning — the plant
+        // growth counter (SEED/PLANT1/PLANT2/TALLGRASS, D37) — are refused:
+        // the film may not silently share a gameplay byte.
+        if m.kind != KIND_SOLID || m.plant {
+            return 0.0;
+        }
+        let Some(air) = self.thermal((x, y + 1, z)) else {
+            return 0.0; // no exact air state — no humidity read, no film
+        };
+        let td = crate::thermo::dew_point_at_scene_humidity_k(air.temp);
+        if td <= 0.0 {
+            return 0.0; // air outside the committed dew-point band
+        }
+        let deficit = td - t_face;
+        if deficit.abs() < 0.05 {
+            return 0.0; // hysteresis around the dew point — no dithering
+        }
+        // Grams of water row's declared vaporisation enthalpy: the film does
+        // real thermodynamic work on the face, and that is what bounds it.
+        let j_per_g = mat(WATER).physical.latent_vaporisation_j_kg.value() / 1000.0;
+        let current = self.get_data(x, y, z) as i64; // whole grams
+        let step = ((deficit.abs() * 0.5).floor() as i64).max(1);
+        let next = if deficit > 0.0 {
+            (current + step).min(crate::thermo::FILM_CAP_G as i64)
+        } else {
+            (current - step).max(0)
+        };
+        let delta_g = next - current;
+        if delta_g == 0 {
+            return 0.0;
+        }
+        self.set_data(x, y, z, next as u8);
+        let j = delta_g as f64 * j_per_g;
+        // The enthalpy crosses: condensation (+j) warms the face, evaporation
+        // (−j) cools it. Through the latent fold — a face standing at a
+        // plateau pays its bill with arriving joules like any other.
+        if let Some(th) = self.thermal((x, y, z)) {
+            let exact = th.temp + j / th.capacity;
+            let folded = self.deposit_latent((x, y, z), &th, exact);
+            self.store_heat((x, y, z), folded);
+        }
+        j
     }
 
     fn process_cell(&mut self, x: i32, y: i32, z: i32) {
@@ -291,6 +691,7 @@ impl World {
             KIND_LIQUID => self.process_liquid(x, y, z, id),
             KIND_GAS => self.process_steam(x, y, z),
             KIND_FIRE => self.process_fire(x, y, z),
+            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH => self.process_information(x, y, z),
             _ => {}
         }
 
@@ -317,7 +718,105 @@ impl World {
             }
         }
 
-        self.process_phase(x, y, z, id);
+        self.process_phase(x, y, z);
+    }
+
+    // ------------------------------------------------------------ information
+    /// A pulse is a byte of state, not magic: 15 at a declared source (fire,
+    /// lava), one less per signal cell, full strength out of an open gate. The
+    /// level lives in `data[]`; lighting reads it through `row_glow`.
+    fn pulse_input(&self, id: u16, data: u8) -> u8 {
+        let m = mat(id);
+        if m.source_k > 0 {
+            15
+        } else if m.kind == KIND_SIGNAL && data != 0 {
+            data.min(15)
+        } else if m.kind == KIND_GATE && data != 0 {
+            15
+        } else if m.kind == KIND_LATCH && data & 1 != 0 {
+            15
+        } else {
+            0
+        }
+    }
+
+    fn process_information(&mut self, x: i32, y: i32, z: i32) {
+        let id = self.get_block(x, y, z);
+        let kind = mat(id).kind;
+        if kind == KIND_SIGNAL {
+            let mut best = 0u8;
+            for (nx, ny, nz) in neighbors6(x, y, z) {
+                let nid = self.get_block(nx, ny, nz);
+                let level = self.pulse_input(nid, self.get_data(nx, ny, nz));
+                if level == 0 {
+                    continue;
+                }
+                // A signal source loses one step crossing into the next cell;
+                // a declared heat source or an open gate starts it fresh.
+                let step = if mat(nid).source_k > 0 || mat(nid).kind == KIND_GATE {
+                    0
+                } else {
+                    1
+                };
+                best = best.max(level.saturating_sub(step));
+            }
+            let current = self.get_data(x, y, z);
+            if best != current {
+                self.set_data(x, y, z, best);
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
+        // The latch remembers: a rising edge at its inputs flips its stored
+        // bit; the bit is held until the next rising edge flips it back. The
+        // previous-input bit (bit 1) is what makes the edge detectable and is
+        // edge memory, not state the game can read; the remembered bit is
+        // bit 0, which is what glow and pulse_input read.
+        if kind == KIND_LATCH {
+            let mut inputs = 0u8;
+            for (nx, ny, nz) in neighbors6(x, y, z) {
+                if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                    inputs = inputs.saturating_add(1);
+                }
+            }
+            let high = inputs > 0;
+            let current = self.get_data(x, y, z);
+            let state = current & 1;
+            let prev = (current >> 1) & 1;
+            let toggle = high && prev == 0;
+            let next = (if toggle { state ^ 1 } else { state }) | (u8::from(high) << 1);
+            if next != current {
+                self.set_data(x, y, z, next);
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
+        let mut inputs = 0u8;
+        for (nx, ny, nz) in neighbors6(x, y, z) {
+            if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                inputs = inputs.saturating_add(1);
+            }
+        }
+        // A lamp answers one pulse; a gate opens where two meet.
+        let open = if kind == KIND_GATE { inputs >= 2 } else { inputs >= 1 };
+        let current = self.get_data(x, y, z) != 0;
+        if open != current {
+            self.set_data(x, y, z, u8::from(open));
+            self.enqueue(x, y, z);
+            if kind == KIND_GATE {
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ gravity
@@ -413,37 +912,166 @@ impl World {
         if self.get_data(x, y, z) == now {
             return;
         }
-        let t = self.get_temp(x, y, z) - 1;
+        // The thinning law cools the *exact* temperature (residual included),
+        // one degree per tick. Reading the public rounded kelvin here made the
+        // law a no-op: a one-kelvin loss never crosses the two-kelvin commit
+        // band, so steam never actually cooled and condensation was
+        // unreachable (found by the end-to-end sealed-steam test). The exact
+        // value includes the faces' residual, so it decreases every tick.
+        let Some(th) = self.thermal((x, y, z)) else {
+            return;
+        };
+        let exact = th.temp - 1.0;
+        let folded = self.deposit_latent((x, y, z), &th, exact);
+        let pinned = (folded - exact).abs() > 1.0e-12;
+        if !pinned {
+            // Above the plateau the thinned joules leave the world: that is
+            // the declared gas model, and the books carry it under its name.
+            // At the plateau nothing leaves — the joules are the pending
+            // vaporisation bill, exactly the enthalpy condensation owes.
+            let _ = self
+                .ledger
+                .book_energy(Books::OPEN, -th.capacity, Some("declared gas model"));
+        }
+        // Saturated steam cannot thin away: once the cell stands at the
+        // declared saturation plateau (368 K), the only physical outcome is
+        // condensation when the bill is paid — the dispersal branch is legal
+        // only strictly above the plateau, where unsaturated steam can expand
+        // into unsaturated surroundings. Dispersal is booked with everything
+        // it erases; a named declared term, never a silent hole.
+        let plateau = mat(STEAM).freeze;
+        let at_plateau = plateau > 0 && (th.temp as i16) <= plateau;
         let salt = self.seed ^ self.tick.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         if self.get_block(x, y + 1, z) == AIR && hash01(salt ^ 0xcccc, x, y, z) < 0.5 {
             self.set_block(x, y + 1, z, STEAM);
             self.set_block(x, y, z, AIR);
             self.set_data(x, y + 1, z, now);
-            self.put_temp(x, y + 1, z, t);
+            // The newborn cell carries the row's spawn warmth from set_block;
+            // overwrite with the thinning's own exact value so rising steam
+            // keeps cooling instead of reheating on every hop.
+            self.store_plateau((x, y + 1, z), folded);
             self.enqueue(x, y + 1, z);
-        } else if hash01(salt ^ 0xcccd, x, y, z) < 0.02 {
+        } else if !at_plateau && hash01(salt ^ 0xcccd, x, y, z) < 0.02 {
+            let erased = th.capacity * th.temp + self.latent_at(x, y, z).abs();
+            let _ = self
+                .ledger
+                .book_energy(Books::OPEN, -erased, Some("declared gas model"));
             self.transform(x, y, z, AIR, cause::DISPERSE);
         } else {
-            self.put_temp(x, y, z, t);
+            self.store_heat((x, y, z), folded);
         }
+    }
+
+    /// Any correction to an exact temperature that must pass through the
+    /// plateau law: overshoot past a declared plateau becomes progress on the
+    /// latent bill (DECISIONS D28), never free sensible heat. Used by the gas
+    /// thinning law to cool condensing cells and by the fire hold to warm a
+    /// flame stored below its plateau, both through one mechanism.
+    fn store_plateau(&mut self, at: (i32, i32, i32), exact: f64) {
+        let Some(th) = self.thermal(at) else { return };
+        let folded = self.deposit_latent(at, &th, exact);
+        self.store_heat(at, folded);
     }
 
     // ------------------------------------------------------------ fire
     fn ignite(&mut self, x: i32, y: i32, z: i32) {
+        // Kindling a fuel releases chemical potential. The first heat is a
+        // closed transfer from chemical to thermal (D32): the same joule is
+        // booked on ENERGY and on CHEMICAL with opposite signs, so a burn
+        // leaves `net_j + chemical_j == 0` in the account. The newborn flame is
+        // a store of joules, not a boundary condition: the store is charged
+        // here and depletes as it burns (D29). The charge itself books
+        // nothing — unspent fuel potential has not moved; the books account
+        // each joule the moment it leaves chemical form.
+        let spawn = mat(FIRE).spawn_k;
+        if let Some(th) = self.thermal((x, y, z)) {
+            let delta = (spawn as f64 - self.get_temp(x, y, z) as f64) * th.capacity;
+            if delta != 0.0 {
+                let _ = self.ledger.book_energy(Books::ENERGY, delta, None);
+                let _ = self.ledger.book_energy(Books::CHEMICAL, -delta, None);
+            }
+        }
+        // The newborn flame carries the kindled fuel's declared store (D38):
+        // mass per cell (ρ × 1 m³, D35) × declared enthalpy of combustion,
+        // scaled to the log anchor. Read BEFORE the transform hides the id.
+        let fuel = self.get_block(x, y, z);
         self.transform(x, y, z, FIRE, cause::KINDLE);
         self.set_data(x, y, z, 0);
-        self.set_temp(x, y, z, mat(FIRE).spawn_k);
+        self.set_temp(x, y, z, spawn);
+        self.set_fuel(x, y, z, crate::thermo::combustion_store_j(fuel));
         self.enqueue(x, y, z);
     }
 
+    /// A flame is a finite store of chemical energy, not an infinite source.
+    /// The store depletes every tick it burns — the idle draw (light, shimmer,
+    /// flicker) always, plus the joules needed to hold the flame at its own
+    /// plateau — through Helicity's FiniteSource law (`thermo::FiniteSource`):
+    /// release_j(dt, demand) = min(remaining, max_power·dt, demand·dt). When
+    /// the store is empty the fire ends with the same wastes the old age clock
+    /// produced (25% ash by declared hash, otherwise air), under `cause::SPENT`.
+    /// The `+250 K per tick` neighbour warm is a declared OPEN loss by name;
+    /// an entire neighbourhood of voxels cannot be paid from this store, so
+    /// the books say so instead of pretending it does not (D29). What the burn
+    /// pays into heat is a closed CHEMICAL→ENERGY transfer (D32); what leaves
+    /// as light is declared OPEN (`radiated light`).
     fn process_fire(&mut self, x: i32, y: i32, z: i32) {
         let fk = mat(FIRE).source_k;
-        self.set_temp(x, y, z, fk);
+
+        // HUA3 resets the transient store on load; a flame that survives a
+        // save/reload is charged one fresh declared store. A reload is not a
+        // flow at the ledger boundary, so nothing is booked (D32); the store
+        // pays as it burns, like any other flame.
+        let mut remaining = self.fuel_at(x, y, z);
+        if remaining <= 0.0 {
+            // A reload is not a flow at the ledger boundary (D32): one fresh
+            // anchor store, declared. The HUA3 save does not carry the fuel's
+            // identity, so the reload cannot be per-fuel — and says so.
+            remaining = crate::thermo::FIRE_FUEL_J;
+            self.set_fuel(x, y, z, remaining);
+        }
+
+        // One release law per tick: the store is a single FiniteSource that
+        // pays the hold first, then the idle burn. Refusal (a non-finite or
+        // negative store) kills the flame once it is noticed — never a zombie.
+        let own_t = self.get_temp(x, y, z);
+        let own_need = match self.thermal((x, y, z)) {
+            Some(th) => (fk as f64 - own_t as f64).max(0.0) * th.capacity,
+            None => 0.0,
+        };
+        let mut store = match crate::thermo::FiniteSource::new(remaining, FIRE_MAX_POWER_W) {
+            Ok(store) => store,
+            Err(_) => {
+                self.set_fuel(x, y, z, 0.0);
+                self.transform(x, y, z, AIR, cause::SPENT);
+                self.hot.remove(&(x, y, z));
+                return;
+            }
+        };
+        // The store cannot give more than it holds; the demand is the full
+        // need, capped by the release law and the rate cap.
+        let hold_j = store.release_j(HEAT_TICK_S, own_need / HEAT_TICK_S);
+        if own_need > 0.0 && hold_j > 0.0 {
+            if let Some(th) = self.thermal((x, y, z)) {
+                // The hold is chemical potential becoming heat in the flame's
+                // own cell: a closed CHEMICAL→ENERGY transfer (D32). The joule
+                // is booked on both books with opposite signs.
+                let _ = self.ledger.book_energy(Books::ENERGY, hold_j, None);
+                let _ = self.ledger.book_energy(Books::CHEMICAL, -hold_j, None);
+                let exact = own_t as f64 + hold_j / th.capacity;
+                self.store_plateau((x, y, z), exact);
+            }
+        }
+
         for (nx, ny, nz) in neighbors6(x, y, z) {
             // A flame cannot make anything hotter than itself.
             let t = self.get_temp(nx, ny, nz);
             if t < fk {
-                self.set_temp(nx, ny, nz, (t + 250).min(fk));
+                let raised = (t + 250).min(fk);
+                if let Some(th) = self.thermal((nx, ny, nz)) {
+                    let delta = (raised - t) as f64 * th.capacity;
+                    let _ = self.ledger.book_energy(Books::OPEN, delta, Some("flame"));
+                }
+                self.set_temp(nx, ny, nz, raised);
             }
             let nid = self.get_block(nx, ny, nz);
             if MATS[nid as usize].flammable > 0 && nid != FIRE {
@@ -458,14 +1086,29 @@ impl World {
                 return;
             }
         }
-        let age = self.get_data(x, y, z).saturating_add(1);
-        if age > 24 {
+
+        // The declared idle burn: the flame spends even in an empty room. The
+        // joules leave as light and flicker, which leaves the thermal system;
+        // the disappearance is declared open under one name. What the burn
+        // pays into heat is booked above, as it moves (D32); the store's
+        // remaining joules are not a booking — they are fuel potential, and
+        // the books account each joule the moment it leaves chemical form.
+        let idle_j = store.release_j(HEAT_TICK_S, FIRE_IDLE_DRAW_W);
+        remaining = store.remaining_j();
+        if idle_j > 0.0 {
+            let _ = self
+                .ledger
+                .book_energy(Books::OPEN, -idle_j, Some("radiated light"));
+        }
+
+        if remaining <= 0.0 {
             let r = hash01(self.seed ^ 0xdddd, x, y, z);
             let remain = if r < 0.25 { ASH } else { AIR };
+            self.set_fuel(x, y, z, 0.0);
             self.transform(x, y, z, remain, cause::SPENT);
             self.hot.remove(&(x, y, z));
         } else {
-            self.set_data(x, y, z, age);
+            self.set_fuel(x, y, z, remaining);
             self.enqueue(x, y, z);
         }
     }
@@ -502,7 +1145,8 @@ impl World {
             return None;
         }
         let capacity = rho * cp;
-        let fraction = crate::physics::sim_exchange_fraction(k, rho, cp, HEAT_TICK_S, HEAT_BLOCK_M);
+        let dt = HEAT_TICK_S / HEAT_SUBSTEPS as f64;
+        let fraction = crate::physics::sim_exchange_fraction(k, rho, cp, dt, HEAT_BLOCK_M);
         let conductance = fraction * capacity;
         if !capacity.is_finite() || !conductance.is_finite() || capacity <= 0.0 || conductance < 0.0 {
             return None;
@@ -522,87 +1166,104 @@ impl World {
     }
 
     /// One stable, energy-conserving face exchange. The returned values are
-    /// temperature changes; multiplying each by its cell's rho*cp gives equal
-    /// and opposite energy before the integer-kelvin store rounds it.
-    fn exchange(a: Thermal, b: Thermal, load_a: f64, load_b: f64) -> Option<(f64, f64)> {
+    /// temperature changes plus `q`, the energy per scaled tick that left `a`
+    /// and reached `b`; multiplying each temperature change by its cell's
+    /// rho*cp gives `q` and `-q` before the integer-kelvin store rounds it.
+    /// `q` is what the ledger books, so the account moves exactly what the
+    /// solver moved — not a restatement of it.
+    fn exchange(a: Thermal, b: Thermal, load_a: f64, load_b: f64) -> Option<(f64, f64, f64)> {
         let mut face = Self::face_conductance(a.conductance, b.conductance)?;
         let endpoint_load = load_a.max(load_b);
         if endpoint_load > HEAT_STABILITY_LIMIT {
             face *= HEAT_STABILITY_LIMIT / endpoint_load;
         }
         let q = face * (a.temp - b.temp);
-        Some((-q / a.capacity, q / b.capacity))
+        Some((-q / a.capacity, q / b.capacity, q))
     }
 
     fn step_heat(&mut self) {
-        // Build the sorted hot set plus its immediate neighbours. A pair is
-        // processed only from its lesser coordinate, exactly once. Vecs and
-        // binary search retain deterministic order without hash iteration.
-        let hot: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect();
-        let mut active = hot.clone();
-        for &at in &hot {
-            active.extend(neighbors6(at.0, at.1, at.2));
-        }
-        active.sort_unstable();
-        active.dedup();
-        // An unresident chunk is not an ambient heat sink: its temperature is
-        // unknown, and a refused write must not drain a resident neighbour.
-        active.retain(|&(x, y, z)| self.resident(x, y, z));
-        let thermal: Vec<Option<Thermal>> = active.iter().map(|&at| self.thermal(at)).collect();
-        let is_hot: Vec<bool> = active.iter().map(|&at| self.hot.contains(&at)).collect();
+        // The heat pass substeps HEAT_SUBSTEPS times per tick, each with
+        // dt = HEAT_TICK_S / HEAT_SUBSTEPS (D30). Every substep rebuilds the
+        // face set from the current state — the explicit exchange and the
+        // plateau pin see live neighbours, exactly as a real sub-stepped
+        // solver would. The trailing hot re-enqueue stays at tick level.
+        for _ in 0..HEAT_SUBSTEPS {
+            // Build the sorted hot set plus its immediate neighbours. A pair is
+            // processed only from its lesser coordinate, exactly once. Vecs and
+            // binary search retain deterministic order without hash iteration.
+            let hot: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect();
+            let mut active = hot.clone();
+            for &at in &hot {
+                active.extend(neighbors6(at.0, at.1, at.2));
+            }
+            active.sort_unstable();
+            active.dedup();
+            // An unresident chunk is not an ambient heat sink: its temperature is
+            // unknown, and a refused write must not drain a resident neighbour.
+            active.retain(|&(x, y, z)| self.resident(x, y, z));
+            let thermal: Vec<Option<Thermal>> = active.iter().map(|&at| self.thermal(at)).collect();
+            let is_hot: Vec<bool> = active.iter().map(|&at| self.hot.contains(&at)).collect();
 
-        // First find each cell's unscaled explicit load. Only pairs with a hot
-        // endpoint are simulated, so a cold cell's load includes just its hot
-        // neighbours. Every required thermal row is already in `active`; no
-        // repeated chunk/material lookups are needed here.
-        let mut load = vec![0.0f64; active.len()];
-        for (i, &at) in active.iter().enumerate() {
-            let Some(a) = thermal[i] else { continue };
-            for n in neighbors6(at.0, at.1, at.2) {
-                let Ok(j) = active.binary_search(&n) else { continue };
-                if !is_hot[i] && !is_hot[j] {
+            // First find each cell's unscaled explicit load. Only pairs with a hot
+            // endpoint are simulated, so a cold cell's load includes just its hot
+            // neighbours. Every required thermal row is already in `active`; no
+            // repeated chunk/material lookups are needed here.
+            let mut load = vec![0.0f64; active.len()];
+            for (i, &at) in active.iter().enumerate() {
+                let Some(a) = thermal[i] else { continue };
+                for n in neighbors6(at.0, at.1, at.2) {
+                    let Ok(j) = active.binary_search(&n) else { continue };
+                    if !is_hot[i] && !is_hot[j] {
+                        continue;
+                    }
+                    let Some(b) = thermal[j] else { continue };
+                    if let Some(face) = Self::face_conductance(a.conductance, b.conductance) {
+                        load[i] += face / a.capacity;
+                    }
+                }
+            }
+
+            let mut gain = vec![0.0f64; active.len()];
+            for (i, &at) in active.iter().enumerate() {
+                for n in neighbors6(at.0, at.1, at.2) {
+                    // Every active pair has at least one hot endpoint. The lexical
+                    // test settles it once, irrespective of which endpoint is hot.
+                    if at >= n {
+                        continue;
+                    }
+                    let Ok(j) = active.binary_search(&n) else { continue };
+                    if !is_hot[i] && !is_hot[j] {
+                        continue;
+                    }
+                    let (Some(a), Some(b)) = (thermal[i], thermal[j]) else { continue };
+                    // q is energy per scaled tick. Equal and opposite q gives
+                    // rho*cp*DeltaT conservation before integer-K quantisation, and
+                    // the ledger books that same q across the face.
+                    let Some((da, db, q)) = Self::exchange(a, b, load[i], load[j]) else { continue };
+                    if da.abs() < FLOOR && db.abs() < FLOOR {
+                        continue;
+                    }
+                    gain[i] += da;
+                    gain[j] += db;
+                    self.ledger.book_face(q, a.temp, b.temp);
+                }
+            }
+
+            for (i, &at) in active.iter().enumerate() {
+                let Some(a) = thermal[i] else { continue; };
+                if gain[i] == 0.0 {
+                    // A cell over its plateau pays nothing in conduction, but the
+                    // overshoot enthalpy is still real: fold it into the bill.
+                    self.deposit_latent(at, &a, a.temp);
                     continue;
                 }
-                let Some(b) = thermal[j] else { continue };
-                if let Some(face) = Self::face_conductance(a.conductance, b.conductance) {
-                    load[i] += face / a.capacity;
-                }
+                let exact = self.deposit_latent(at, &a, a.temp + gain[i]);
+                self.store_heat(at, exact);
             }
         }
 
-        let mut gain = vec![0.0f64; active.len()];
-        for (i, &at) in active.iter().enumerate() {
-            for n in neighbors6(at.0, at.1, at.2) {
-                // Every active pair has at least one hot endpoint. The lexical
-                // test settles it once, irrespective of which endpoint is hot.
-                if at >= n {
-                    continue;
-                }
-                let Ok(j) = active.binary_search(&n) else { continue };
-                if !is_hot[i] && !is_hot[j] {
-                    continue;
-                }
-                let (Some(a), Some(b)) = (thermal[i], thermal[j]) else { continue };
-                // q is energy per scaled tick. Equal and opposite q gives
-                // rho*cp*DeltaT conservation before integer-K quantisation.
-                let Some((da, db)) = Self::exchange(a, b, load[i], load[j]) else { continue };
-                if da.abs() < FLOOR && db.abs() < FLOOR {
-                    continue;
-                }
-                gain[i] += da;
-                gain[j] += db;
-            }
-        }
-
-        for (i, &at) in active.iter().enumerate() {
-            if gain[i] == 0.0 {
-                continue;
-            }
-            let Some(a) = thermal[i] else { continue; };
-            let next = (a.temp + gain[i]).clamp(0.0, 3000.0);
-            self.store_heat(at, next);
-        }
-
+        // The latent bill completes in the queued pass (process_phase), so a
+        // cell whose bill was paid this tick is handed over through the worklist.
         let all: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect();
         for (x, y, z) in all {
             let t = self.get_temp(x, y, z);
@@ -611,7 +1272,7 @@ impl World {
             } else {
                 // Warmth needs looking at only where it could change something.
                 let id = self.get_block(x, y, z);
-                if phase(id, t).is_some() || (MATS[id as usize].flammable > 0 && t >= IGNITION_K) {
+                if transition_near(id, t, crate::thermo::boil_adjust_k(y)) || (MATS[id as usize].flammable > 0 && t >= IGNITION_K) {
                     self.enqueue(x, y, z);
                 }
             }
@@ -619,9 +1280,32 @@ impl World {
     }
 
     // ------------------------------------------------------------ phase change
-    fn process_phase(&mut self, x: i32, y: i32, z: i32, id: u16) {
-        if let Some((to, why)) = phase(id, self.get_temp(x, y, z)) {
+    /// A cell may stand past its declared plateau for reasons the worklist did
+    /// not cause — ice laid in warm air, lava at rest above the freeze line.
+    /// Fold the overshoot enthalpy into the bill and, if the bill is paid,
+    /// make the transition at the threshold temperature. The transformation
+    /// conserves energy by construction: nothing crosses the plateau for
+    /// free. (DECISIONS D28)
+    fn process_phase(&mut self, x: i32, y: i32, z: i32) {
+        let id = self.get_block(x, y, z);
+        let row = mat(id);
+        if row.melt == 0 && row.boil == 0 && row.freeze == 0 {
+            return;
+        }
+        let Some(th) = self.thermal((x, y, z)) else { return };
+        let folded = self.deposit_latent((x, y, z), &th, th.temp);
+        if (folded - th.temp).abs() > 1.0e-9 {
+            self.store_heat((x, y, z), folded);
+        }
+        let t = self.get_temp(x, y, z);
+        let lat = self.latent_at(x, y, z);
+        let boil_adjust = crate::thermo::boil_adjust_k(y);
+        if let Some((to, why, threshold)) = phase_completed(id, t, lat, boil_adjust) {
             self.transform(x, y, z, to, why);
+            // set_block restores nature's shape and takes the accumulated
+            // bill with it; the cell lands at the threshold, never at the
+            // row's spawn temperature.
+            self.put_temp(x, y, z, threshold);
             self.enqueue(x, y, z);
         }
     }
@@ -684,7 +1368,8 @@ mod tests {
 
     fn sample(k: f64, rho: f64, cp: f64, temp: f64) -> Thermal {
         let capacity = rho * cp;
-        let conductance = crate::physics::sim_exchange_fraction(k, rho, cp, HEAT_TICK_S, HEAT_BLOCK_M)
+        let dt = HEAT_TICK_S / HEAT_SUBSTEPS as f64;
+        let conductance = crate::physics::sim_exchange_fraction(k, rho, cp, dt, HEAT_BLOCK_M)
             * capacity;
         Thermal { temp, capacity, conductance }
     }
@@ -693,10 +1378,13 @@ mod tests {
     fn si_face_exchange_conserves_capacity_weighted_energy() {
         let lava = sample(1.5, 2600.0, 1000.0, 1300.0);
         let stone = sample(2.5, 2700.0, 790.0, 293.0);
-        let (da, db) = World::exchange(lava, stone, 0.0, 0.0).expect("valid face");
+        let (da, db, q) = World::exchange(lava, stone, 0.0, 0.0).expect("valid face");
         assert!(da < 0.0 && db > 0.0);
         let energy = lava.capacity * da + stone.capacity * db;
         assert!(energy.abs() < 1.0e-6, "energy residual {energy}");
+        // The booked flow is the same q the temperature changes imply.
+        assert!((stone.capacity * db - q).abs() < 1.0e-6);
+        assert!((lava.capacity * da + q).abs() < 1.0e-6);
     }
 
     #[test]
@@ -706,10 +1394,709 @@ mod tests {
         let face = World::face_conductance(hot.conductance, cold.conductance).unwrap();
         let load_hot = 6.0 * face / hot.capacity;
         let load_cold = 6.0 * face / cold.capacity;
-        let (da, db) = World::exchange(hot, cold, load_hot, load_cold).unwrap();
+        let (da, db, _) = World::exchange(hot, cold, load_hot, load_cold).unwrap();
         let delta = hot.temp - cold.temp;
         assert!(6.0 * (-da / delta) <= HEAT_STABILITY_LIMIT + 1.0e-12);
         assert!(6.0 * (db / delta) <= HEAT_STABILITY_LIMIT + 1.0e-12);
         assert!(World::face_conductance(f64::NAN, 1.0).is_none());
+    }
+
+    #[test]
+    fn the_plateau_bill_is_the_gate_for_every_declared_transition() {
+        // The arbiter itself, in joules, with the rows' declared masses:
+        // water (row-derived: 998.2 kg/m3 x 2.2695e6 J/kg at the valley T_sat,
+        // D39), ice 917, lava 2600, steam 0.6 x the same row latent.
+        let water_row = mat(WATER);
+        let vapor_water = water_row.physical.density_kg_m3.value()
+            * water_row.physical.latent_vaporisation_j_kg.value();
+        let fusion_water = water_row.physical.density_kg_m3.value() * 3.34e5;
+        let fusion_lava = 2600.0 * 4.2e5;
+        let vapor_steam = 0.6 * water_row.physical.latent_vaporisation_j_kg.value();
+        assert!(phase_completed(WATER, 373, vapor_water - 1.0, 0).is_none());
+        assert_eq!(phase_completed(WATER, 373, vapor_water, 0).map(|(to, _, _)| to), Some(STEAM));
+        // In the valley (1 480 m band, DECISIONS D35) the vaporisation line
+        // sits 5 K lower: 368 K, exactly where the steam condense pin rests.
+        assert!(phase_completed(WATER, 367, vapor_water, 5).is_none());
+        assert_eq!(phase_completed(WATER, 368, vapor_water, 5).map(|(to, _, t)| (to, t)), Some((STEAM, 368)));
+        assert!(phase_completed(WATER, 373, -vapor_water, 0).is_none());
+        assert_eq!(phase_completed(ICE, 274, 917.0 * 3.34e5, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(ICE, 274, 917.0 * 3.34e5 - 1.0, 0).is_none());
+        // Heat-out transitions: a negative bill is the mirror image.
+        assert_eq!(phase_completed(WATER, 270, -fusion_water, 0).map(|(to, _, _)| to), Some(ICE));
+        assert!(phase_completed(WATER, 270, -fusion_water + 1.0, 0).is_none());
+        assert_eq!(phase_completed(LAVA, 1150, -fusion_lava, 0).map(|(to, _, _)| to), Some(STONE));
+        assert!(phase_completed(LAVA, 1150, -fusion_lava + 1.0, 0).is_none());
+        assert_eq!(phase_completed(STEAM, 368, -vapor_steam, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(STEAM, 368, -vapor_steam + 1.0, 0).is_none());
+        // A transition never fires the wrong way round or off-plateau.
+        assert!(phase_completed(WATER, 374, -vapor_water, 0).is_none());
+        assert!(phase_completed(WATER, 373, 0.0, 0).is_none());
+    }
+
+    #[test]
+    fn a_hot_cell_pins_at_the_boil_instead_of_flipping_for_free() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        // A sealed one-block box of water: nowhere to flow, nobody to meet.
+        for dx in [-1, 1] {
+            w.set_block(dx, SKY, 0, STONE);
+        }
+        for dz in [-1, 1] {
+            w.set_block(0, SKY, dz, STONE);
+        }
+        w.set_block(0, SKY - 1, 0, STONE);
+        w.set_block(0, SKY + 1, 0, STONE);
+        w.set_block(0, SKY, 0, WATER);
+        // One violent instruction: the heat of 450 K at once. The plateau
+        // absorbs it; the transition does not fire for free.
+        w.set_temp(0, SKY, 0, 450);
+        w.enqueue(0, SKY, 0);
+        w.step();
+        assert_eq!(w.get_block(0, SKY, 0), WATER);
+        // The valley sits at 1 480 m: the vaporisation line is 5 K lower.
+        assert_eq!(w.get_temp(0, SKY, 0), 368);
+        // The whole overshoot landed in the bill, so the plateau holds on.
+        assert!(w.latent_at(0, SKY, 0) > 3.0e8);
+    }
+
+    #[test]
+    fn a_valley_water_cell_boils_at_the_altitude_adjusted_plateau() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in [-1, 1] {
+            w.set_block(dx, SKY, 0, STONE);
+        }
+        for dz in [-1, 1] {
+            w.set_block(0, SKY, dz, STONE);
+        }
+        w.set_block(0, SKY - 1, 0, STONE);
+        w.set_block(0, SKY + 1, 0, STONE);
+        w.set_block(0, SKY, 0, WATER);
+        // 1000 K once: the overshoot past 368 K pays the vaporisation bill
+        // in the first pass; the queued pass then lands the flip at the
+        // valley plateau, 368 K (DECISIONS D35).
+        w.set_temp(0, SKY, 0, 1000);
+        w.enqueue(0, SKY, 0);
+        w.step();
+        w.step();
+        assert_eq!(w.get_block(0, SKY, 0), STEAM);
+        assert_eq!(w.get_temp(0, SKY, 0), 368);
+    }
+
+    #[test]
+    fn the_plateau_law_holds_on_reading_out() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in [-1, 1] {
+            w.set_block(dx, SKY, 0, STONE);
+        }
+        for dz in [-1, 1] {
+            w.set_block(0, SKY, dz, STONE);
+        }
+        w.set_block(0, SKY - 1, 0, STONE);
+        w.set_block(0, SKY + 1, 0, STONE);
+        w.set_block(0, SKY, 0, WATER);
+        w.set_temp(0, SKY, 0, 200);
+        w.enqueue(0, SKY, 0);
+        w.step();
+        assert_eq!(w.get_block(0, SKY, 0), WATER);
+        assert_eq!(w.get_temp(0, SKY, 0), 270);
+        assert!(w.latent_at(0, SKY, 0) < 0.0);
+    }
+
+    #[test]
+    fn a_sealed_ice_block_melts_next_to_lava_and_lands_at_the_threshold() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        // A sealed box: stone on the west/north/south/up, lava on the east face.
+        w.set_block(0, SKY - 1, 0, STONE);
+        w.set_block(0, SKY + 1, 0, STONE);
+        w.set_block(-1, SKY, 0, STONE);
+        w.set_block(0, SKY, -1, STONE);
+        w.set_block(0, SKY, 1, STONE);
+        w.set_block(1, SKY, 0, LAVA);
+        w.set_block(1, SKY - 1, 0, STONE);
+        w.set_block(0, SKY, 0, ICE);
+        let mut melted_at = None;
+        for tick in 1..=400 {
+            w.step();
+            if w.get_block(0, SKY, 0) != ICE {
+                melted_at = Some(tick);
+                break;
+            }
+        }
+        assert!(melted_at.is_some(), "lava must pay ice's fusion bill within 400 ticks");
+        assert_eq!(w.get_block(0, SKY, 0), WATER);
+        // It lands at the melt threshold (274 K) and warms from there by exactly the heat it pays for.
+        let landed = w.get_temp(0, SKY, 0);
+        assert!((274..=293).contains(&landed), "landed at {landed} K");
+    }
+
+    #[test]
+    fn a_sealed_steam_cell_condenses_and_lands_at_the_threshold() {
+        // The latent bill of an entire voxel of steam (rho .60 kg/m³ × 1 m³ ×
+        // 2.2695e6 J/kg) is ~1.36 MJ — far more than a handful of ticks of
+        // ambient cooling pays, which is exactly the point: condensation is a
+        // process with a price, not a moment. In a sealed stone room, the
+        // thinning law and the faces together pay it within the window here.
+        let mut w = World::new(4242);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    w.set_block(dx, SKY + dy, dz, STONE);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, STEAM);
+        w.set_temp(0, SKY, 0, mat(STEAM).spawn_k);
+        // Steam enters the worklist through the laws that create it (boil flip,
+        // lava+water); a direct set_block is the only test entry, so enqueue it
+        // exactly as those laws do — otherwise it never starts thinning.
+        w.enqueue(0, SKY, 0);
+        let mut condensed_at = None;
+        for tick in 1..=8000 {
+            w.step();
+            if w.get_block(0, SKY, 0) != STEAM {
+                condensed_at = Some(tick);
+                break;
+            }
+        }
+        assert!(condensed_at.is_some(), "steam must condense once its bill is paid; still steam after 8000 ticks");
+        assert_eq!(w.get_block(0, SKY, 0), WATER);
+        let landed = w.get_temp(0, SKY, 0);
+        assert!((360..=375).contains(&landed), "condensed at {landed} K, want ~368 K threshold");
+    }
+
+    #[test]
+    fn a_flame_ends_when_its_store_runs_out_never_sooner_never_immortal() {
+        let mut w = World::new(1313);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        // A bare flame with nothing flammable beside it still ends: the declared
+        // store (FIRE_FUEL_J) drains at the declared idle draw, so the clock is
+        // the chemistry, not a magic tick count.
+        w.set_block(0, SKY, 0, FIRE);
+        w.set_temp(0, SKY, 0, mat(FIRE).spawn_k);
+        let mut spent_at = None;
+        for tick in 1..=80 {
+            w.step();
+            if w.get_block(0, SKY, 0) != FIRE {
+                spent_at = Some(tick);
+                break;
+            }
+        }
+        assert!(spent_at.is_some(), "a flame without fuel must never be immortal");
+        let spent = spent_at.unwrap();
+        assert!(
+            (20..=40).contains(&spent),
+            "the declared store ended the flame after {spent} ticks (implied {:.1} s of burn at 1/12 s per tick)",
+            spent as f64 / 12.0
+        );
+        let end = w.get_block(0, SKY, 0);
+        assert!(end == ASH || end == AIR, "fire leaves ash or air, never a third thing");
+        assert_eq!(w.fuel_at(0, SKY, 0), 0.0, "the store is empty at SPENT");
+        // The events journal witnessed the spending, not a disappearance.
+        let spent_event = w.events.iter().find(|e| e.from == FIRE as u8 && e.to == ASH as u8 || e.from == FIRE as u8 && e.to == AIR as u8);
+        assert!(spent_event.is_some(), "the transformation to ash/air must be witnessed");
+    }
+
+    #[test]
+    fn combustion_books_closed_across_a_full_burn() {
+        // A complete life of a flame — kindled by lava, burning out to
+        // ash/air — must be payable entirely from chemical potential:
+        // every joule the closed books absorbed came out of the CHEMICAL
+        // book, and the account nets to zero over the whole burn (D32).
+        let mut w = World::new(1313);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        // A sealed stone room: the lava holds the room's heat in, so the
+        // flame's chemistry is what the account is asked to explain.
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    w.set_block(dx, SKY + dy, dz, STONE);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, LOG);
+        w.set_block(1, SKY, 0, LAVA);
+        // Seal the door with the room's own matter so no sea of lava escapes
+        // the room; the log ignites from the lava's heat all the same.
+        let mut burned_out = false;
+        for _ in 1..=2000 {
+            w.step();
+            if burned_out {
+                continue;
+            }
+            let cell = w.get_block(0, SKY, 0);
+            if cell != LOG && cell != FIRE {
+                burned_out = true;
+            }
+        }
+        assert!(burned_out, "the flame must burn out inside the window");
+        let closed = w.ledger.net_j() + w.ledger.chemical_j();
+        assert!(
+            closed.abs() <= 1.0e-6,
+            "closed books are not zero across a burn: net {} chemical {}",
+            w.ledger.net_j(),
+            w.ledger.chemical_j()
+        );
+        assert!(
+            w.ledger.chemical_j() < 0.0,
+            "combustion must debit chemical potential"
+        );
+        assert_eq!(w.ledger.refusals, 0, "no term may be refused");
+    }
+
+    #[test]
+    fn a_leaves_flame_burns_out_before_a_log_flame_in_the_same_room() {
+        // The D38 store is fuel-differentiated: dry foliage carries less
+        // chemical potential per cell than the log reference. Two identical
+        // sealed rooms prove the law end to end — the leaves flame dies
+        // strictly before the log flame under identical lava kindling.
+        fn burnt_out_ticks(kind: u16) -> u64 {
+            let mut w = World::new(777);
+            for cz in -1..=1 {
+                for cx in -1..=1 {
+                    w.ensure_chunk(cx, 0, cz);
+                }
+            }
+            w.set_player(0, 0);
+            const SKY: i32 = 80;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        w.set_block(dx, SKY + dy, dz, STONE);
+                    }
+                }
+            }
+            w.set_block(0, SKY, 0, kind);
+            w.set_block(1, SKY, 0, LAVA);
+            for t in 1..=4000u64 {
+                w.step();
+                // The cell passes fuel → FIRE → spent (ash or air). It starts
+                // as the fuel, so "left the FIRE state" must also require
+                // having left the fuel — the lava may take a few ticks to
+                // reach its neighbour (it flows every 3rd tick).
+                let cell = w.get_block(0, SKY, 0);
+                if cell != kind && cell != FIRE {
+                    return t;
+                }
+            }
+            panic!("the kindled cell never burned out");
+        }
+        let log = burnt_out_ticks(LOG);
+        let leaves = burnt_out_ticks(LEAVES);
+        assert!(
+            leaves < log,
+            "leaves ({leaves} ticks) did not burn out before log ({log} ticks)"
+        );
+    }
+
+    #[test]
+    fn a_live_scenario_books_its_own_faces() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                w.set_block(dx, SKY, dz, STONE);
+            }
+        }
+        w.set_block(-1, SKY + 1, 0, LAVA);
+        w.set_block(1, SKY + 1, 0, ICE);
+        w.set_block(0, SKY + 1, 1, WATER);
+        let before = w.ledger.digest();
+        for _ in 0..120 {
+            w.step();
+        }
+        assert!(w.ledger.faces > 0, "conduction must be booked");
+        assert_eq!(w.ledger.refusals, 0, "no term may be refused");
+        // Closed books: what matter took up equals what it gave up, and the
+        // net is zero to the precision of the compensated sum.
+        let gross = (w.ledger.absorbed_j() - w.ledger.released_j()).abs();
+        assert!(
+            gross <= 1.0e-6 * w.ledger.absorbed_j().max(1.0),
+            "gross imbalance {gross}"
+        );
+        assert!(w.ledger.net_j().abs() <= 1.0e-6, "net {}", w.ledger.net_j());
+        assert!(
+            w.ledger.entropy_j_k() > 0.0,
+            "heat crossing a gradient produces entropy"
+        );
+        assert!(w.ledger.open_terms > 0, "sources must be declared");
+        assert!(w.ledger.digest() != before);
+    }
+
+    #[test]
+    fn a_pulse_runs_thins_and_dies_with_its_source() {
+        let mut w = World::new(4242);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -6..=12 {
+            w.set_block(dx, SKY, 0, STONE);
+        }
+        w.set_block(0, SKY + 1, 0, FIRE);
+        for x in 1..=8 {
+            w.set_block(x, SKY + 1, 0, SIGNAL);
+        }
+        w.set_block(9, SKY + 1, 0, LAMP);
+        assert_eq!(w.get_data(1, SKY + 1, 0), 0);
+
+        for _ in 0..20 {
+            w.step();
+        }
+        let pulse: Vec<u8> = (1..=8).map(|x| w.get_data(x, SKY + 1, 0)).collect();
+        for (i, level) in pulse.iter().enumerate() {
+            assert!(*level > 0, "cell {} never carried the pulse", i + 1);
+            if i > 0 {
+                assert!(pulse[i - 1] >= *level, "the pulse did not thin down the line: {pulse:?}");
+            }
+        }
+        assert_eq!(w.get_data(9, SKY + 1, 0), 1, "the lamp did not answer the pulse");
+
+        w.set_block(0, SKY + 1, 0, AIR);
+        for _ in 0..40 {
+            w.step();
+        }
+        assert!((1..=8).all(|x| w.get_data(x, SKY + 1, 0) == 0), "the line did not go quiet");
+        assert_eq!(w.get_data(9, SKY + 1, 0), 0, "the lamp stayed lit without a source");
+    }
+
+    #[test]
+    fn a_latch_toggles_on_rising_edge_and_holds_between_pulses() {
+        // A one-bit memory: place a flame beside a 闩 and it flips; the flame
+        // dies; the bit holds. A fresh flame flips it back. The clock is the
+        // rising edge, never a timeout.
+        let mut w = World::new(7171);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    w.set_block(dx, SKY + dy, dz, STONE);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, LATCH);
+        w.set_block(1, SKY, 0, FIRE);
+        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        let mut flipped_up = false;
+        for _ in 1..=10 {
+            w.step();
+            if w.get_data(0, SKY, 0) & 1 == 1 {
+                flipped_up = true;
+                break;
+            }
+        }
+        assert!(flipped_up, "a rising edge beside the latch must flip its bit");
+        // Let the flame burn out inside the room; the latch must not forget.
+        let mut spent = false;
+        for _ in 1..=200 {
+            w.step();
+            let cell = w.get_block(1, SKY, 0);
+            if cell != FIRE {
+                spent = true;
+                break;
+            }
+        }
+        assert!(spent, "the flame must burn out inside the window");
+        for _ in 0..40 {
+            w.step();
+        }
+        assert!(w.get_data(0, SKY, 0) & 1 == 1, "the latch forgot once the pulse ended");
+        // A fresh flame is a new rising edge: the bit flips back.
+        w.set_block(1, SKY, 0, FIRE);
+        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        let mut flipped_down = false;
+        for _ in 1..=10 {
+            w.step();
+            if w.get_data(0, SKY, 0) & 1 == 0 {
+                flipped_down = true;
+                break;
+            }
+        }
+        assert!(flipped_down, "the second rising edge must flip the bit back");
+    }
+
+    #[test]
+    fn a_latch_drives_a_signal_chain_and_lamp_like_a_source() {
+        // The remembered bit is a pulse source: a chain of 脉 beside a flipped
+        // 闩 carries 15 from it, thins as usual, and a 灯 at the end answers.
+        let mut w = World::new(8181);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        for dx in -6..=12 {
+            w.set_block(dx, SKY, 0, STONE);
+        }
+        w.set_block(0, SKY + 1, 0, LATCH);
+        w.set_block(-1, SKY + 1, 0, FIRE); // flips the latch once
+        w.set_temp(-1, SKY + 1, 0, mat(FIRE).spawn_k);
+        w.enqueue(-1, SKY + 1, 0);
+        w.enqueue(0, SKY + 1, 0);
+        for x in 1..=4 {
+            w.set_block(x, SKY + 1, 0, SIGNAL);
+        }
+        w.set_block(5, SKY + 1, 0, LAMP);
+        for _ in 0..30 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY + 1, 0) & 1, 1, "the latch did not flip");
+        // Remove the flame; nothing feeds the chain now except the latch.
+        w.set_block(-1, SKY + 1, 0, AIR);
+        w.enqueue(-1, SKY + 1, 0);
+        w.enqueue(0, SKY + 1, 0);
+        let mut lit = 0u8;
+        for _ in 0..30 {
+            w.step();
+            if w.get_data(5, SKY + 1, 0) == 1 {
+                lit += 1;
+                break;
+            }
+        }
+        assert_eq!(lit, 1, "the lamp did not answer the latch");
+        assert!(
+            w.get_data(1, SKY + 1, 0) > 0,
+            "the chain beside a flipped latch must carry its pulse"
+        );
+    }
+
+    #[test]
+    fn a_gate_opens_only_where_two_pulses_meet() {
+        let mut w = World::new(5150);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        w.set_block(-1, SKY + 1, 0, FIRE);
+        w.set_block(1, SKY + 1, 0, SIGNAL);
+        w.set_block(0, SKY + 1, 0, GATE);
+        // One adjacent pulse: the gate stays shut.
+        for _ in 0..12 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY + 1, 0), 0);
+        // A second input, on the far side: the gate opens.
+        w.set_block(2, SKY + 1, 0, FIRE);
+        for _ in 0..4 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY + 1, 0), 1, "the gate did not count two pulses");
+    }
+
+    #[test]
+    fn information_state_pins_to_the_hash_and_the_save() {
+        let mut w = World::new(31337);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        w.set_block(0, SKY + 1, 0, FIRE);
+        w.set_block(1, SKY + 1, 0, SIGNAL);
+        let before = w.save();
+        for _ in 0..6 {
+            w.step();
+        }
+        assert_eq!(w.get_data(1, SKY + 1, 0), 15);
+        assert_ne!(w.save(), before, "the pulse is state and must be saved");
+        let save = w.save();
+        let mut w2 = World::new(1); // the save brings its own seed
+        assert!(w2.load(&save));
+        assert_eq!(w2.get_data(1, SKY + 1, 0), w.get_data(1, SKY + 1, 0));
+        assert_eq!(w2.save(), w.save());
+    }
+
+    #[test]
+    fn the_account_is_deterministic_for_a_seed() {
+        let run = || {
+            let mut w = World::new(999);
+            for cz in -1..=1 {
+                for cx in -1..=1 {
+                    w.ensure_chunk(cx, 0, cz);
+                }
+            }
+            w.set_player(0, 0);
+            w.set_block(0, 80, 0, LAVA);
+            w.set_block(1, 80, 0, STONE);
+            for _ in 0..60 {
+                w.step();
+            }
+            (w.ledger.digest(), w.ledger.faces, w.ledger.refusals)
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn a_cold_face_collects_dew_and_the_sun_burns_it_off() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        w.set_block(0, SKY, 0, STONE);
+        // Pre-dawn-conditioned face: below the dew point of the 293 K air
+        // above it (Td ≈ 291.3 K), the film collects, whole grams at a time.
+        w.set_temp(0, SKY, 0, 289);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..40 {
+            w.step();
+        }
+        let filmed = w.get_data(0, SKY, 0);
+        assert!(
+            filmed >= 20,
+            "a 289 K face under 293 K air gathered no dew (film {filmed} g)"
+        );
+        // Noon conditions: well above the dew point, the film evaporates and
+        // the face is chilled by the row's own declared latent heat.
+        w.set_temp(0, SKY, 0, 310);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..400 {
+            w.step();
+        }
+        let after = w.get_data(0, SKY, 0);
+        assert_eq!(after, 0, "a 310 K face kept its film ({after} g)");
+        // The account carried both directions; nothing was refused.
+        let refusals = w.ledger.refusals;
+        let terms = w.ledger.open_terms;
+        assert_eq!(refusals, 0);
+        assert!(terms > 0);
+    }
+
+    #[test]
+    fn the_kernel_clock_starts_at_dawn_and_wraps_the_day() {
+        use crate::world::{scene_tod, DAY_LENGTH_TICKS, START_TOD};
+        assert!((scene_tod(0) - START_TOD).abs() < 1.0e-12);
+        assert!((scene_tod(DAY_LENGTH_TICKS) - START_TOD).abs() < 1.0e-12);
+        assert!((scene_tod(DAY_LENGTH_TICKS / 4) - (START_TOD + 0.25)).abs() < 1.0e-12);
+        assert!((scene_tod(DAY_LENGTH_TICKS * 3) - START_TOD).abs() < 1.0e-10);
+        // Full cycle: two days later the dawn returns to within float noise.
+        assert!((scene_tod(DAY_LENGTH_TICKS * 2) - scene_tod(0)).abs() < 1.0e-10);
+    }
+
+    #[test]
+    fn a_sky_exposed_face_tracks_the_sun_across_one_committed_day() {
+        use crate::world::DAY_LENGTH_TICKS;
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80; // above the declared terrain band in this scenario
+        w.set_block(0, SKY, 0, STONE);
+        // The tick at which the scene's clock reads noon (0.5): tod(518) is
+        // the closest a 1/2880 grid lands to it.
+        use crate::world::START_TOD;
+        let noon_tick = ((0.5 - START_TOD) * DAY_LENGTH_TICKS as f64).round() as u64;
+        let mut peak = f64::NEG_INFINITY;
+        let mut trough = f64::INFINITY;
+        let mut at_noon = None;
+        for t in 0..DAY_LENGTH_TICKS {
+            w.step();
+            let temp = w.get_temp(0, SKY, 0) as f64;
+            peak = peak.max(temp);
+            trough = trough.min(temp);
+            if t == noon_tick {
+                at_noon = Some(temp);
+            }
+        }
+        // The swing is real and visible at the declared calibration — the
+        // calibration exists so the noon/night distinction is not dead state.
+        assert!(
+            peak - trough >= 2.0,
+            "the valley barely noticed the sun: peak {peak} K, trough {trough} K"
+        );
+        // Day 80 spring noon on open dark matter sits ABOVE the 293 K
+        // reference the rest of the world shares.
+        assert!(
+            at_noon.expect("noon tick within the day") > 293.0,
+            "the noon face did not warm above the reference"
+        );
+        // The account carries the exchange: OPEN terms for sun in, sky out
+        // and the film, nothing refused (unknown-emissivity matter sits out
+        // silently). The signed sum may be negative in a clear-sky valley —
+        // the night sky can take more than the noon sun gives on day one —
+        // so the honest assertions are terms booked and nothing refused.
+        let open_terms = w.ledger.open_terms;
+        let refusals = w.ledger.refusals;
+        let open_j = w.ledger.open_j.value();
+        assert!(open_terms > 0, "the sun/sky books were never written");
+        assert!(open_j.is_finite());
+        assert_eq!(refusals, 0);
     }
 }

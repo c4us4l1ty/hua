@@ -98,3 +98,66 @@ the tick rate. Refuse to measure: "fun", "immersion", or any adjective that has 
 
 See [`PERFORMANCE.md`](PERFORMANCE.md) for the budgets and [`DECISIONS.md`](DECISIONS.md) for what
 is authoritative.
+
+## 8. Phase 2 opening (current state, 2027-01-01)
+
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Eleven Phase-2
+increments exist today:
+
+1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
+   moves exactly what the law moves; fire/lava source terms and the known approximations are
+   named OPEN declarations, not hidden exceptions.
+2. Information starts as three declared control rows in the hand: `脉` carries a pulse level, `灯`
+   answers one pulse, `门` opens where two meet. They are dispatched by the material table, saved,
+   hashed and replayable. They are not "redstone for Hua" and not yet memory/computation; they are
+   the smallest primitive set that makes information a thing in the world.
+3. The fire and heat arc (D28–D31): phase change pays its latent bill at pinned plateaus, a flame is
+   a finite chemical store that ends under `SPENT`, the heat pass is honestly substepped, and the
+   steam thinning law is real rather than a no-op.
+4. Combustion chemical energy is booked closed (D32): every joule a burn pays into heat is a closed
+   CHEMICAL→ENERGY transfer, the books net to zero across a full burn, and the leftover losses are
+   named declarations, not hidden exceptions.
+5. Information memory has its first cell (D33): `闩`, a rising-edge flip-flop. One pulse flips it,
+   the bit holds between pulses, and it drives honest circuits of the existing pulse machinery.
+   Registers, branching composition and automation are open rungs.
+6. The surface-environment readings exist (D34): local gravity by place and altitude (Somigliana
+   normal gravity plus free-air), water's boiling point at the ISA pressure, the Magnus humidity
+   ceiling and dew point at the ISA temperature, all exposed tool-side against altitude.
+7. The first reading has earned its law (D35): the scene declares its absolute altitude (the
+   valley bowl at 1 400 m, 1 voxel = 1 m — the same declared location/date calibration as the
+   sun), and water's vaporisation line now rides the water Clausius–Clapeyron slope against the
+   ISA pressure at the cell's altitude. In this valley water boils at 368 K — exactly where the
+   steam condense pin already sat, so in the valley both branches read the one saturation line.
+8. The valley breathes (D36): the kernel owns the clock — the time of day is derived from the
+   world's tick counter and the client renders the sun the laws feel, not a second, drifting
+   clock. Clear-sky sunlight warms the one sky-facing face of each column in the gameplay
+   neighbourhood; every exposed face pays the blackbody exchange with the effective night sky.
+   Both terms are booked OPEN, one named entry per side per tick. A dark stone face under the
+   day-80 sun swings through a committed game day — 293 K at dawn to a ~305 K afternoon plateau
+   and back to ~297 K by the next dawn at the declared calibration — and matter finally has a
+   thermal rhythm the laws and the books can feel.
+9. The valley's dew (D37): faces open to the pre-dawn sky cool below the valley's dew point and
+   take on a film of water, gram by gram; their evaporation at noon pays the water row's own
+   latent heat and chills the face. The film is real state (whole grams in the cell's `data`
+   byte on non-plant solid rows, saved and hashed), the mass is booked OPEN
+   (`atmospheric moisture (declared)` — the air's humidity is not the world's), and the wet face
+   glistens. Frost cannot form here — nothing in the committed scene gets near 273 K — and the
+   laws panel says so. Fusion stays pressure-independent and un-shifted.
+10. The flame knows what it burns (D38): the valley declares 1 voxel = 1 m (D35), so a kindled
+   cell carries its row's declared density in kilograms; multiplied by a declared per-row
+   enthalpy of combustion (Assumed-class literature ballpark — dry pine 18 MJ/kg, dry foliage/
+   grass 17, oily seed 19) and scaled to the D29 log anchor, a torch of tall grass flashes out in
+   fewer ticks than a log, and a plank outburns the log it was sawn from. The books, the plateau
+   hold, the 24-tick reference clock and the reload rule are all unchanged; the anchor remains
+   the anchor.
+11. The water row stops being an approximation (D39): its density, specific heat, thermal
+   conductivity and vaporisation enthalpy are derived from a cited, checkable equation of state
+   (CoolProp 8.2.0, default `Water` EOS) at a declared state point — and the latent enthalpy is
+   derived at the valley's altitude-adjusted boiling point (368.15 K), not the sea-level
+   reference. The fusion enthalpy and the surface emissivity stay honestly `Assumed` (the method
+   has no solid phase; no EOS supplies emissivity). Provenance is now part of the law: one row
+   derived, guarded by test, and no row anywhere may claim measurement without a pinned source.
+
+The Book still asks for the six natural transformations it always asked; the control rows are
+starter matter so they are discoverable objects rather than hidden quest rewards. The progression
+principle remains knowledge, not levels.

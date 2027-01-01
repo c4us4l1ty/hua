@@ -174,6 +174,10 @@ export class InputManager {
   private slotFor(code: string): number {
     if (code === 'Minus') return 10;
     if (code === 'Equal') return 11;
+    if (code === 'BracketLeft') return 12;
+    if (code === 'BracketRight') return 13;
+    if (code === 'Backslash') return 14;
+    if (code === 'Semicolon') return 15;
     const m = /^(?:Digit|Numpad)([0-9])$/.exec(code);
     return m ? (Number(m[1]) + 9) % 10 : -1;
   }

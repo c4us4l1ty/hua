@@ -14,7 +14,7 @@ const ok = (name, cond) => {
 
 ok(`chunk_size = 16`, ex.hua_chunk_size() === 16);
 ok(`version = ${ex.hua_version()}`, ex.hua_version() === 1);
-ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 27);
+ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 31);
 ok('golden export present (hua_golden_hash)', typeof ex.hua_golden_hash === 'function');
 ok('closure exports present (hua_material_rows/hua_set_temp)',
   typeof ex.hua_material_rows === 'function' && typeof ex.hua_set_temp === 'function' && ex.hua_material_stride() === 24);
@@ -52,10 +52,10 @@ function meshOf(w, cx, cy, cz) {
 
 // Material flags: 1 solid, 2 opaque, 4 blend, 8 liquid, 16 gravity, 32 plant.
 {
-  const p = ex.hua_alloc(27);
-  ex.hua_block_flags(p, 27);
-  const flags = new Uint8Array(mem(), p, 27).slice();
-  ex.hua_free(p, 27);
+  const p = ex.hua_alloc(31);
+  ex.hua_block_flags(p, 31);
+  const flags = new Uint8Array(mem(), p, 31).slice();
+  ex.hua_free(p, 31);
   ok('bedrock solid+opaque', (flags[20] & 3) === 3);
   ok('air neither', flags[0] === 0);
   ok('water liquid, not solid', (flags[5] & 8) !== 0 && (flags[5] & 1) === 0);

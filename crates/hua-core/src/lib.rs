@@ -12,6 +12,9 @@ mod far;
 /// `examples/golden.rs` runs the identical code the wasm export below runs;
 /// the game itself never calls it.
 pub mod golden;
+/// The conservation account: what the laws moved, and what they declared.
+/// Public so `examples/ledger.rs` runs the same code the wasm export does.
+pub mod ledger;
 mod mesh;
 mod noise;
 mod paint;
@@ -26,6 +29,7 @@ mod shade;
 mod sim;
 mod sky;
 mod synth;
+mod thermo;
 mod view;
 mod world;
 
@@ -269,6 +273,52 @@ pub extern "C" fn hua_standard_atmosphere(
     6
 }
 
+/// Number of f64 values written by `hua_surface_env`.
+#[no_mangle]
+pub extern "C" fn hua_surface_env_stride() -> i32 {
+    6
+}
+
+/// Tool-facing surface-environment reading at a place and altitude.
+/// Inputs: geodetic latitude (degrees), geometric altitude above the ellipsoid
+/// (metre), relative humidity (fraction, 0..1]. Writes gravity (m/s^2), ISA
+/// pressure (Pa), ISA temperature (K), water boiling point (K, at that
+/// pressure), Magnus saturation pressure at the ISA temperature (Pa) and dew
+/// point (K, at that temperature and RH). Declared over 0..=5 000 m; returns
+/// zero outside that or on non-finite input. A reference reading, not local
+/// weather; no Hua law consumes it yet.
+#[no_mangle]
+pub extern "C" fn hua_surface_env(
+    latitude_deg: f64,
+    altitude_m: f64,
+    relative_humidity: f64,
+    out: *mut f64,
+    cap: i32,
+) -> i32 {
+    if out.is_null() || cap < 6 {
+        return 0;
+    }
+    let Some(env) = physics::surface_environment(latitude_deg, altitude_m, relative_humidity)
+    else {
+        return 0;
+    };
+    let values = [
+        env.gravity_ms2,
+        env.pressure_pa,
+        env.temperature_k,
+        env.boiling_point_k,
+        env.humidity_saturation_pressure_pa,
+        env.dew_point_k,
+    ];
+    if values.iter().any(|v| !v.is_finite()) {
+        return 0;
+    }
+    unsafe {
+        slice::from_raw_parts_mut(out, 6).copy_from_slice(&values);
+    }
+    6
+}
+
 /// Number of f64 values written by `hua_solar_state`.
 #[no_mangle]
 pub extern "C" fn hua_solar_stride() -> i32 {
@@ -472,6 +522,16 @@ pub extern "C" fn hua_tick(w: *mut World, n: u32) {
     }
 }
 
+/// The world's time of day, derived from its own tick counter — the sun the
+/// laws absorb is the same sun the renderer draws. 0 midnight .. 1 midnight.
+#[no_mangle]
+pub extern "C" fn hua_tod(w: *const World) -> f64 {
+    match unsafe { w.as_ref() } {
+        Some(w) => crate::world::scene_tod(w.tick),
+        None => f64::NAN,
+    }
+}
+
 /// Drain witnessed transformations into `out` as 6 i32 each
 /// (x, y, z, from, to, cause). Returns how many were written.
 #[no_mangle]
@@ -609,6 +669,8 @@ pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
             fold(&mut h, c.glow[i] as u64);
             fold(&mut h, (c.temp[i] as u16) as u64);
             fold(&mut h, c.temp_residual[i].to_bits());
+            fold(&mut h, c.latent[i].to_bits());
+            fold(&mut h, c.fuel[i].to_bits());
             fold(&mut h, c.data[i] as u64);
         }
         for word in c.shaped {
@@ -626,6 +688,84 @@ pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
 #[no_mangle]
 pub extern "C" fn hua_golden_hash(seed: u32) -> u64 {
     golden::scenario_hash(seed as u64)
+}
+
+// ------------------------------------------------------------ conservation books
+
+/// Number of f64 values written by `hua_ledger_read`.
+#[no_mangle]
+pub extern "C" fn hua_ledger_stride() -> i32 {
+    9
+}
+
+/// Tool-facing conservation reading. Row layout is `[net, absorbed, released,
+/// open, entropy, faces, open terms, refusals, chemical]`. Counts are f64; they are exact
+/// below 2^53, well beyond a live world's run length. The closed ENERGY book
+/// (`net`) is zero for conduction and carries the combustion transfers (D32),
+/// so the closure invariant is `net + chemical == 0`. `open` carries terms the
+/// laws declare as not conserved (sources, radiated light, numerical clamps)
+/// each under a cause name.
+/// Read-only and additive; the game never calls it.
+#[no_mangle]
+pub extern "C" fn hua_ledger_read(w: *const World, out: *mut f64, cap: i32) -> i32 {
+    let w = match unsafe { w.as_ref() } {
+        Some(w) => w,
+        None => return 0,
+    };
+    if out.is_null() || cap < 9 {
+        return 0;
+    }
+    let row = unsafe { slice::from_raw_parts_mut(out, 9) };
+    let l = &w.ledger;
+    row.copy_from_slice(&[
+        l.net_j(),
+        l.absorbed_j(),
+        l.released_j(),
+        l.open_j(),
+        l.entropy_j_k(),
+        l.faces as f64,
+        l.open_terms as f64,
+        l.refusals as f64,
+        l.chemical_j(),
+    ]);
+    9
+}
+
+/// A deterministic digest of the conservation account, for cross-target gates.
+#[no_mangle]
+pub extern "C" fn hua_ledger_digest(w: *const World) -> u64 {
+    unsafe { w.as_ref() }.map_or(0, |w| w.ledger.digest())
+}
+
+/// Tool-facing conservation reading for the golden scenario (seed → 600 scripted
+/// ticks). Runs the same `golden::scenario_world` the hash gate runs, so the tool
+/// never has to restate the scenario. The game never calls this; `examples/ledger.rs`
+/// is the native side. Row layout is `hua_ledger_read`'s.
+#[no_mangle]
+pub extern "C" fn hua_golden_ledger_read(seed: u32, out: *mut f64, cap: i32) -> i32 {
+    if out.is_null() || cap < 9 {
+        return 0;
+    }
+    let ledger = golden::ledger_receipt(seed as u64);
+    let row = unsafe { slice::from_raw_parts_mut(out, 9) };
+    row.copy_from_slice(&[
+        ledger.net_j(),
+        ledger.absorbed_j(),
+        ledger.released_j(),
+        ledger.open_j(),
+        ledger.entropy_j_k(),
+        ledger.faces as f64,
+        ledger.open_terms as f64,
+        ledger.refusals as f64,
+        ledger.chemical_j(),
+    ]);
+    9
+}
+
+/// A deterministic digest of the golden scenario's conservation account.
+#[no_mangle]
+pub extern "C" fn hua_golden_ledger_digest(seed: u32) -> u64 {
+    golden::ledger_receipt(seed as u64).digest()
 }
 
 // ------------------------------------------------------------ player

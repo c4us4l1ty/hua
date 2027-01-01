@@ -21,9 +21,9 @@ From the brief, made concrete:
 | --- | --- | --- |
 | **Matter** | Blocks with composition, phase, structure, properties. | Stone, water, wood, ore, sand. |
 | **Energy** | Heat + light stored per block, transferred by conduction and radiation. | Lava heats stone; fire heats air. |
-| **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints. | Fire + wood → burn; water + lava → steam + stone. |
+| **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints, and pulse transduction. | Fire + wood → burn; water + lava → steam + stone; fire + signal → a level that thins as it travels. |
 | **Life** | Growth and replication under conditions (light, water, soil). | Seeds become plants; plants spread. |
-| **Information** | *Deferred.* Memory/computation/control are post-slice. | — |
+| **Information** | *Second pass built.* `SIGNAL` carries a level 0..15 in `data[]`, `GATE` counts two pulses, `LAMP` answers one; fire and lava are the sources (15); `闩` LATCH is a rising-edge one-bit memory (D33). The level and the bit are state, saved and hashed. Programmable logic, registers, branching composition and automation are not built yet. | A latch holds its bit between pulses and drives a lamp chain. |
 | **Time** | A fixed integer tick; causality is the tick order. | Deterministic replay. |
 
 ## 2. The material table (the authored budget)
@@ -32,7 +32,11 @@ A block type is **one row**, never a module. Physical properties are not free-fo
 each must be measured, derived by a named model, or explicitly labelled `Assumed` with its basis and
 uncertainty; an unknown value stays `Unknown`. The current table's 0..255 heat fields are game-scale
 calibrations, **not measurements**. The SI fields in `Mat::physical` now drive the heat solver's
-energy-conserving face exchange through `α = k / (ρ·cp)` and `rho*cp` capacity. A zero legacy
+energy-conserving face exchange through `α = k / (ρ·cp)` and `rho*cp` capacity. As of
+DECISIONS D39 the water row is derived from a cited equation of state at a declared state
+point (density/cp/k via CoolProp 8.2.0, default `Water` EOS; the vaporisation enthalpy at the
+valley's altitude-adjusted T_sat), with fusion and liquid-surface emissivity honestly retained
+as `Assumed`; no row claims measurement until a source revision is pinned. A zero legacy
 conductivity on a gas row selects the explicitly declared game-scale gas multiplier; it does not
 erase the physical SI reading.
 
@@ -43,10 +47,10 @@ Gameplay and physical fields as built in `crates/hua-core/src/blocks.rs` (policy
 | --- | --- | --- |
 | `kind` | SOLID / LIQUID / GAS / FIRE — which sim processor runs | LIQUID |
 | `solid` / `opaque` / `blend` / `liquid` | blocks movement / culls faces + blocks light / transparent pass / mesh + swimming | false / false / true / true |
-| `flammable` | 0..255 fuel value | 0 |
+| `flammable` | 0..255 fuel value; the kindled flame's chemical store is its row's mass (ρ × declared 1 m³ voxel) × declared enthalpy of combustion, scaled to the log anchor (D38, Assumed-class literature ballpark — not a bench measurement) | 0 |
 | `hardness` | 0 instant … 255 unbreakable | 0 |
 | `conductivity` / `heat_capacity` | legacy 0..255 gameplay calibrations; zero conductivity selects the declared gas approximation | 80 / 255 |
-| `melt`→`melt_to`, `boil`→`boil_to` | K threshold + target id at/above it; 0 = never | — / 373→steam |
+| `melt`→`melt_to`, `boil`→`boil_to` | K threshold + target id at/above it; 0 = never | — / 373→steam (sea-level row; the valley rides the altitude-adjusted line, 368 K — see DECISIONS D35) |
 | `freeze`→`freeze_to` | K threshold + target id at/below it (freeze/condense/set); hysteresis lives in these rows | 270→ice |
 | `emissive` | 0..15 light level | 0 |
 | `source_k` / `spawn_k` | temperature held while existing / temperature at creation; 0 = none / ambient | 0 / 0 |
@@ -69,6 +73,9 @@ The current bulk uncertainties are declared calibration bounds (10% for density/
 0.05 for emissivity), not fitted measurement errors. `hua_material_physics_rows` exposes value,
 sigma and provenance code; the original 24-i32 gameplay row is unchanged.
 
+Rows 27–29 (`SIGNAL`, `LAMP`, `GATE`) are the first declared control primitives, not minerals or
+living matter; their bulk fields are explicitly labelled `game-control-primitive-*-approximation`.
+
 The **authored budget** is roughly 20–40 block rows and a rule set of similar size. Everything the
 player can see, mine, burn, flood or grow is a *consequence* of that table; game-only fields such as
 hardness and fuel remain explicitly `Assumed`, not measurements.
@@ -87,6 +94,7 @@ Each rule is a function of a block and its 6 (or 26) neighbours.
 | **Combustion** | Flammable block at temperature ≥ ignition, adjacent to fire | Ignites; burns to air/ash; emits heat + light. |
 | **Fire spread** | Fire adjacent to flammable | Propagates with probability ∝ fuel. |
 | **Fire death** | Fire with no fuel, or adjacent to water | Extinguishes; may leave smoke/ember. |
+| **Information** | Adjacent pulse source, line, gate or lamp | A pulse feeds 15 at a source, thins one cell; a gate opens at two; a lamp lights on one. |
 | **Cooling** | Hot block adjacent to cold/space | Loses heat; lava → stone/obsidian. |
 | **Growth** | Seed on soil, with water and light, after N ticks | Grows a plant; may spread a seed. |
 
@@ -115,7 +123,7 @@ seed → terrain → resources exposed
      → phase change → steam, ice, lava, stone
      → growth → food, wood, ecosystem
      → the player's constructions
-     → (later) information, automation, civilization
+     → information (first pass: pulse/gate/lamp) → automation, civilization
 ```
 
 Each arrow is a **test site**: the rung's output must be observable in play, or the rung above it is

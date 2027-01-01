@@ -973,3 +973,17 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
 - **Honest meter:** the inverter works only when it drives non-emitting matter. No directed
   faces, no read-out, no register wider than two bits, and the browser look of the new slot is
   not checked in this sandbox.
+
+### 2027-01-01 (Phase 3 rung P3.2 — directed faces, increment 16)
+- **The rung:** the fix for D43's finding. An inverter now has a facing, and a facing inverter
+  drives only its front and reads only its back. Set by the hand: the inverter faces the face the
+  player aimed at. Decision row D44.
+- **The gate, met:** a three-inverter chain across wires computes NOT for both inputs; a lone
+  directed inverter that drives a wire it cannot hear stays stable (the D43 pair oscillated
+  undirected); the facing survives the data byte; a hand-placed inverter faces the aimed-at face.
+- **A mistake, kept:** the first chain test used a flame as its input, which burned out by tick
+  ~25. The law was right; the test held its input too briefly. It now uses standing lava.
+- **Gate:** native 73/73 (4 new); golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak
+  `287ea1e8ce3afd6c`, closure 95, asks, perf, replay all UNCHANGED; wasm 322,323 bytes.
+- **Honest meter:** wires are still undirected, and the facing is not drawn on the block.
+

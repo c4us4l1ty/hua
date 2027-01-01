@@ -364,7 +364,17 @@ impl Player {
         }
         Self::edit(w, at, id);
         // Nothing takes beyond the edge of the world.
-        (block_at(w, at) == id).then_some((at, id))
+        if block_at(w, at) != id {
+            return None;
+        }
+        // An inverter set against a face faces away from it: it reads the
+        // block the hand aimed at and drives the far side, so it cannot hear
+        // its own output. The level is settled by the sim on its next look.
+        if mat(id).kind == KIND_NOT && n != [0, 0, 0] {
+            w.set_data(at[0], at[1], at[2], not_data(false, n));
+            w.enqueue(at[0], at[1], at[2]);
+        }
+        Some((at, id))
     }
 }
 
@@ -404,4 +414,47 @@ fn raycast(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hand_placed_inverter_faces_away_from_the_block_it_is_set_against() {
+        // Whichever way the camera's pitch sign runs, the hand aims at the
+        // floor; the inverter it places must face the face it aimed at.
+        const SKY: i32 = 80;
+        let mut w = World::new(9981);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                w.set_block(dx, SKY - 1, dz, STONE);
+            }
+        }
+        let mut p = Player::new(&w);
+        p.pos = [0.5, SKY as f64 + 1.0, 0.5];
+        let mut aimed = None;
+        for pitch in [-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2] {
+            p.pitch = pitch;
+            if let Some(a) = p.aim(&w) {
+                aimed = Some(a);
+                break;
+            }
+        }
+        let (hit, n) = aimed.expect("looking straight up or down must hit the floor");
+        let (at, id) = p.place(&mut w, NOT).expect("the inverter is placed");
+        assert_eq!(id, NOT);
+        assert_eq!(at, [hit[0] + n[0], hit[1] + n[1], hit[2] + n[2]], "placed in the aimed-at cell");
+        assert_eq!(
+            crate::blocks::not_facing(w.get_data(at[0], at[1], at[2])),
+            Some(n),
+            "it faces away from the block the hand aimed at"
+        );
+    }
 }

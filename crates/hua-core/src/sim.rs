@@ -746,6 +746,32 @@ impl World {
         }
     }
 
+    /// The level `src` delivers to the cell `reader`, with direction: a
+    /// directed inverter outputs only toward its facing, and reads only from
+    /// the side opposite it, so it never hears its own output. Undirected
+    /// cells (no facing) behave as they always have.
+    fn feeds(&self, reader: (i32, i32, i32), src: (i32, i32, i32)) -> u8 {
+        let (rx, ry, rz) = reader;
+        let (sx, sy, sz) = src;
+        if mat(self.get_block(rx, ry, rz)).kind == KIND_NOT {
+            if let Some(f) = not_facing(self.get_data(rx, ry, rz)) {
+                if (sx, sy, sz) != (rx - f[0], ry - f[1], rz - f[2]) {
+                    return 0;
+                }
+            }
+        }
+        let sid = self.get_block(sx, sy, sz);
+        let sd = self.get_data(sx, sy, sz);
+        if mat(sid).kind == KIND_NOT {
+            if let Some(f) = not_facing(sd) {
+                if (sx + f[0], sy + f[1], sz + f[2]) != (rx, ry, rz) {
+                    return 0;
+                }
+            }
+        }
+        self.pulse_input(sid, sd)
+    }
+
     fn process_information(&mut self, x: i32, y: i32, z: i32) {
         let id = self.get_block(x, y, z);
         let kind = mat(id).kind;
@@ -753,7 +779,7 @@ impl World {
             let mut best = 0u8;
             for (nx, ny, nz) in neighbors6(x, y, z) {
                 let nid = self.get_block(nx, ny, nz);
-                let level = self.pulse_input(nid, self.get_data(nx, ny, nz));
+                let level = self.feeds((x, y, z), (nx, ny, nz));
                 if level == 0 {
                     continue;
                 }
@@ -785,7 +811,7 @@ impl World {
         if kind == KIND_LATCH {
             let mut inputs = 0u8;
             for (nx, ny, nz) in neighbors6(x, y, z) {
-                if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                if self.feeds((x, y, z), (nx, ny, nz)) > 0 {
                     inputs = inputs.saturating_add(1);
                 }
             }
@@ -814,7 +840,7 @@ impl World {
         if kind == KIND_COUNTER {
             let mut inputs = 0u8;
             for (nx, ny, nz) in neighbors6(x, y, z) {
-                if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                if self.feeds((x, y, z), (nx, ny, nz)) > 0 {
                     inputs = inputs.saturating_add(1);
                 }
             }
@@ -837,7 +863,7 @@ impl World {
 
         let mut inputs = 0u8;
         for (nx, ny, nz) in neighbors6(x, y, z) {
-            if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+            if self.feeds((x, y, z), (nx, ny, nz)) > 0 {
                 inputs = inputs.saturating_add(1);
             }
         }
@@ -847,14 +873,16 @@ impl World {
         if kind == KIND_NOT {
             let mut inputs = 0u8;
             for (nx, ny, nz) in neighbors6(x, y, z) {
-                if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                if self.feeds((x, y, z), (nx, ny, nz)) > 0 {
                     inputs = inputs.saturating_add(1);
                 }
             }
             let lit = inputs == 0;
-            let current = self.get_data(x, y, z) & 1;
-            if u8::from(lit) != current {
-                self.set_data(x, y, z, u8::from(lit));
+            let current = self.get_data(x, y, z);
+            // Bit 0 is the output; bits 1-3 carry the facing and are kept.
+            let next = (current & 0b1110) | u8::from(lit);
+            if next != current {
+                self.set_data(x, y, z, next);
                 self.enqueue(x, y, z);
                 for (nx, ny, nz) in neighbors6(x, y, z) {
                     self.enqueue(nx, ny, nz);
@@ -2375,5 +2403,92 @@ mod tests {
         let trace = trace_inverter(&mut w, 200);
         let rising = trace[64..].windows(2).filter(|p| p[0] == 0 && p[1] == 1).count();
         assert!(rising >= 5, "a self-driven inverter must keep switching, got {rising}");
+    }
+
+    /// A sealed stone room spanning x in -4..=7 around the origin, at SKY.
+    fn directed_room(seed: u64) -> World {
+        let mut w = World::new(seed);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        for dx in -4..=7 {
+            for dy in -1..=2 {
+                for dz in -2..=2 {
+                    w.set_block(dx, 80 + dy, dz, STONE);
+                }
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn a_directed_inverter_drives_a_wire_without_hearing_it() {
+        // The undirected pair oscillates (P3.1). Facing the inverter at the
+        // wire separates the two: it reads only its back side, which is
+        // stone here, so it stays lit and the wire holds its lit level.
+        const SKY: i32 = 80;
+        let mut w = directed_room(9961);
+        w.set_block(0, SKY, 0, NOT);
+        w.set_data(0, SKY, 0, not_data(false, [1, 0, 0]));
+        w.set_block(1, SKY, 0, SIGNAL);
+        w.enqueue(0, SKY, 0);
+        w.enqueue(1, SKY, 0);
+        let trace = trace_inverter(&mut w, 200);
+        assert!(trace[64..].iter().all(|&b| b == 1), "a directed inverter with a quiet back stays lit");
+        assert!(w.get_data(1, SKY, 0) > 0, "the wire it drives carries its pulse");
+    }
+
+    #[test]
+    fn a_chain_of_three_directed_inverters_computes_not_across_wires() {
+        // input -> wire -> NOT -> wire -> NOT -> wire -> NOT -> lamp.
+        // Three inversions: the lamp is lit exactly when the input is quiet.
+        // Every inverter faces down the chain, so no stage hears its own
+        // output; the wires carry the pulse between stages.
+        const SKY: i32 = 80;
+        for input in [false, true] {
+            let mut w = directed_room(9970);
+            // Lava is a standing heat source, so the input holds for the whole
+            // run; a bare flame burns out and would change the answer.
+            if input {
+                w.set_block(-2, SKY, 0, LAVA);
+                w.set_temp(-2, SKY, 0, mat(LAVA).spawn_k);
+            }
+            w.set_block(-1, SKY, 0, SIGNAL);
+            w.set_block(0, SKY, 0, NOT);
+            w.set_data(0, SKY, 0, not_data(false, [1, 0, 0]));
+            w.set_block(1, SKY, 0, SIGNAL);
+            w.set_block(2, SKY, 0, NOT);
+            w.set_data(2, SKY, 0, not_data(false, [1, 0, 0]));
+            w.set_block(3, SKY, 0, SIGNAL);
+            w.set_block(4, SKY, 0, NOT);
+            w.set_data(4, SKY, 0, not_data(false, [1, 0, 0]));
+            w.set_block(5, SKY, 0, LAMP);
+            for x in -2..=5 {
+                w.enqueue(x, SKY, 0);
+            }
+            for _ in 0..80 {
+                w.step();
+            }
+            let lamp = w.get_data(5, SKY, 0) == 1;
+            assert_eq!(lamp, !input, "input {input}: the three-inverter chain must compute NOT");
+        }
+    }
+
+    #[test]
+    fn an_inverter_facing_round_trips_through_its_data_byte() {
+        for f in FACINGS {
+            for lit in [false, true] {
+                let d = not_data(lit, f);
+                assert_eq!(d & 1 == 1, lit, "the output bit is its own");
+                assert_eq!(not_facing(d), Some(f), "the facing survives the byte");
+            }
+        }
+        assert_eq!(not_facing(0), None, "no facing is undirected");
+        assert_eq!(not_facing(1), None, "a lone output bit is undirected");
+        assert_eq!(not_data(true, [2, 0, 0]), 1, "a non-facing vector is undirected, not a facing");
+        assert!(FACINGS.iter().all(|f| not_data(false, *f) >> 1 <= 6), "codes fit in three bits");
     }
 }

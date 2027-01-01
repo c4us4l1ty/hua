@@ -65,6 +65,28 @@ pub const KIND_COUNTER: u8 = 8;
 /// is what makes NOT + GATE complete and an odd loop of inverters a clock.
 pub const KIND_NOT: u8 = 9;
 
+/// The six directions a directed inverter can face (its output side).
+/// `data` bits 1-3 hold `index + 1` for the facing; 0 means no facing, and
+/// such an inverter is undirected (it reads and drives every neighbour).
+pub const FACINGS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+
+/// The facing an inverter's `data` byte declares, or `None` if it has none.
+#[inline]
+pub fn not_facing(data: u8) -> Option<[i32; 3]> {
+    match (data >> 1) & 7 {
+        0 => None,
+        c => FACINGS.get(c as usize - 1).copied(),
+    }
+}
+
+/// The `data` byte of an inverter with output `lit` and output side `facing`.
+/// A vector that is not one of `FACINGS` yields no facing (undirected).
+#[inline]
+pub fn not_data(lit: bool, facing: [i32; 3]) -> u8 {
+    let code = FACINGS.iter().position(|f| *f == facing).map_or(0, |i| i as u8 + 1);
+    (code << 1) | u8::from(lit)
+}
+
 /// SI bulk properties and their provenance. These are data, not permission to
 /// call an assumed bulk approximation a measurement. The legacy heat fields
 /// below remain separate until the simulation is deliberately migrated.

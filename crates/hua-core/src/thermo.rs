@@ -694,19 +694,22 @@ mod tests {
     use super::*;
 
     fn water_props() -> MaterialProps {
-        // The laboratory values the Hua rows carry with provenance: ice and
-        // water fusion 3.34e5 J/kg (σ 1e3), vaporisation 2.257e6 J/kg at 373 K.
+        // The laboratory values the Hua rows carry with provenance: the water
+        // row now derives from the cited EOS (D39 — density 998.2 kg/m3, cp
+        // 4184.1 J/kg/K, k 0.598 W/m/K at 293.15 K/1 atm; fusion 3.34e5 J/kg
+        // σ 1e3 Assumed-band; vaporisation 2.2695248e6 J/kg at the valley
+        // T_sat, derived via CoolProp 8.2.0).
         MaterialProps {
-            density_kg_m3: 1000.0,
-            conductivity_w_m_k: 0.60,
+            density_kg_m3: 998.2071504679437,
+            conductivity_w_m_k: 0.598,
             emissivity: 0.96,
             cp_solid_j_kg_k: 2100.0,
-            cp_liquid_j_kg_k: 4186.0,
+            cp_liquid_j_kg_k: 4184.1,
             cp_gas_j_kg_k: 2080.0,
             melt_k: Some(273.15),
             latent_fusion_j_kg: 3.34e5,
             boil_k: Some(373.15),
-            latent_vaporisation_j_kg: 2.257e6,
+            latent_vaporisation_j_kg: 2.2695248e6,
         }
     }
 
@@ -744,7 +747,7 @@ mod tests {
         assert!((cell.melt_fraction() - 1.0).abs() < 1e-12);
         assert!((cell.enthalpy_j() - before - 3.34e5).abs() < 1e-6);
         // One more joule starts the liquid on its way up.
-        cell.add_heat_j(4186.0);
+        cell.add_heat_j(4184.1);
         assert!((cell.temperature_k() - 274.15).abs() < 1e-9);
     }
 

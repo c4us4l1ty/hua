@@ -32,7 +32,11 @@ A block type is **one row**, never a module. Physical properties are not free-fo
 each must be measured, derived by a named model, or explicitly labelled `Assumed` with its basis and
 uncertainty; an unknown value stays `Unknown`. The current table's 0..255 heat fields are game-scale
 calibrations, **not measurements**. The SI fields in `Mat::physical` now drive the heat solver's
-energy-conserving face exchange through `α = k / (ρ·cp)` and `rho*cp` capacity. A zero legacy
+energy-conserving face exchange through `α = k / (ρ·cp)` and `rho*cp` capacity. As of
+DECISIONS D39 the water row is derived from a cited equation of state at a declared state
+point (density/cp/k via CoolProp 8.2.0, default `Water` EOS; the vaporisation enthalpy at the
+valley's altitude-adjusted T_sat), with fusion and liquid-surface emissivity honestly retained
+as `Assumed`; no row claims measurement until a source revision is pinned. A zero legacy
 conductivity on a gas row selects the explicitly declared game-scale gas multiplier; it does not
 erase the physical SI reading.
 

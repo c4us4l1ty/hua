@@ -627,7 +627,7 @@ impl World {
     /// the film tracks the drifting valley instead of a fossilised 293 K),
     /// the face takes on a film; above it, the film evaporates back and can
     /// chill the face by the water row's own declared latent heat. The film
-    /// lives in the cell's `data` byte in whole grams (1 g = 2.257 kJ) — both
+    /// lives in the cell's `data` byte in whole grams (1 g = 2.2695 kJ) — both
     /// directions are integer-atomic, so no sub-gram progress hides anywhere.
     /// Condensation enthalpy enters the face; evaporation enthalpy leaves it.
     /// Both ride one named OPEN aggregate per tick (`atmospheric moisture
@@ -1404,11 +1404,14 @@ mod tests {
     #[test]
     fn the_plateau_bill_is_the_gate_for_every_declared_transition() {
         // The arbiter itself, in joules, with the rows' declared masses:
-        // water 1000 kg/m3, ice 917, lava 2600, steam 0.6.
-        let fusion_water = 1000.0 * 3.34e5;
-        let vapor_water = 1000.0 * 2.257e6;
+        // water (row-derived: 998.2 kg/m3 x 2.2695e6 J/kg at the valley T_sat,
+        // D39), ice 917, lava 2600, steam 0.6 x the same row latent.
+        let water_row = mat(WATER);
+        let vapor_water = water_row.physical.density_kg_m3.value()
+            * water_row.physical.latent_vaporisation_j_kg.value();
+        let fusion_water = water_row.physical.density_kg_m3.value() * 3.34e5;
         let fusion_lava = 2600.0 * 4.2e5;
-        let vapor_steam = 0.6 * 2.257e6;
+        let vapor_steam = 0.6 * water_row.physical.latent_vaporisation_j_kg.value();
         assert!(phase_completed(WATER, 373, vapor_water - 1.0, 0).is_none());
         assert_eq!(phase_completed(WATER, 373, vapor_water, 0).map(|(to, _, _)| to), Some(STEAM));
         // In the valley (1 480 m band, DECISIONS D35) the vaporisation line
@@ -1556,7 +1559,7 @@ mod tests {
     #[test]
     fn a_sealed_steam_cell_condenses_and_lands_at_the_threshold() {
         // The latent bill of an entire voxel of steam (rho .60 kg/m³ × 1 m³ ×
-        // 2.257e6 J/kg) is ~1.35 GJ — far more than a handful of ticks of
+        // 2.2695e6 J/kg) is ~1.36 MJ — far more than a handful of ticks of
         // ambient cooling pays, which is exactly the point: condensation is a
         // process with a price, not a moment. In a sealed stone room, the
         // thinning law and the faces together pay it within the window here.

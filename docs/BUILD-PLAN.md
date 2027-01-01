@@ -850,3 +850,28 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   material rows remain Assumed-class throughout. The flame now knows *that* it burns pine
   better than grass; it does not yet know anything about chemistry beyond enthalpy of
   combustion. Information rungs above memory and the weather system remain open.
+
+
+### 2026-01-01 (Day 3, increment 11 — the water row stops being an approximation)
+- **The rung and its shape:** "measured (not `Assumed`) material data" lands first for the
+  **water row** — the load-bearing row of the thermal arc (the film pays `LATENT_WATER_VAPOR`,
+  the dew tables, the boil line, the face exchange). Method: CoolProp 8.2.0 (PyPI wheel,
+  default `Water` EOS), read 2027-01-01 at a declared state point; values are **derived**, not
+  assumed — σ declared per quantity; retained-`Assumed`: fusion (no solid EOS in the method) and
+  liquid-surface emissivity (no EOS supplies it). The vaporisation enthalpy is derived at the
+  valley's altitude-adjusted T_sat (368.15 K, D35), not at the sea-level reference.
+- **Guards (new):** `the_water_row_carries_the_cited_eos_derivation` pins values + Derived tags +
+  Assumed retention; the old `current_bulk_approximations_are_not_called_measured` became a
+  **global no-`Measured`-without-a-pinned-source guard**. `physics-smoke.mjs` asserts derived
+  codes 2/2/2 and the EOS values on the ABI.
+- **Gate:** native **63/63**. **Golden deliberately re-bootstrapped** `3b3afc7bc9472e6e` →
+  `11728459cacbe245` (row thermophysics moved; native == wasm bitwise). Ledger
+  `592893b3fdc1a8f5` → **`b10216a9231a0f5a`** (faces identical 951,907; 2,050 OPEN terms; 0
+  refusals; closed book bitwise unchanged). Replay `37a93cb3bc103cf3` → `6a63a154cf37a4f8`
+  (player untouched). Soak **moved for the first time since D35**: `4b20b194beda84b9` →
+  `2727b72af398ece7` (witnessed transformations unchanged at 249; only temperatures moved).
+  Closure 94 green; asks green; perf green; R1–R7 green. wasm 310.2 KB.
+- **Honest meter:** one row Derived; the rest of the table stays Assumed-class. Next candidates
+  in this pattern: ice Ih density (row 917.0 vs the 916.7 convention), the steam gas cp/k pair,
+  the basalt fusion class, then the plank/log rows D38 named. `Measured` stays unavailable until
+  a source revision is pinned. Fusion and emissivity stay Assumed here by construction.

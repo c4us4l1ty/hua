@@ -160,7 +160,13 @@ approximate.** `physics.rs` provides provenance types, exact SI definitions, sou
 constants, ISA-1976 atmosphere readings, solar geometry, a declared clear-sky approximation,
 radiation and thermal-diffusivity helpers. `ledger.rs` is the STATE-path conservation account
 (not a reference model): it is read by `sim.rs` and `World`. `Mat::physical` carries four
-SI quantities per material, and native plus WASM tests cover their contracts.
+SI quantities per material, and native plus WASM tests cover their contracts. As of D39 the
+water row is no longer an approximation: its density, specific heat, conductivity and
+vaporisation enthalpy are **derived** from a cited equation of state (CoolProp 8.2.0, default
+`Water`, values read 2027-01-01; the vaporisation enthalpy evaluated at the valley's
+altitude-adjusted T_sat), pinned on the physics ABI smoke and guarded by a native test. Fusion
+and liquid-surface emissivity remain declared Assumed-class by construction; no row anywhere
+claims measurement until a source revision is pinned.
 
 The heat solver uses SI `rho*cp` capacity and conductivity in an energy-conserving face law. Its
 `HEAT_TIME_SCALE` and voxel size are declared game calibrations, not a claim that one tick is a real
@@ -207,7 +213,7 @@ silently shrinking it is fake physics — row capacities are measured in SI). La
 temperature. Neither the gas model's `1 K` step nor the steam path is affected.
 
 **Phase change owes a debt (D28).** The material rows now carry the fusion and vaporisation
-enthalpies (water 3.34e5 / 2.257e6 J/kg; rock class 4.2e5 J/kg; silica 1.5e5 J/kg — declared
+enthalpies (water fusion 3.34e5 J/kg Assumed-band; water vaporisation 2.2695248e6 J/kg **derived** at the valley's T_sat, D39; rock class 4.2e5 J/kg; silica 1.5e5 J/kg — declared
 `Assumed` with σ, never claimed as measurements we took). A cell that stands at or past its
 transition threshold is pinned there and every joule past the plateau is folded into its latent
 bill — an ice laid in warm air absorbs the overshoot into the bill until it is paid, and a face

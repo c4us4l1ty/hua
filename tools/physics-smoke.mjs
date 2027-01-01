@@ -34,13 +34,17 @@ const materialCount = ex.hua_material_physics_rows(materialPointer, blockCount *
 const material = new Float64Array(ex.memory.buffer, materialPointer, blockCount * 12).slice();
 ex.hua_free(materialPointer, blockCount * 12 * 8);
 assert.equal(materialCount, blockCount);
+const approx = (a, b) => Math.abs(a - b) < 1e-9;
 const water = material.slice(5 * 12, 6 * 12);
-assert.equal(water[0], 1000);
-assert.equal(water[2], 3, 'water density is an explicit assumption');
-assert.equal(water[3], 4186);
-assert.equal(water[5], 3);
-assert.equal(water[6], 0.6);
-assert.equal(water[8], 3);
+// D39: the water row's density, cp and conductivity are DERIVED from the cited
+// EOS (CoolProp 8.2.0, default 'Water', 293.15 K / 101 325 Pa); emissivity
+// stays an explicit declared assumption.
+assert.ok(approx(water[0], 998.2071504679437), 'water density from the cited EOS');
+assert.equal(water[2], 2, 'water density is derived (D39)');
+assert.ok(approx(water[3], 4184.0509245230505), 'water cp from the cited EOS');
+assert.equal(water[5], 2, 'water cp is derived (D39)');
+assert.ok(approx(water[6], 0.5980123555234516), 'water conductivity from the cited EOS');
+assert.equal(water[8], 2, 'water conductivity is derived (D39)');
 assert.equal(water[9], 0.96);
 assert.equal(water[11], 3);
 const air = material.slice(0, 12);

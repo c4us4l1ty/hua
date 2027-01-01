@@ -204,6 +204,23 @@ impl Mat {
 /// Declared bulk approximation with a 10% uncertainty on density, heat
 /// capacity and conductivity, and 0.05 on emissivity. The basis is part of the
 /// value; these sigmas are calibration bounds, not fitted measurement errors.
+/// The water row, with the three quantities the cited method supplies marked
+/// `derived` at the declared state point (D39) — density, specific heat and
+/// thermal conductivity of the liquid at 20 °C, 1 atm — and the one it cannot
+/// (emissivity of a liquid surface) kept Assumed with its declared basis.
+/// Every value was read from CoolProp 8.2.0 on 2027-01-01, not typed in from
+/// memory; the densities the game shows are the method's, not ours.
+const fn water_physical() -> PhysicalMat {
+    PhysicalMat {
+        density_kg_m3: Quantity::derived_static(998.2071504679437, "kg m^-3", 1.0e-1, WATER_EOS_METHOD),
+        specific_heat_j_kg_k: Quantity::derived_static(4184.0509245230505, "J kg^-1 K^-1", 5.0e-1, WATER_EOS_METHOD),
+        thermal_conductivity_w_m_k: Quantity::derived_static(5.980123555234505e-1, "W m^-1 K^-1", 2.0e-3, WATER_EOS_METHOD),
+        emissivity: Quantity::assumed_static(0.96, "dimensionless", 0.96 * 0.05, "water-liquid-surface-emissivity-declared"),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
+    }
+}
+
 const fn assumed_physical(
     density: f64,
     cp: f64,
@@ -298,11 +315,30 @@ const fn air_physical() -> PhysicalMat {
 /// approximations (their sealed contexts are game-scale, so bulk-class σ bounds
 /// them), not as personal measurements. Rows without a declared fusion or
 /// vaporisation transition carry `Unknown` and cannot be given one by the sim.
+///
+/// The cited equation-of-state implementation for the water row (D39): every
+/// value it supplies is *derived from a named, checkable method* at a declared
+/// state point — never typed in as if it were a handbook reading.
+const WATER_EOS_METHOD: &str =
+    "CoolProp 8.2.0 (PyPI wheel, x86_64), default 'Water' EOS; read 2027-01-01 \
+     at 293.15 K, 101 325 Pa (liquid) / saturation at 368.15 K (valley T_sat, D35)";
 const LATENT_UNKNOWN: Quantity = Quantity::unknown("J kg^-1");
+/// Retained Assumed, deliberately: the cited method has no solid-phase EOS,
+/// and no source revision is pinned for the ice line — the Handbook band
+/// (332-334 kJ/kg) is quoted, not re-derived. The D39 rung upgrades the
+/// quantities the method can actually supply.
 const LATENT_WATER_FUSION: Quantity =
-    Quantity::assumed_static(3.34e5, "J kg^-1", 1.0e3, "water-fusion-enthalpy-standard-table");
-const LATENT_WATER_VAPOR: Quantity =
-    Quantity::assumed_static(2.257e6, "J kg^-1", 5.0e3, "steam-vaporisation-enthalpy-steam-tables-373K");
+    Quantity::assumed_static(3.34e5, "J kg^-1", 1.0e3, "water-fusion-enthalpy-standard-table-band-332-334-kJ/kg-quoted-not-rederived");
+/// Derived at the valley's altitude-adjusted saturation temperature (368.15 K,
+/// the T_sat the world's boil/condense laws ride, D35), not at the 373.15 K
+/// sea-level reference — the row pays its latent bills where it actually boils.
+/// The same method at 373.15 K reads 2.2564e6 J/kg (σ 5.0e3).
+const LATENT_WATER_VAPOR: Quantity = Quantity::derived_static(
+    2.2695248e6,
+    "J kg^-1",
+    5.0e3,
+    "CoolProp 8.2.0 default 'Water' EOS, h(sat vapour) - h(sat liquid) at 368.15 K (valley T_sat, D35); 2.2564e6 J/kg at 373.15 K",
+);
 const LATENT_BASALT_FUSION: Quantity =
     Quantity::assumed_static(4.2e5, "J kg^-1", 1.0e5, "molten-basalt-fusion-enthalpy-game-approximation");
 const LATENT_SILICA_FUSION: Quantity =
@@ -326,7 +362,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(1600.0, 830.0, 0.25, 0.90, "dry-quartz-bulk-game-approximation").with_latent(LATENT_SILICA_FUSION, LATENT_UNKNOWN)),
     // water — boils 373 K to steam, freezes 270 K to ice; spreads 6, every tick
     m(false, false, true, true, KIND_LIQUID, 0, 0, 0, 80, 255, 0, 0, 373, STEAM, 270, ICE, 0, 0, 1, 6, false, false)
-        .with_physical(assumed_physical(1000.0, 4186.0, 0.60, 0.96, "water-20C-game-bulk-approximation").with_latent(LATENT_WATER_FUSION, LATENT_WATER_VAPOR)),
+        .with_physical(water_physical().with_latent(LATENT_WATER_FUSION, LATENT_WATER_VAPOR)),
     // log — burns
     m(true, true, false, false, KIND_SOLID, 90, 0, 60, 40, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(500.0, 1700.0, 0.15, 0.90, "pine-bulk-game-approximation")),
@@ -492,6 +528,28 @@ mod tests {
     }
 
     #[test]
+    fn the_water_row_carries_the_cited_eos_derivation() {
+        // D39: the water row's density, specific heat and thermal conductivity
+        // are derived from the cited EOS at the declared state point — never
+        // typed in from memory — and the latent vapour enthalpy is derived at
+        // the valley's T_sat. The fusion enthalpy stays Assumed by honesty:
+        // the cited method has no solid phase, so no number is invented.
+        let w = &MATS[WATER as usize].physical;
+        assert_eq!(w.density_kg_m3.value(), 998.2071504679437);
+        assert_eq!(w.specific_heat_j_kg_k.value(), 4184.0509245230505);
+        assert_eq!(w.thermal_conductivity_w_m_k.value(), 5.980123555234505e-1);
+        for q in [&w.density_kg_m3, &w.specific_heat_j_kg_k, &w.thermal_conductivity_w_m_k] {
+            assert!(
+                matches!(q.prov(), Prov::Derived { .. }),
+                "water row quantity must carry the cited EOS derivation"
+            );
+        }
+        assert!(matches!(w.emissivity.prov(), Prov::Assumed { .. }));
+        assert!(matches!(w.latent_vaporisation_j_kg.prov(), Prov::Derived { .. }));
+        assert!(matches!(w.latent_fusion_j_kg.prov(), Prov::Assumed { .. }));
+    }
+
+    #[test]
     fn every_declared_transition_declares_its_latent_heat() {
         for (id, row) in MATS.iter().enumerate() {
             if row.melt > 0 && row.melt_to != 0 {
@@ -520,20 +578,41 @@ mod tests {
     fn water_ice_and_steam_carry_the_standard_latent_values() {
         let w = &MATS[WATER as usize].physical;
         assert_eq!(w.latent_fusion_j_kg.value(), 3.34e5);
-        assert_eq!(w.latent_vaporisation_j_kg.value(), 2.257e6);
+        assert_eq!(w.latent_vaporisation_j_kg.value(), 2.2695248e6);
         assert_eq!(MATS[ICE as usize].physical.latent_fusion_j_kg.value(), 3.34e5);
-        assert_eq!(MATS[STEAM as usize].physical.latent_vaporisation_j_kg.value(), 2.257e6);
+        assert_eq!(MATS[STEAM as usize].physical.latent_vaporisation_j_kg.value(), 2.2695248e6);
         // Rows without transitions carry Unknown latents, not invented numbers.
         assert!(matches!(MATS[GLASS as usize].physical.latent_fusion_j_kg.prov(), Prov::Unknown));
         assert!(matches!(MATS[STONE as usize].physical.latent_vaporisation_j_kg.prov(), Prov::Unknown));
     }
 
     #[test]
-    fn current_bulk_approximations_are_not_called_measured() {
+    fn the_water_row_is_derived_not_measured_and_no_row_claims_measurement() {
+        // D39: water's three cited-EOS quantities are Derived (a named,
+        // checkable method), not Measured — no measurement claim exists in
+        // this world until a source revision is pinned and recorded. The
+        // guard is global on purpose: an Assumed row silently relabelled as a
+        // measurement is exactly the failure this test exists to catch.
         let water = &MATS[WATER as usize].physical;
-        assert!(matches!(water.density_kg_m3.prov(), Prov::Assumed { .. }));
-        assert!(matches!(water.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
-        assert!(matches!(water.thermal_conductivity_w_m_k.prov(), Prov::Assumed { .. }));
+        assert!(matches!(water.density_kg_m3.prov(), Prov::Derived { .. }));
+        assert!(matches!(water.specific_heat_j_kg_k.prov(), Prov::Derived { .. }));
+        assert!(matches!(water.thermal_conductivity_w_m_k.prov(), Prov::Derived { .. }));
+        for (id, row) in MATS.iter().enumerate() {
+            let quantities = [
+                row.physical.density_kg_m3,
+                row.physical.specific_heat_j_kg_k,
+                row.physical.thermal_conductivity_w_m_k,
+                row.physical.emissivity,
+                row.physical.latent_fusion_j_kg,
+                row.physical.latent_vaporisation_j_kg,
+            ];
+            for q in quantities {
+                assert!(
+                    !matches!(q.prov(), Prov::Measured { .. }),
+                    "row {id} claims a measurement with no pinned source"
+                );
+            }
+        }
         assert!(matches!(MATS[AIR as usize].physical.emissivity.prov(), Prov::Unknown));
         assert!(matches!(MATS[FIRE as usize].physical.emissivity.prov(), Prov::Unknown));
         assert!(matches!(MATS[STEAM as usize].physical.emissivity.prov(), Prov::Unknown));

@@ -101,7 +101,7 @@ is authoritative.
 
 ## 8. Phase 2 opening (current state, 2027-01-01)
 
-The slice ladder is complete at ~1% of the vision; the climb after it has started. Nine Phase-2
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Eleven Phase-2
 increments exist today:
 
 1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
@@ -150,6 +150,13 @@ increments exist today:
    fewer ticks than a log, and a plank outburns the log it was sawn from. The books, the plateau
    hold, the 24-tick reference clock and the reload rule are all unchanged; the anchor remains
    the anchor.
+11. The water row stops being an approximation (D39): its density, specific heat, thermal
+   conductivity and vaporisation enthalpy are derived from a cited, checkable equation of state
+   (CoolProp 8.2.0, default `Water` EOS) at a declared state point — and the latent enthalpy is
+   derived at the valley's altitude-adjusted boiling point (368.15 K), not the sea-level
+   reference. The fusion enthalpy and the surface emissivity stay honestly `Assumed` (the method
+   has no solid phase; no EOS supplies emissivity). Provenance is now part of the law: one row
+   derived, guarded by test, and no row anywhere may claim measurement without a pinned source.
 
 The Book still asks for the six natural transformations it always asked; the control rows are
 starter matter so they are discoverable objects rather than hidden quest rewards. The progression

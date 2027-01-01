@@ -180,6 +180,7 @@ export class InputManager {
     if (code === 'Semicolon') return 15;
     if (code === 'Quote') return 16;
     if (code === 'Comma') return 17;
+    if (code === 'Period') return 18;
     const m = /^(?:Digit|Numpad)([0-9])$/.exec(code);
     return m ? (Number(m[1]) + 9) % 10 : -1;
   }

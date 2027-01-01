@@ -691,7 +691,9 @@ impl World {
             KIND_LIQUID => self.process_liquid(x, y, z, id),
             KIND_GAS => self.process_steam(x, y, z),
             KIND_FIRE => self.process_fire(x, y, z),
-            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER => self.process_information(x, y, z),
+            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER | KIND_NOT => {
+                self.process_information(x, y, z)
+            }
             _ => {}
         }
 
@@ -736,6 +738,8 @@ impl World {
         } else if m.kind == KIND_LATCH && data & 1 != 0 {
             15
         } else if m.kind == KIND_COUNTER && data & 2 != 0 {
+            15
+        } else if m.kind == KIND_NOT && data & 1 != 0 {
             15
         } else {
             0
@@ -837,6 +841,28 @@ impl World {
                 inputs = inputs.saturating_add(1);
             }
         }
+        // The inverter is the complement of its inputs: lit while no pulse
+        // reaches it. It is a level, not an edge, so it needs no memory bit;
+        // a change is announced to every neighbour, as a gate's is.
+        if kind == KIND_NOT {
+            let mut inputs = 0u8;
+            for (nx, ny, nz) in neighbors6(x, y, z) {
+                if self.pulse_input(self.get_block(nx, ny, nz), self.get_data(nx, ny, nz)) > 0 {
+                    inputs = inputs.saturating_add(1);
+                }
+            }
+            let lit = inputs == 0;
+            let current = self.get_data(x, y, z) & 1;
+            if u8::from(lit) != current {
+                self.set_data(x, y, z, u8::from(lit));
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
         // A lamp answers one pulse; a gate opens where two meet.
         let open = if kind == KIND_GATE { inputs >= 2 } else { inputs >= 1 };
         let current = self.get_data(x, y, z) != 0;
@@ -2235,5 +2261,119 @@ mod tests {
         assert!(open_terms > 0, "the sun/sky books were never written");
         assert!(open_j.is_finite());
         assert_eq!(refusals, 0);
+    }
+
+    /// A sealed stone room around (0, SKY, 0) with the given blocks set in it.
+    fn inverter_room(seed: u64) -> World {
+        let mut w = World::new(seed);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        for dx in -2..=2 {
+            for dy in -1..=2 {
+                for dz in -2..=2 {
+                    w.set_block(dx, 80 + dy, dz, STONE);
+                }
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn an_inverter_is_lit_until_a_pulse_reaches_it() {
+        // Truth table on the only pair that is safe to build: a pulse source
+        // on one side, a lamp on the other. The lamp is a non-emitter, so the
+        // inverter's output cannot feed back into its own input.
+        const SKY: i32 = 80;
+        let mut w = inverter_room(9931);
+        w.set_block(0, SKY, 0, NOT);
+        w.set_block(-1, SKY, 0, LAMP);
+        w.enqueue(0, SKY, 0);
+        w.enqueue(-1, SKY, 0);
+        for _ in 0..10 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 1, 1, "an inverter with no pulse beside it is lit");
+        assert_eq!(w.get_data(-1, SKY, 0), 1, "the lamp answers the lit inverter");
+
+        // A flame on the source side: the inverter goes dark and the lamp with it.
+        w.set_block(1, SKY, 0, FIRE);
+        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..10 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 1, 0, "a pulse beside the inverter darkens it");
+        assert_eq!(w.get_data(-1, SKY, 0), 0, "the lamp goes dark with the inverter");
+
+        // The flame is spent; the inverter relights.
+        w.set_block(1, SKY, 0, AIR);
+        w.enqueue(1, SKY, 0);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..10 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 1, 1, "with the pulse gone the inverter is lit again");
+    }
+
+    /// Run a ring of cells on the room's floor for `ticks` and record the
+    /// inverter at (0, SKY, 0): one character per tick, '1' when lit.
+    fn trace_inverter(w: &mut World, ticks: usize) -> Vec<u8> {
+        const SKY: i32 = 80;
+        let mut trace = Vec::with_capacity(ticks);
+        for _ in 0..ticks {
+            w.step();
+            trace.push(w.get_data(0, SKY, 0) & 1);
+        }
+        trace
+    }
+
+    #[test]
+    fn an_inverter_loop_with_three_wires_is_a_clock() {
+        // One inverter and three wires close a loop. Nothing scripts the
+        // cycle: the output feeds back through the wires into the input, and
+        // the loop settles into a steady cycle. Measured: a period of 8
+        // ticks, lit for one tick in eight. (Parity is not the cause; see
+        // `an_inverter_that_drives_a_wire_it_reads_oscillates`.)
+        const SKY: i32 = 80;
+        let mut w = inverter_room(9942);
+        w.set_block(0, SKY, 0, NOT);
+        for (x, z) in [(1, 0), (1, 1), (0, 1)] {
+            w.set_block(x, SKY, z, SIGNAL);
+        }
+        for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+            w.enqueue(x, SKY, z);
+        }
+        let trace = trace_inverter(&mut w, 200);
+        let settled = &trace[64..];
+        let rising = settled.windows(2).filter(|p| p[0] == 0 && p[1] == 1).count();
+        assert!(rising >= 10, "the loop must keep switching, got {rising} rising edges");
+        for t in 0..settled.len() - 8 {
+            assert_eq!(settled[t], settled[t + 8], "the loop must repeat with period 8 (tick {t})");
+        }
+        let lit = settled[..8].iter().filter(|&&b| b == 1).count();
+        assert_eq!(lit, 1, "in one period of 8 ticks the inverter is lit exactly once");
+    }
+
+    #[test]
+    fn an_inverter_that_drives_a_wire_it_reads_oscillates() {
+        // The grid is undirected, so a wire beside an inverter carries the
+        // inverter's own output back into its input: lit -> wire lit -> dark
+        // -> wire decays -> lit. Parity does not decide it: this lone pair
+        // oscillates just as the loops do. Directed faces (the open rung)
+        // are what would let an inverter drive a wire without reading it.
+        const SKY: i32 = 80;
+        let mut w = inverter_room(9953);
+        w.set_block(0, SKY, 0, NOT);
+        w.set_block(1, SKY, 0, SIGNAL);
+        w.enqueue(0, SKY, 0);
+        w.enqueue(1, SKY, 0);
+        let trace = trace_inverter(&mut w, 200);
+        let rising = trace[64..].windows(2).filter(|p| p[0] == 0 && p[1] == 1).count();
+        assert!(rising >= 5, "a self-driven inverter must keep switching, got {rising}");
     }
 }

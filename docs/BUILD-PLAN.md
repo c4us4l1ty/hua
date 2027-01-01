@@ -949,3 +949,27 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   smoke addition, or comments. Gate re-run green after the fixes (native
   66/66, golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak
   `287ea1e8ce3afd6c`, closure 95, asks, perf, replay unchanged).
+
+### 2027-01-01 (Phase 3 rung P3.1 — the inverter `非`, increment 15)
+- **The plan:** [`PLAN-PHASE-3.md`](PLAN-PHASE-3.md) sets the rung ladder and the gate for each
+  rung. The vision defines no percentage, so progress is counted in rungs that pass a gate, not
+  in a guessed fraction of the vision.
+- **The rung:** a complement. `KIND_NOT = 9`, block id 32 (`非`), starter matter. Lit while no
+  pulse reaches it. Decision row D43.
+- **What it taught, measured:** the grid is undirected, so an inverter reads its own output
+  through any wire it drives. A lone inverter beside a wire oscillates. A loop of one inverter
+  and three wires settles into a period of 8 ticks. An even loop of two inverters also
+  oscillates, which refutes the parity theory this increment started from. The test that
+  expected it to hold was replaced by the measured behaviour, not weakened. Directed faces (P3.2)
+  are the fix.
+- **Gate:** native 69/69 (`an_inverter_is_lit_until_a_pulse_reaches_it`,
+  `an_inverter_loop_with_three_wires_is_a_clock`,
+  `an_inverter_that_drives_a_wire_it_reads_oscillates`); golden UNCHANGED `5c2f3b7dfaad16b5`;
+  ledger UNCHANGED `e54a8d894ee92d78`; soak UNCHANGED `287ea1e8ce3afd6c`; closure 95; asks
+  green; perf green; replay unchanged; policy R1–R7 green; wasm 321,666 bytes.
+- **Pins moved, deliberately:** `kernel-smoke` block count 32 → 33; the combustion table in
+  `thermo.rs` gained one row (compiler-enforced); the asks-smoke palette mirror gained id 32;
+  glyphs 56 → 57 (regenerated; the diff adds one glyph and changes only the count comment).
+- **Honest meter:** the inverter works only when it drives non-emitting matter. No directed
+  faces, no read-out, no register wider than two bits, and the browser look of the new slot is
+  not checked in this sandbox.

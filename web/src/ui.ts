@@ -160,7 +160,7 @@ export class UI {
       const mat = MATTER[id];
       const slot = el('button', 'slot', glyph(mat.glyph), el('small', '', mat.name.split(' ')[0]));
       slot.setAttribute('type', 'button');
-      const key = "1234567890-=[]\\;',"[i];
+      const key = "1234567890-=[]\\;',."[i];
       slot.title = `${mat.name} (${key})`;
       const [r, g, b] = mat.color;
       slot.style.setProperty('--swatch', `rgb(${r},${g},${b})`);

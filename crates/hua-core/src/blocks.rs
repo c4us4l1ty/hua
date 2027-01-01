@@ -6,7 +6,7 @@
 use crate::physics::Quantity;
 
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
-pub const BLOCK_COUNT: usize = 32;
+pub const BLOCK_COUNT: usize = 33;
 
 // ---------------------------------------------------------------- block ids
 pub const AIR: u16 = 0;
@@ -41,6 +41,7 @@ pub const LAMP: u16 = 28;
 pub const GATE: u16 = 29;
 pub const LATCH: u16 = 30;
 pub const COUNTER: u16 = 31;
+pub const NOT: u16 = 32;
 
 /// Simulation dispatch class (`Mat::kind`): which processor a cell runs.
 /// The laws dispatch on this row data, never on the block id (DECISIONS D19).
@@ -58,6 +59,11 @@ pub const KIND_LATCH: u8 = 7;
 /// (bits 0-1); the count's high bit (bit 1) is its output — a half-period
 /// pulse, dividing the input rate by four when read at the boundary.
 pub const KIND_COUNTER: u8 = 8;
+/// An inverter: its output is lit while no pulse reaches it, and dark while
+/// one does. `data` bit 0 is the output; it has no edge memory, it is a level.
+/// The only primitive here whose output is the complement of its input, which
+/// is what makes NOT + GATE complete and an odd loop of inverters a clock.
+pub const KIND_NOT: u8 = 9;
 
 /// SI bulk properties and their provenance. These are data, not permission to
 /// call an assumed bulk approximation a measurement. The legacy heat fields
@@ -473,6 +479,9 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
     // bit 3 is the previous input-high reading (edge memory, not exposed).
     m(true, false, false, false, KIND_COUNTER, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-counter-approximation")),
+    // inverter — lit while no pulse reaches it; `data` bit 0 is its output.
+    m(true, false, false, false, KIND_NOT, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-inverter-approximation")),
 ];
 
 #[inline]
@@ -492,6 +501,7 @@ pub fn row_glow(id: u16, data: u8) -> u8 {
         KIND_LAMP => u8::from(data != 0) * 13,
         KIND_LATCH => u8::from(data & 1 != 0) * 7,
         KIND_COUNTER => u8::from(data & 2 != 0) * 7,
+        KIND_NOT => u8::from(data & 1 != 0) * 7,
         _ => m.emissive,
     }
 }
@@ -692,7 +702,7 @@ mod tests {
 
     #[test]
     fn information_rows_are_data_transducers_not_static_glow() {
-        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER] {
+        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT] {
             let row = &MATS[id as usize];
             assert_eq!(row.emissive, 0);
             assert_eq!(row_glow(id, 0), 0);
@@ -702,6 +712,9 @@ mod tests {
         assert!(row_glow(LAMP, 1) > 0);
         assert!(row_glow(LATCH, 1) > 0);
         assert!(row_glow(COUNTER, 2) > 0);
+        assert!(row_glow(NOT, 1) > 0);
+        assert_eq!(row_glow(NOT, 0), 0, "a dark inverter does not glow");
+        assert!(MATS[NOT as usize].kind == KIND_NOT);
         assert!(MATS[SIGNAL as usize].kind == KIND_SIGNAL);
         assert!(MATS[LAMP as usize].kind == KIND_LAMP);
         assert!(MATS[GATE as usize].kind == KIND_GATE);

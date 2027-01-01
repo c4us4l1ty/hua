@@ -1,0 +1,66 @@
+# Hua — Phase 3 plan (the climb toward the vision)
+
+Status: **plan, in progress.** Written 2027-01-01 at the start of the push past the Phase 2
+increments in [`GAME-DESIGN.md`](GAME-DESIGN.md) §8. It is the plan of record for what comes
+next. Where it disagrees with [`DECISIONS.md`](DECISIONS.md), the decision log wins.
+
+## 0. What "progress toward the vision" means here
+
+[`VISION.md`](VISION.md) is a multi-year target, and it does not define a percentage of
+completion. Inventing one would break the project's own rule that a number without a unit and a
+test is decoration. So progress is measured against three things that can be checked:
+
+1. **Rungs.** Each rung below has a falsifiable gate (a test, a measurement, or a playable
+   check). A rung is done when its gate passes on the branch, not when the code is written.
+2. **The five pillars** from [`GAME-DESIGN.md`](GAME-DESIGN.md) §1: compositionality, emergence,
+   causality, extensibility, persistence. Each rung names the pillar it moves.
+3. **The non-negotiables** in [`VISION.md`](VISION.md) §7, especially *generative power with
+   realism* and *60 fps on the baseline hardware*. No rung may break the golden hash, the ledger
+   or the replay without a recorded re-baseline.
+
+## 1. Where we start (verified on the branch, 2027-01-01)
+
+- Gate green before any Phase 3 work: native 66/66, golden `5c2f3b7dfaad16b5`, ledger
+  `e54a8d894ee92d78`, soak `287ea1e8ce3afd6c`, closure 95, asks, perf, replay.
+- Information primitives so far: `脉` pulse, `灯` lamp, `门` gate (AND-like), `闩` one-bit latch,
+  `计` two-bit counter. All are undirected: a cell reads every neighbour and is read by every
+  neighbour.
+- Not yet built: inverters, directed faces, registers wider than two bits, any read-out of a
+  register in the world, any player-visible clock, and any definition language.
+- Not verified here: frame rate on the baseline hardware, and the look of new matter in a
+  real browser session. Both are recorded as open, not assumed.
+
+## 2. The rungs
+
+| Rung | What it adds | Pillar | Gate (falsifiable) | Status |
+| --- | --- | --- | --- | --- |
+| **P3.1 Inverter** | `非` NOT: lit while no pulse reaches it. Completes NOT + GATE as a logic pair. Starter matter. | Compositionality, emergence | Native: truth table on a safe load (a lamp on the far side); a loop of one inverter and three wires settles into a steady period; a lone inverter that drives a wire it reads oscillates. Golden, ledger and soak unchanged. | **Done (increment 15, D43)** |
+| **P3.2 Directed faces** | A per-face direction for information cells, so a driver does not read its own output. This is the root fix for the feedback found in P3.1. | Causality, compositionality | A three-inverter chain computes NOT³ across a wire with no self-oscillation, over the full truth table. Existing latch/counter/gate tests unchanged. | Next |
+| **P3.3 Read-out** | A world cell that shows a register's value (a two-bit or four-bit display) so a player can read a circuit without the panel. | Extensibility (players make instruments) | A player-built four-bit counter's value is readable from a display cell; the readout matches the register in every state of a full cycle. | Planned |
+| **P3.4 Four-bit register** | Wider memory: four bits in `data`, with a load and a hold, composed from P3.2 faces. | Compositionality | A four-bit register holds a value through 100 ticks with no input, and loads a new value on the load pulse only. | Planned |
+| **P3.5 Geometry of the sim** | Measured frame budget: reduce mesh triangles for the baseline (greedy or merged faces for flat, unsmoothed matter only; surface-net natural matter kept). | Potato-first (law 6) | `perf-smoke` triangle count for the standard 150-chunk scene drops by a recorded margin with visible surfaces unchanged (per-face count and normals compared). Golden unchanged (mesh is not STATE). | Planned (high visual risk: needs a browser check) |
+| **P3.6 Plant integration** | The four open items in [`ENGINE.md`](ENGINE.md) §7 (sourced values where they exist, `Unknown` where they do not). | Realism with provenance | Each row's provenance code is checked by `physics-smoke`; no new `Assumed` value without a basis string. | Planned |
+| **P3.7 Definition language (v0)** | A constrained, data-only way to declare a new row (name, kind from the existing list, constants). Not code; no engine access. | Extensibility (the vision's law 4) | A row declared in a data file loads, passes the material-table tests, and behaves like a built-in row of the same kind. Refuses unknown kinds. | Planned (largest; needs P3.2 first) |
+
+## 3. Order and why
+
+P3.2 comes before P3.3 and P3.4 because every wider memory or readout needs faces that do not
+feed back. P3.5 runs in parallel as a separate track because it touches the renderer, not the
+law; it needs a browser check that this sandbox cannot do. P3.7 waits until the information
+primitives are stable, so a declared row is not a moving target.
+
+## 4. Honest limits we accept for this phase
+
+- The information layer is level-clocked. A pulse that rises and falls between two processings
+  of a cell is missed. This is declared in `DECISIONS.md` and is not fixed by P3.1.
+- Undirected feedback is a property of the grid, not a bug in one row. P3.2 is the fix; until it
+  lands, an inverter must drive only non-emitting matter such as a lamp.
+- No claim of fun, immersion or any other adjective without an instrument (GAME-DESIGN §7).
+
+## 5. Per-increment routine (unchanged from BUILD-PLAN §3)
+
+1. Write the gate first, as a native test or a smoke check.
+2. Build the smallest change that passes it.
+3. Run `npm run gate`. Any moved hash is re-baselined only with a row in `DECISIONS.md` that says
+   why, and with the old and new values.
+4. Record the increment in `BUILD-PLAN.md` §7 and a decision row in `DECISIONS.md`.

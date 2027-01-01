@@ -6,7 +6,7 @@
 use crate::physics::Quantity;
 
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
-pub const BLOCK_COUNT: usize = 31;
+pub const BLOCK_COUNT: usize = 32;
 
 // ---------------------------------------------------------------- block ids
 pub const AIR: u16 = 0;
@@ -40,6 +40,7 @@ pub const SIGNAL: u16 = 27;
 pub const LAMP: u16 = 28;
 pub const GATE: u16 = 29;
 pub const LATCH: u16 = 30;
+pub const COUNTER: u16 = 31;
 
 /// Simulation dispatch class (`Mat::kind`): which processor a cell runs.
 /// The laws dispatch on this row data, never on the block id (DECISIONS D19).
@@ -53,6 +54,10 @@ pub const KIND_GATE: u8 = 6;
 /// A pulse memory cell: a rising edge at its inputs flips its remembered
 /// bit; the bit is held until the next rising edge flips it back.
 pub const KIND_LATCH: u8 = 7;
+/// A pulse counter: a rising edge at its inputs steps a two-bit count
+/// (bits 0-1); the count's high bit (bit 1) is its output — a half-period
+/// pulse, dividing the input rate by four when read at the boundary.
+pub const KIND_COUNTER: u8 = 8;
 
 /// SI bulk properties and their provenance. These are data, not permission to
 /// call an assumed bulk approximation a measurement. The legacy heat fields
@@ -463,6 +468,11 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
     // input-high reading (edge memory, not exposed to the game).
     m(true, false, false, false, KIND_LATCH, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-latch-approximation")),
+    // counter — an information frequency divider; `data` bits 0-1 count
+    // rising edges; the high bit drives the output (lit at count 2 and 3);
+    // bit 3 is the previous input-high reading (edge memory, not exposed).
+    m(true, false, false, false, KIND_COUNTER, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-counter-approximation")),
 ];
 
 #[inline]
@@ -481,6 +491,7 @@ pub fn row_glow(id: u16, data: u8) -> u8 {
         KIND_GATE => u8::from(data != 0) * 7,
         KIND_LAMP => u8::from(data != 0) * 13,
         KIND_LATCH => u8::from(data & 1 != 0) * 7,
+        KIND_COUNTER => u8::from(data & 2 != 0) * 7,
         _ => m.emissive,
     }
 }
@@ -681,18 +692,27 @@ mod tests {
 
     #[test]
     fn information_rows_are_data_transducers_not_static_glow() {
-        for id in [SIGNAL, LAMP, GATE, LATCH] {
+        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER] {
             let row = &MATS[id as usize];
             assert_eq!(row.emissive, 0);
             assert_eq!(row_glow(id, 0), 0);
-            assert!(row_glow(id, 1) > 0);
         }
+        assert!(row_glow(SIGNAL, 1) > 0);
+        assert!(row_glow(GATE, 1) > 0);
+        assert!(row_glow(LAMP, 1) > 0);
+        assert!(row_glow(LATCH, 1) > 0);
+        assert!(row_glow(COUNTER, 2) > 0);
         assert!(MATS[SIGNAL as usize].kind == KIND_SIGNAL);
         assert!(MATS[LAMP as usize].kind == KIND_LAMP);
         assert!(MATS[GATE as usize].kind == KIND_GATE);
         assert!(MATS[LATCH as usize].kind == KIND_LATCH);
+        assert!(MATS[COUNTER as usize].kind == KIND_COUNTER);
         // The latch remembers in bit 0 only; glow follows the remembered bit.
         assert_eq!(row_glow(LATCH, 0b010), 0, "edge memory alone does not glow");
         assert!(row_glow(LATCH, 0b001) > 0, "the remembered bit glows");
+        // The counter's edge memory (bit 3) never glows; its high count bit does.
+        assert_eq!(row_glow(COUNTER, 0b1000), 0, "edge memory alone does not glow");
+        assert_eq!(row_glow(COUNTER, 0b0001), 0, "a lone count bit does not glow");
+        assert!(row_glow(COUNTER, 0b0010) > 0, "the high count bit (the divider's output) glows");
     }
 }

@@ -101,7 +101,7 @@ is authoritative.
 
 ## 8. Phase 2 opening (current state, 2027-01-01)
 
-The slice ladder is complete at ~1% of the vision; the climb after it has started. Thirteen Phase-2
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Fourteen Phase-2
 increments exist today:
 
 1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
@@ -165,6 +165,11 @@ increments exist today:
    stone and witness the valley's own D31/D35 physics: a voxel of steam pays its latent bill and
    lands as water (cause COLD). Completing the ask puts `汽` steam in the hand; the hotbar
    palette grows by exactly that one matter. The capstone remains `Quenched`.
+14. The Information rung grows a second bit (D42): `计` — a two-bit counter. A rising edge
+   steps its count; the high bit holds for two counts (counts 2 and 3) and divides a full
+   input cycle by four — and two cascaded counters divide by sixteen, which is composition,
+   not automation. Starter matter; palette 18 ids; glyph `计` regenerates into the committed
+   brush outlines.
 
 The Book still asks for the seven natural transformations it always asked; the control rows are
 starter matter so they are discoverable objects rather than hidden quest rewards. The progression

@@ -904,3 +904,23 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
 - **Honest meter:** two further deterministic asks are now *possible* and remain unclaimed
   (snow crust by COLD on cold matter; ash by SPENT). The asks stay small on purpose —
   they are the world's verbs, not a quest track.
+
+### 2026-01-01 (Day 3, increment 14 — the Information rung grows a second bit: `计`)
+- **The rung:** D33 shipped one-bit memory; the declared open frontier is registers and
+  automation. The honest next primitive is a two-bit counter — the same rising-edge clock,
+  the same `data` byte, no directed faces. `KIND_COUNTER = 8`; bits 0-1 count rising edges
+  (wrapping 3 → 0); the high bit is the output — a half-period level held at counts 2 and 3,
+  dividing a full input cycle by four and chaining (two counters = ÷16). Bit 3 is
+  previous-input-high (edge memory, not exposed). `计` is starter matter; palette grows to
+  18 ids; hotbar keys extended (`'` steam, `,` counter); glyph regenerated (56 glyphs).
+- **Gate:** native **66/66** (two new end-to-end tests + the information-row provenance/glow
+  test grew the counter). Golden **UNCHANGED** `5c2f3b7dfaad16b5`; ledger **UNCHANGED**
+  `e54a8d894ee92d78` (951,917 faces; 2,050 OPEN; 0 refusals); replay **UNCHANGED**
+  `6a63a154cf37a4f8`; soak **deliberately re-baselined** `2727b72af398ece7` →
+  **`287ea1e8ce3afd6c`** (witnessed 249 → **261** — the counter joined the soak's
+  table-derived placement set); closure grew 94 → **95** cases; asks green; policy R1–R7
+  green; wasm 312.2 KB.
+- **Honest meter:** no automation, no registers beyond two bits, no branching composition,
+  and no persistence of a partial count through a save migration (it is ordinary `data` and
+  rides the save like the latch's bit). A pulse faster than two processings between edges is
+  still missed — level-clocked, declared.

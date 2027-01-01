@@ -1,6 +1,6 @@
-// The Book's asks, pinned headlessly (ENGINE §4, DECISIONS D22).
+// The Book's asks, pinned headlessly (ENGINE §4, DECISIONS D22, D41).
 //
-// Progression is knowledge: six transformations answer six asks, each
+// Progression is knowledge: seven transformations answer seven asks, each
 // putting new matter in the hand. This checks the whole arc as pure logic
 // (web/src/asks.js, shared with the game): the starter set, that every ask
 // completes on exactly its witnessed triple and grants exactly its unlock,
@@ -20,7 +20,7 @@ const check = (cond, msg) => {
 const sameSet = (a, b) => a.length === b.length && [...a].sort((x, y) => x - y).every((v, i) => v === [...b].sort((x, y) => x - y)[i]);
 
 // Mirror of PALETTE in web/src/matter.ts (keep in step).
-const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30];
+const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18];
 
 check(new Set(STARTER_UNLOCKS).size === STARTER_UNLOCKS.length, 'starter unlocks have no duplicates');
 check(STARTER_UNLOCKS.every((id) => PALETTE.includes(id)), 'every starter id is in the palette');

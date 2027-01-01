@@ -1405,13 +1405,13 @@ mod tests {
     fn the_plateau_bill_is_the_gate_for_every_declared_transition() {
         // The arbiter itself, in joules, with the rows' declared masses:
         // water (row-derived: 998.2 kg/m3 x 2.2695e6 J/kg at the valley T_sat,
-        // D39), ice 917, lava 2600, steam 0.6 x the same row latent.
+        // D39), ice 916.7, lava 2600, steam 0.555 (D40) x the same row latent.
         let water_row = mat(WATER);
         let vapor_water = water_row.physical.density_kg_m3.value()
             * water_row.physical.latent_vaporisation_j_kg.value();
         let fusion_water = water_row.physical.density_kg_m3.value() * 3.34e5;
         let fusion_lava = 2600.0 * 4.2e5;
-        let vapor_steam = 0.6 * water_row.physical.latent_vaporisation_j_kg.value();
+        let vapor_steam = mat(STEAM).physical.density_kg_m3.value() * water_row.physical.latent_vaporisation_j_kg.value();
         assert!(phase_completed(WATER, 373, vapor_water - 1.0, 0).is_none());
         assert_eq!(phase_completed(WATER, 373, vapor_water, 0).map(|(to, _, _)| to), Some(STEAM));
         // In the valley (1 480 m band, DECISIONS D35) the vaporisation line
@@ -1419,8 +1419,8 @@ mod tests {
         assert!(phase_completed(WATER, 367, vapor_water, 5).is_none());
         assert_eq!(phase_completed(WATER, 368, vapor_water, 5).map(|(to, _, t)| (to, t)), Some((STEAM, 368)));
         assert!(phase_completed(WATER, 373, -vapor_water, 0).is_none());
-        assert_eq!(phase_completed(ICE, 274, 917.0 * 3.34e5, 5).map(|(to, _, _)| to), Some(WATER));
-        assert!(phase_completed(ICE, 274, 917.0 * 3.34e5 - 1.0, 0).is_none());
+        assert_eq!(phase_completed(ICE, 274, 916.7 * 3.34e5, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(ICE, 274, 916.7 * 3.34e5 - 1.0, 0).is_none());
         // Heat-out transitions: a negative bill is the mirror image.
         assert_eq!(phase_completed(WATER, 270, -fusion_water, 0).map(|(to, _, _)| to), Some(ICE));
         assert!(phase_completed(WATER, 270, -fusion_water + 1.0, 0).is_none());

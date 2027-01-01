@@ -101,7 +101,7 @@ is authoritative.
 
 ## 8. Phase 2 opening (current state, 2027-01-01)
 
-The slice ladder is complete at ~1% of the vision; the climb after it has started. Eleven Phase-2
+The slice ladder is complete at ~1% of the vision; the climb after it has started. Thirteen Phase-2
 increments exist today:
 
 1. The heat solver's energy/entropy account is wired and gated (`tools/ledger-smoke.mjs`): it
@@ -157,7 +157,15 @@ increments exist today:
    reference. The fusion enthalpy and the surface emissivity stay honestly `Assumed` (the method
    has no solid phase; no EOS supplies emissivity). Provenance is now part of the law: one row
    derived, guarded by test, and no row anywhere may claim measurement without a pinned source.
+12. The rest of the thermal trio follows (D40): the steam row is derived at its declared
+   400 K / 1 atm spawn point (0.555 kg/m³, 2009.3 J/kg/K, 0.0268 W/m/K) with emissivity kept
+   `Unknown` by construction, and the ice row's density is corrected to the quoted convention
+   (916.7 kg/m³).
+13. The Book asks for a seventh transformation (D41): `It condenses` — hold steam against cold
+   stone and witness the valley's own D31/D35 physics: a voxel of steam pays its latent bill and
+   lands as water (cause COLD). Completing the ask puts `汽` steam in the hand; the hotbar
+   palette grows by exactly that one matter. The capstone remains `Quenched`.
 
-The Book still asks for the six natural transformations it always asked; the control rows are
+The Book still asks for the seven natural transformations it always asked; the control rows are
 starter matter so they are discoverable objects rather than hidden quest rewards. The progression
 principle remains knowledge, not levels.

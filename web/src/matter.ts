@@ -131,11 +131,13 @@ function declaredMatter(id: number, source: string): DeclaredMatter {
     name,
     kind,
     matter: {
-      glyph: '造',
+      glyph: kind === 'program' ? '序' : '造',
       name,
       color,
       phase,
-      law: `declared ${kind} row; author-supplied gameplay constants; SI quantities Unknown`,
+      law: kind === 'program'
+        ? 'declared data-only eight-entry process table; control/A/B wiring; SI quantities Unknown'
+        : `declared ${kind} row; author-supplied gameplay constants; SI quantities Unknown`,
     },
   };
 }

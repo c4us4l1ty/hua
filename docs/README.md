@@ -32,12 +32,13 @@ kernel is a physically grounded slice with explicitly recorded discretisation an
 not yet an exact real-world simulator (see [`ENGINE.md`](ENGINE.md) §7).
 
 - Build: `npm ci`, `npm run rust:install`, `npm run build:wasm`, then `npm run dev` or `npm run build`.
-- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (87 native physics,
-  material, ledger and simulation tests), `npm run build:wasm`, `npm run check:physics` (physics ABI and
-  reference readings), `npm run check:ledger` (conservation account books heat's energy/entropy and
-  combustion's chemical potential),
-  `node tools/kernel-smoke.mjs`, `node tools/closure-smoke.mjs` (table-generated closure battery +
-  soak), `node tools/replay-smoke.mjs` (Proof-of-Transformation: record → seal → replay → same hash),
+- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (native physics,
+  material, ledger, declaration and simulation tests), `npm run build:wasm`, `npm run check:physics`
+  (physics ABI and reference readings), `npm run check:ledger` (conservation account books heat's
+  energy/entropy and combustion's chemical potential), `node tools/kernel-smoke.mjs`,
+  `node tools/closure-smoke.mjs` (table-generated closure battery + soak), `node tools/select-smoke.mjs`
+  (SELECT/MUX), `npm run check:program` (V10 data-table PROGRAM execution and persistence),
+  `node tools/replay-smoke.mjs` (Proof-of-Transformation: record → seal → replay → same hash),
   `node tools/asks-smoke.mjs` (the Book's asks: progression rules), `node tools/perf-smoke.mjs`, and
   `node tools/golden.mjs` (native == wasm determinism) — all under `npm run gate`, and in CI
   (`.github/workflows/ci.yml`; [`DECISIONS.md`](DECISIONS.md) D18, D20–D32).

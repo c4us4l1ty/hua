@@ -91,6 +91,9 @@ pub const KIND_REGISTER: u8 = 11;
 /// A two-input multiplexer. Its auxiliary word names four distinct faces in
 /// the order control, input A, input B, output; `data` bit 0 is the output.
 pub const KIND_SELECT: u8 = 12;
+/// A declared, data-only process. Its eight-entry truth table lives in the
+/// declaration, while this kind only supplies the processor dispatch class.
+pub const KIND_PROGRAM: u8 = 13;
 
 /// The six directions a directed inverter can face (its output side).
 /// `data` bits 1-3 hold `index + 1` for the facing; 0 means no facing, and
@@ -121,7 +124,7 @@ pub const FACE_NONE_CODE: u8 = 64;
 
 #[inline]
 pub fn is_information_kind(kind: u8) -> bool {
-    (KIND_SIGNAL..=KIND_SELECT).contains(&kind)
+    (KIND_SIGNAL..=KIND_PROGRAM).contains(&kind)
 }
 
 /// Bit for an axis delta, or None for a non-axis/zero vector.
@@ -214,6 +217,66 @@ pub fn select_info_masks(packed: u16) -> Option<(u8, u8)> {
 #[inline]
 pub fn select_output(control: bool, input_a: bool, input_b: bool) -> bool {
     if control { input_b } else { input_a }
+}
+
+/// PROGRAM uses the same four roles as SELECT but a distinct auxiliary tag.
+/// The table itself is declaration state, never hidden in this per-cell word.
+pub const PROGRAM_AUX_TAG: u16 = 0xb000;
+
+pub fn default_program_faces(output: [i32; 3]) -> Option<[[i32; 3]; 4]> {
+    default_select_faces(output)
+}
+
+fn pack_four_faces_tagged(faces: [[i32; 3]; 4], tag: u16) -> Option<u16> {
+    let mut packed = tag;
+    for (index, face) in faces.iter().copied().enumerate() {
+        let code = select_face_code(face)?;
+        if (0..index).any(|earlier| select_face_code(faces[earlier]) == Some(code)) {
+            return None;
+        }
+        packed |= u16::from(code) << (index * 3);
+    }
+    Some(packed)
+}
+
+fn decode_four_faces_tagged(packed: u16, tag: u16) -> Option<[[i32; 3]; 4]> {
+    if packed & 0xf000 != tag {
+        return None;
+    }
+    let mut faces = [[0; 3]; 4];
+    for (index, face) in faces.iter_mut().enumerate() {
+        let code = ((packed >> (index * 3)) & 7) as u8;
+        if !(1..=6).contains(&code) {
+            return None;
+        }
+        *face = FACINGS[code as usize - 1];
+    }
+    for i in 0..4 {
+        for j in 0..i {
+            if faces[i] == faces[j] {
+                return None;
+            }
+        }
+    }
+    Some(faces)
+}
+
+pub fn pack_program_faces(faces: [[i32; 3]; 4]) -> Option<u16> {
+    pack_four_faces_tagged(faces, PROGRAM_AUX_TAG)
+}
+
+pub fn program_faces(packed: u16) -> Option<[[i32; 3]; 4]> {
+    if packed == 0 {
+        return default_program_faces(FACINGS[2]);
+    }
+    decode_four_faces_tagged(packed, PROGRAM_AUX_TAG)
+}
+
+pub fn program_info_masks(packed: u16) -> Option<(u8, u8)> {
+    let faces = program_faces(packed)?;
+    let input = face_bit(faces[0])? | face_bit(faces[1])? | face_bit(faces[2])?;
+    let output = face_bit(faces[3])?;
+    Some((input, output))
 }
 
 /// Pack two six-bit masks into the auxiliary `u16`. Zero is the legacy
@@ -771,7 +834,7 @@ pub fn row_glow(mats: &[Mat], id: u16, data: u8) -> u8 {
             v => 3 + v,
         },
         KIND_REGISTER => u8::from(data & 8 != 0) * 13,
-        KIND_SELECT => u8::from(data & 1 != 0) * 7,
+        KIND_SELECT | KIND_PROGRAM => u8::from(data & 1 != 0) * 7,
         _ => m.emissive,
     }
 }

@@ -31,6 +31,8 @@ interface Exports {
   hua_set_info_faces(w: number, x: number, y: number, z: number, input: number, output: number): number;
   hua_get_select_faces(w: number, x: number, y: number, z: number, out: number): number;
   hua_set_select_faces(w: number, x: number, y: number, z: number, faces: number): number;
+  hua_get_program_faces(w: number, x: number, y: number, z: number, out: number): number;
+  hua_set_program_faces(w: number, x: number, y: number, z: number, faces: number): number;
   hua_get_soil(w: number, x: number, y: number, z: number, out: number): number;
   hua_set_soil(w: number, x: number, y: number, z: number, fertility: number, moisture: number): number;
   hua_get_light(w: number, x: number, y: number, z: number): number;
@@ -246,6 +248,35 @@ export class HuaKernel {
       faces.forEach((face, role) => face.forEach((component, axis) => { values[role * 3 + axis] = component; }));
       this.heap.i32.set(values, ptr >>> 2);
       return this.ex.hua_set_select_faces(this.w, x | 0, y | 0, z | 0, ptr) === 1;
+    } finally {
+      this.ex.hua_free(ptr, 12 * 4);
+    }
+  }
+
+  /** PROGRAM uses the same four roles but its own declaration table. */
+  getProgramFaces(x: number, y: number, z: number): [[number, number, number], [number, number, number], [number, number, number], [number, number, number]] | null {
+    const ptr = this.alloc(12 * 4);
+    try {
+      if (this.ex.hua_get_program_faces(this.w, x | 0, y | 0, z | 0, ptr) !== 1) return null;
+      const values = this.heap.i32.slice(ptr >>> 2, (ptr >>> 2) + 12);
+      return [0, 1, 2, 3].map((role) => [
+        values[role * 3], values[role * 3 + 1], values[role * 3 + 2],
+      ]) as [[number, number, number], [number, number, number], [number, number, number], [number, number, number]];
+    } finally {
+      this.ex.hua_free(ptr, 12 * 4);
+    }
+  }
+
+  setProgramFaces(
+    x: number, y: number, z: number,
+    faces: [[number, number, number], [number, number, number], [number, number, number], [number, number, number]],
+  ): boolean {
+    const ptr = this.alloc(12 * 4);
+    try {
+      const values = new Int32Array(12);
+      faces.forEach((face, role) => face.forEach((component, axis) => { values[role * 3 + axis] = component; }));
+      this.heap.i32.set(values, ptr >>> 2);
+      return this.ex.hua_set_program_faces(this.w, x | 0, y | 0, z | 0, ptr) === 1;
     } finally {
       this.ex.hua_free(ptr, 12 * 4);
     }

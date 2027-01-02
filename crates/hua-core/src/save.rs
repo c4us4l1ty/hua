@@ -495,6 +495,11 @@ impl World {
                     Some(parsed) => parsed,
                     None => return false,
                 };
+                // V10 did not exist in the pre-V9 declaration language. Never
+                // let a crafted legacy-layout section acquire PROGRAM later.
+                if legacy_layout && declarations.iter().any(|d| d.kind == crate::blocks::KIND_PROGRAM) {
+                    return false;
+                }
                 (declarations, mats, section_end, declaration_count, legacy_layout)
             } else {
                 (Vec::new(), crate::blocks::builtin_mats(), HEADER, 0, true)
@@ -1359,6 +1364,57 @@ mod tests {
         malformed_loaded.step();
         assert_eq!(malformed_loaded.get_data(0, SKY, 0), 0,
             "the first processed tick clears a stale malformed output");
+    }
+
+    #[test]
+    fn v10_program_table_wiring_output_and_hash_round_trip() {
+        let mut a = fixture(12345);
+        let id = a.declare_matter(
+            "name = saved-process\nkind = program\ntable = 0,0,0,0,0,0,0,1\n",
+        ).unwrap();
+        a.set_block(0, SKY, 0, id);
+        let faces = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [0, 1, 0]];
+        assert!(a.set_program_faces(0, SKY, 0, faces));
+        a.set_data(0, SKY, 0, 1);
+        settle(&mut a);
+        let hash = a.state_hash();
+        let bytes = a.save();
+        assert_eq!(&bytes[..4], b"HUA6");
+        assert!(String::from_utf8_lossy(&bytes).contains("table = 0,0,0,0,0,0,0,1"));
+
+        let mut b = World::new(12345);
+        assert!(b.load(&bytes));
+        align_residency(&mut b);
+        assert_eq!(b.declarations, a.declarations);
+        assert_eq!(b.program(id).unwrap().canonical(), "0,0,0,0,0,0,0,1");
+        assert_eq!(b.program_faces(0, SKY, 0), Some(faces));
+        assert_eq!(b.get_data(0, SKY, 0), 1);
+        assert_eq!(b.state_hash(), hash);
+        assert_eq!(b.save(), bytes);
+
+        // Identical resident wiring with a different declared table is a
+        // different program and therefore a different sealed state.
+        let mut other = fixture(12345);
+        let other_id = other.declare_matter(
+            "name = saved-process\nkind = program\ntable = 0,1,1,1,1,1,1,1\n",
+        ).unwrap();
+        other.set_block(0, SKY, 0, other_id);
+        assert!(other.set_program_faces(0, SKY, 0, faces));
+        other.set_data(0, SKY, 0, 1);
+        settle(&mut other);
+        assert_ne!(other.state_hash(), hash);
+
+        // A valid digest does not make an unknown opcode acceptable.
+        let canonical = a.declarations[0].canonical_source();
+        let invalid = canonical.replace(
+            "table = 0,0,0,0,0,0,0,1",
+            "table = 0,0,0,0,0,0,0,3",
+        );
+        let bad = declaration_only_save(&invalid, DECLARATION_LAYOUT_V2);
+        let mut destination = fixture(777);
+        let before = destination.state_hash();
+        assert!(!destination.load(&bad));
+        assert_eq!(destination.state_hash(), before, "a refused table is atomic");
     }
 
     #[test]

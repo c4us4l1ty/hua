@@ -239,8 +239,10 @@ impl World {
         // SELECT and its mux alias did not exist in the declaration language
         // before V9. Current marked imports may canonicalize that alias, but an
         // unmarked legacy replay must not acquire it retroactively.
-        if legacy_layout && declared.kind == KIND_SELECT {
-            return Err(crate::declare::DeclareError::UnknownKind("select/mux".into()));
+        if legacy_layout && matches!(declared.kind, KIND_SELECT | KIND_PROGRAM) {
+            return Err(crate::declare::DeclareError::UnknownKind(
+                if declared.kind == KIND_SELECT { "select/mux" } else { "program" }.into(),
+            ));
         }
         let legacy_name = matches!(declared.name.as_str(), "select" | "mux");
         if ((!legacy_name || !allow_legacy_names)
@@ -262,6 +264,16 @@ impl World {
     #[inline]
     pub fn mat(&self, id: u16) -> Mat {
         *crate::blocks::mat(&self.mats, id)
+    }
+
+    /// Return the validated V10 table belonging to a declared PROGRAM row.
+    /// The table is declaration state, not a per-cell byte or a hidden `Mat`
+    /// field. Legacy replay tables cannot acquire PROGRAM retroactively.
+    pub fn program(&self, id: u16) -> Option<crate::declare::Program> {
+        if self.legacy_layout || self.mat(id).kind != KIND_PROGRAM || (id as usize) < BLOCK_COUNT {
+            return None;
+        }
+        self.declarations.get(id as usize - BLOCK_COUNT)?.program
     }
 
     #[inline]
@@ -332,6 +344,9 @@ impl World {
             // back to the legacy all-faces default.
             return select_info_masks(packed).unwrap_or((0, 0));
         }
+        if kind == KIND_PROGRAM {
+            return program_info_masks(packed).unwrap_or((0, 0));
+        }
         if packed != 0 {
             return unpack_face_masks(packed);
         }
@@ -357,6 +372,42 @@ impl World {
     /// Alias for callers that call the four-face value a layout.
     pub fn select_layout(&self, x: i32, y: i32, z: i32) -> Option<[[i32; 3]; 4]> {
         self.select_faces(x, y, z)
+    }
+
+    /// The four named faces of a declared PROGRAM row. Its table remains in
+    /// the declaration; this auxiliary word only describes the wiring.
+    pub fn program_faces(&self, x: i32, y: i32, z: i32) -> Option<[[i32; 3]; 4]> {
+        if self.mat(self.get_block(x, y, z)).kind != KIND_PROGRAM {
+            return None;
+        }
+        program_faces(self.get_aux(x, y, z))
+    }
+
+    /// Set a complete PROGRAM layout atomically, using the same validation as
+    /// SELECT but a distinct auxiliary tag so the two state meanings cannot be
+    /// confused.
+    pub fn set_program_faces(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        faces: [[i32; 3]; 4],
+    ) -> bool {
+        if self.mat(self.get_block(x, y, z)).kind != KIND_PROGRAM {
+            return false;
+        }
+        let Some(packed) = pack_program_faces(faces) else { return false };
+        if self.get_aux(x, y, z) == packed {
+            return true;
+        }
+        if !self.set_aux(x, y, z, packed) {
+            return false;
+        }
+        self.enqueue(x, y, z);
+        for (nx, ny, nz) in neighbors6(x, y, z) {
+            self.enqueue(nx, ny, nz);
+        }
+        true
     }
 
     /// Set a complete SELECT layout atomically. Duplicate/non-axis faces and
@@ -396,9 +447,9 @@ impl World {
         self.set_select_faces(x, y, z, faces)
     }
 
-    /// Set independent input/output faces on a non-SELECT information primitive.
-    /// SELECT requires its four named faces and deliberately refuses this
-    /// lossy two-mask operation rather than guessing which input is control.
+    /// Set independent input/output faces on an ordinary information primitive.
+    /// SELECT and PROGRAM require four named faces and deliberately refuse
+    /// this lossy two-mask operation rather than guessing which input is control.
     /// Masks use `FACINGS` bit order; `FACE_ALL` and zero select all/none.
     /// Invalid rows, masks, or non-resident cells are refused without a write.
     pub fn set_info_faces(&mut self, x: i32, y: i32, z: i32, input: u8, output: u8) -> bool {
@@ -407,7 +458,7 @@ impl World {
         if input > FACE_ALL
             || output > FACE_ALL
             || !is_information_kind(kind)
-            || kind == KIND_SELECT
+            || matches!(kind, KIND_SELECT | KIND_PROGRAM)
         {
             return false;
         }
@@ -449,9 +500,14 @@ impl World {
     pub fn set_facing(&mut self, x: i32, y: i32, z: i32, facing: [i32; 3]) -> bool {
         let Some(output) = face_bit(facing) else { return false };
         let Some(input) = face_bit([-facing[0], -facing[1], -facing[2]]) else { return false };
-        if self.mat(self.get_block(x, y, z)).kind == KIND_SELECT {
+        let kind = self.mat(self.get_block(x, y, z)).kind;
+        if kind == KIND_SELECT {
             let Some(faces) = default_select_faces(facing) else { return false };
             return self.set_select_faces(x, y, z, faces);
+        }
+        if kind == KIND_PROGRAM {
+            let Some(faces) = default_program_faces(facing) else { return false };
+            return self.set_program_faces(x, y, z, faces);
         }
         self.set_info_faces(x, y, z, input, output)
     }
@@ -467,9 +523,14 @@ impl World {
     }
 
     pub fn clear_facing(&mut self, x: i32, y: i32, z: i32) -> bool {
-        if self.mat(self.get_block(x, y, z)).kind == KIND_SELECT {
+        let kind = self.mat(self.get_block(x, y, z)).kind;
+        if kind == KIND_SELECT {
             let Some(faces) = default_select_faces(FACINGS[2]) else { return false };
             return self.set_select_faces(x, y, z, faces);
+        }
+        if kind == KIND_PROGRAM {
+            let Some(faces) = default_program_faces(FACINGS[2]) else { return false };
+            return self.set_program_faces(x, y, z, faces);
         }
         self.set_info_faces(x, y, z, FACE_ALL, FACE_ALL)
     }
@@ -1758,6 +1819,21 @@ mod tests {
             Err(crate::declare::DeclareError::TableFull)
         ));
         assert_eq!((w.mats.len(), w.declarations.len()), before);
+    }
+
+    #[test]
+    fn v10_program_is_refused_by_the_legacy_declaration_layout() {
+        let source = "name = legacy-process\nkind = program\ntable = 0,0,0,0,0,0,0,1\n";
+        let mut current = World::new(12346);
+        assert!(current.declare_matter(source).is_ok());
+
+        let mut legacy = World::new_legacy(12346);
+        let before = (legacy.mats.len(), legacy.declarations.len());
+        assert!(matches!(
+            legacy.declare_matter(source),
+            Err(crate::declare::DeclareError::UnknownKind(name)) if name == "program"
+        ));
+        assert_eq!((legacy.mats.len(), legacy.declarations.len()), before);
     }
 
 }

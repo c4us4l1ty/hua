@@ -311,6 +311,43 @@ function recordDeclarationSession(
   };
 }
 
+// V10's declaration-aware fixture is deliberately separate from the established
+// solid-row seals above. It carries a canonical truth table through the same
+// HUS2 encoder and real replay validator used by the Book.
+function recordProgramSession() {
+  const SEED = 777006;
+  const w = ex.hua_world_new(SEED);
+  const p = ex.hua_player_new(w);
+  const view = ex.hua_view_new();
+  boot(w, p, view);
+  const source = 'name = replay-process\n'
+    + 'kind = program\n'
+    + 'solid = false\n'
+    + 'opaque = false\n'
+    + 'hardness = 0\n'
+    + 'conductivity = 0\n'
+    + 'heat_capacity = 128\n'
+    + 'emissive = 0\n'
+    + 'flammable = 0\n'
+    + 'table = 0,0,0,0,0,0,0,1\n';
+  const id = declareInWorld(w, source);
+  if (id < 0 || declarationSource(w, 0) !== source) {
+    throw new Error(`PROGRAM replay fixture was refused or not canonical (id ${id})`);
+  }
+  const [px, py, pz] = playerPos(p);
+  const x = Math.floor(px), y = Math.floor(py), z = Math.floor(pz);
+  ex.hua_place_block(w, x, y, z, id);
+  ex.hua_relight(w, Math.floor(x / 16), Math.floor(y / 16), Math.floor(z / 16));
+  if (ex.hua_get_block(w, x, y, z) !== id) throw new Error('PROGRAM replay fixture could not be placed');
+  return {
+    seed: SEED, ticks: 0, frames: 0, steps: [], streams: [], ops: [],
+    declarations: [{ tick: 0, frame: 0, seq: 0, id, source }],
+    edits: [{ tick: 0, frame: 0, x, y, z, id, seq: 1 }],
+    stateHash: u64(ex.hua_state_hash(w)),
+    playerHash: u64(ex.hua_player_state_hash(p)),
+  };
+}
+
 // Test-only conversion of a record made on the old table to the original
 // unmarked HUS2 container. The record layout is identical; only the new layout
 // flag is cleared, so this fixture exercises the bytes an old exporter wrote.
@@ -647,6 +684,42 @@ if (fileArg) {
     }
     check(declarationDiverged, 'a tampered declaration is caught by the sealed state hash');
   }
+  // V10 truth tables use the same canonical HUS2 declaration path. Keep this
+  // fixture separate so the established solid-row and legacy seals stay fixed.
+  {
+    const program = recordProgramSession();
+    const programBytes = encodeScroll(program);
+    const programDecoded = decodeScroll(programBytes);
+    check(String.fromCharCode(...programBytes.slice(0, 4)) === 'HUS2'
+      && programDecoded.declarations.length === 1
+      && programDecoded.declarations[0].source.includes('kind = program\n')
+      && programDecoded.declarations[0].source.includes('table = 0,0,0,0,0,0,0,1\n'),
+    'PROGRAM HUS2 carries its canonical data table');
+    verify(programDecoded, 'PROGRAM HUS2 replay');
+
+    const changedTable = structuredClone(programDecoded);
+    changedTable.declarations[0].source = changedTable.declarations[0].source
+      .replace('table = 0,0,0,0,0,0,0,1', 'table = 0,1,1,1,1,1,1,1');
+    let tableDiverged = false;
+    try {
+      tableDiverged = !verify(changedTable, 'changed PROGRAM table', false);
+    } catch {
+      tableDiverged = true;
+    }
+    check(tableDiverged, 'changing a declared PROGRAM table changes the sealed replay state');
+
+    const unknownOpcode = structuredClone(programDecoded);
+    unknownOpcode.declarations[0].source = unknownOpcode.declarations[0].source
+      .replace('table = 0,0,0,0,0,0,0,1', 'table = 0,0,0,0,0,0,0,3');
+    let opcodeRefused = false;
+    try {
+      replay(unknownOpcode);
+    } catch {
+      opcodeRefused = true;
+    }
+    check(opcodeRefused, 'HUS2 replay refuses an unknown PROGRAM opcode');
+  }
+
   // The old HUS1 table ended at id 34. Id 35 was not an undeclared built-in
   // then; it must not acquire SELECT's meaning when an old scroll is replayed.
   {

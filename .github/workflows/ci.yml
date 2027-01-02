@@ -51,6 +51,8 @@ jobs:
         run: node tools/closure-smoke.mjs
       - name: SELECT/MUX truth table, ABI and persistence
         run: node tools/select-smoke.mjs
+      - name: PROGRAM data-table execution, ABI and persistence
+        run: node tools/program-smoke.mjs
       - name: Proof-of-Transformation replay (record, encode, replay, hash)
         run: node tools/replay-smoke.mjs
       - name: Forge client and declaration persistence gate

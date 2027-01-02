@@ -1041,3 +1041,26 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   **`1c28803133668883`**; ledger UNCHANGED `e54a8d894ee92d78`; soak `287ea1e8ce3afd6c` →
   **`ba11afcd3bdd1f57`**; replay `6a63a154cf37a4f8` → **`23abcdf0f1117a93`**, player unchanged
   `f63ccaaf8260ac6f`. Real browser/WebGL visual and device verification remains open.
+
+### 2027-01-02 (V10 — data-only PROGRAM truth tables, increment 25)
+- **The increment:** add `KIND_PROGRAM = 13` and a validated eight-entry declaration table. The
+  syntax is `name = and_process`, `kind = program`, and
+  `table = 0,0,0,0,0,0,0,1`; entries are indexed by control/A/B bits `000` through `111`, with
+  opcodes `0` low, `1` high and `2` hold. Unknown opcodes and malformed tables are refused, never
+  evaluated as code. The processor uses ordinary directed control/A/B input faces and one output
+  face, with a distinct `0xb000` auxiliary tag and strict PROGRAM four-face ABI.
+- **Persistence and compatibility:** canonical declaration source (including the table) is saved and
+  hashed; per-cell wiring/output use HUA6 auxiliary state. HUS2 replay validates the same source.
+  Existing built-in ids, HUS1 encoding, legacy declaration layout refusal and established hashes are
+  unchanged. Declared PROGRAM rows use the generated `序` glyph and the Forge hint documents the
+  table syntax.
+- **Gate:** `npm run gate` and `npm run build` both EXIT 0. Native **137/137**, real-WASM PROGRAM
+  smoke **51 checks**, policy R1–R7, closure **99**, SELECT, replay including PROGRAM HUS2
+  carriage/tamper/refusal, Forge, asks, ledger, performance and native==WASM golden all pass. Golden **`b7d24f8315b18f3b`**, ledger
+  **`df893d89527a6fb8`**, soak **`ac87e8c1e5a8689a`**, and established replay state/player
+  **`10f8592a7d856875`/`f63ccaaf8260ac6f`** are unchanged. Final-gate tick ×600 measured **117.0 ms**.
+  Rebuilt ignored WASM artifact: **426,792 bytes**, SHA-256
+  **`cdd789eb88bc50b15f6cda1dd834843e71b3708de152613051d548878e144f52`**; glyph set **60**.
+- **Honest meter:** the table is deliberately bounded data, not a general programming language.
+  No real-browser visual or device audit is claimed; the new ABI and persistence paths are covered
+  by native and real-WASM smoke tests.

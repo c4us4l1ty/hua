@@ -736,6 +736,54 @@ pub extern "C" fn hua_set_select_faces(
     i32::from(w.set_select_faces(x, y, z, layout))
 }
 
+/// Read a PROGRAM layout as twelve i32 values in control/A/B/output order.
+/// Returns 1 only for a resident PROGRAM with a valid layout; other cells and
+/// malformed layouts return 0 and write nothing.
+#[no_mangle]
+pub extern "C" fn hua_get_program_faces(
+    w: *mut World,
+    x: i32,
+    y: i32,
+    z: i32,
+    out: *mut i32,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    let Some(faces) = w.program_faces(x, y, z) else { return 0 };
+    for (role, face) in faces.iter().enumerate() {
+        for axis in 0..3 {
+            unsafe { *out.add(role * 3 + axis) = face[axis] };
+        }
+    }
+    1
+}
+
+/// Set all four PROGRAM faces atomically from twelve i32 values in
+/// control/A/B/output order. Duplicate, non-axis and malformed layouts are
+/// refused without changing the old layout.
+#[no_mangle]
+pub extern "C" fn hua_set_program_faces(
+    w: *mut World,
+    x: i32,
+    y: i32,
+    z: i32,
+    faces: *const i32,
+) -> i32 {
+    if faces.is_null() {
+        return 0;
+    }
+    let Some(w) = (unsafe { w.as_mut() }) else { return 0 };
+    let mut layout = [[0i32; 3]; 4];
+    for role in 0..4 {
+        for axis in 0..3 {
+            layout[role][axis] = unsafe { *faces.add(role * 3 + axis) };
+        }
+    }
+    i32::from(w.set_program_faces(x, y, z, layout))
+}
+
 /// `hua_set_block` for the player's own hand, placing or digging (id 0):
 /// natural matter keeps its cut edges.
 #[no_mangle]

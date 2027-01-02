@@ -13,8 +13,55 @@
 
 use crate::blocks::{
     KIND_COUNTER, KIND_DISPLAY, KIND_FIRE, KIND_GAS, KIND_GATE, KIND_LAMP, KIND_LATCH, KIND_LIQUID,
-    KIND_NOT, KIND_REGISTER, KIND_SELECT, KIND_SIGNAL, KIND_SOLID, Mat, PhysicalMat,
+    KIND_NOT, KIND_REGISTER, KIND_PROGRAM, KIND_SELECT, KIND_SIGNAL, KIND_SOLID, Mat, PhysicalMat,
 };
+
+/// The constrained V10 process table. Entries are indexed by
+/// `(control << 2) | (input_a << 1) | input_b`, in 000..111 order.
+/// Opcode 0 drives low, 1 drives high, and 2 holds the previous output bit.
+/// There are no expressions, instructions, engine calls, or dynamic code paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Program {
+    entries: [u8; 8],
+}
+
+impl Program {
+    pub fn parse(source: &str) -> Result<Self, DeclareError> {
+        let parts: Vec<&str> = source.split(',').collect();
+        if parts.len() != 8 {
+            return Err(DeclareError::BadValue("table"));
+        }
+        let mut entries = [0u8; 8];
+        for (index, part) in parts.iter().enumerate() {
+            let text = part.trim();
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(DeclareError::BadValue("table"));
+            }
+            let value = text.parse::<u8>().map_err(|_| DeclareError::BadValue("table"))?;
+            if value > 2 {
+                return Err(DeclareError::BadValue("table"));
+            }
+            entries[index] = value;
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn canonical(&self) -> String {
+        self.entries.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+    }
+
+    /// Evaluate one row of the table. An invalid internal opcode fails closed
+    /// to low; validated declarations can only contain 0, 1, or 2.
+    pub fn evaluate(&self, control: bool, input_a: bool, input_b: bool, current: bool) -> u8 {
+        let index = ((control as usize) << 2) | ((input_a as usize) << 1) | input_b as usize;
+        match self.entries[index] {
+            0 => 0,
+            1 => 1,
+            2 => u8::from(current),
+            _ => 0,
+        }
+    }
+}
 
 /// A validated declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +75,10 @@ pub struct Declared {
     pub heat_capacity: u8,
     pub emissive: u8,
     pub flammable: u8,
+    /// V10 truth table, present only for `kind = program`. Keeping it beside
+    /// the validated source lets the world persist and hash it without putting
+    /// owned data into the copyable `Mat` behavior row.
+    pub program: Option<Program>,
 }
 
 /// Why a declaration was refused.
@@ -69,6 +120,7 @@ pub fn kind_by_name(name: &str) -> Option<u8> {
         "display" => KIND_DISPLAY,
         "register" => KIND_REGISTER,
         "select" | "mux" => KIND_SELECT,
+        "program" => KIND_PROGRAM,
         _ => return None,
     })
 }
@@ -100,6 +152,7 @@ pub fn declare(source: &str) -> Result<Declared, DeclareError> {
     let mut heat_capacity: Option<u8> = None;
     let mut emissive: Option<u8> = None;
     let mut flammable: Option<u8> = None;
+    let mut table: Option<String> = None;
     let mut seen: Vec<String> = Vec::new();
 
     for (i, raw) in source.lines().enumerate() {
@@ -134,6 +187,7 @@ pub fn declare(source: &str) -> Result<Declared, DeclareError> {
             }
             "emissive" => emissive = Some(parse_u8(value, 15, "emissive")?),
             "flammable" => flammable = Some(parse_u8(value, 255, "flammable")?),
+            "table" => table = Some(value.to_string()),
             other => return Err(DeclareError::UnknownKey(other.to_string())),
         }
     }
@@ -145,6 +199,12 @@ pub fn declare(source: &str) -> Result<Declared, DeclareError> {
     {
         return Err(DeclareError::BadName);
     }
+    let program = match (kind, table) {
+        (KIND_PROGRAM, Some(raw)) => Some(Program::parse(&raw)?),
+        (KIND_PROGRAM, None) => return Err(DeclareError::Missing("table")),
+        (_, Some(_)) => return Err(DeclareError::BadValue("table")),
+        (_, None) => None,
+    };
 
     Ok(Declared {
         name,
@@ -156,6 +216,7 @@ pub fn declare(source: &str) -> Result<Declared, DeclareError> {
         heat_capacity: heat_capacity.unwrap_or(128),
         emissive: emissive.unwrap_or(0),
         flammable: flammable.unwrap_or(0),
+        program,
     })
 }
 
@@ -193,6 +254,7 @@ pub fn kind_name(kind: u8) -> Option<&'static str> {
         KIND_DISPLAY => "display",
         KIND_REGISTER => "register",
         KIND_SELECT => "select",
+        KIND_PROGRAM => "program",
         _ => return None,
     })
 }
@@ -203,7 +265,7 @@ impl Declared {
     /// the formatting of the original authoring text.
     pub fn canonical_source(&self) -> String {
         let kind = kind_name(self.kind).expect("Declared kind is validated");
-        format!(
+        let mut source = format!(
             "name = {}\nkind = {}\nsolid = {}\nopaque = {}\nhardness = {}\nconductivity = {}\nheat_capacity = {}\nemissive = {}\nflammable = {}\n",
             self.name,
             kind,
@@ -214,7 +276,11 @@ impl Declared {
             self.heat_capacity,
             self.emissive,
             self.flammable,
-        )
+        );
+        if let Some(program) = self.program {
+            source.push_str(&format!("table = {}\n", program.canonical()));
+        }
+        source
     }
 
     /// Convert validated author data into the ordinary behavior row used by
@@ -289,8 +355,10 @@ mod tests {
             ("display", KIND_DISPLAY),
             ("register", KIND_REGISTER),
             ("select", KIND_SELECT),
+            ("program", KIND_PROGRAM),
         ] {
-            let d = declare(&format!("name = probe\nkind = {name}\n")).unwrap();
+            let table = if kind == KIND_PROGRAM { "\ntable = 0,1,1,0,1,0,0,1" } else { "" };
+            let d = declare(&format!("name = probe\nkind = {name}{table}\n")).unwrap();
             assert_eq!(d.kind, kind, "{name}");
         }
     }
@@ -383,6 +451,55 @@ mod tests {
         assert_eq!(declare(&canonical).unwrap(), original);
         assert!(canonical.contains("solid = true"));
         assert!(canonical.contains("heat_capacity = 128"));
+    }
+
+    #[test]
+    fn program_tables_are_bounded_canonical_data() {
+        let d = declare("name = parity\nkind = program\ntable = 0, 1, 1, 0, 1, 0, 0, 1\n").unwrap();
+        let program = d.program.expect("a program declaration carries its table");
+        assert_eq!(program.canonical(), "0,1,1,0,1,0,0,1");
+        let canonical = d.canonical_source();
+        assert!(canonical.contains("kind = program\n"));
+        assert!(canonical.ends_with("table = 0,1,1,0,1,0,0,1\n"));
+        assert_eq!(declare(&canonical).unwrap(), d);
+        // Entry order is control/A/B = 000,001,010,011,100,101,110,111.
+        assert_eq!(program.evaluate(false, false, false, false), 0);
+        assert_eq!(program.evaluate(false, true, false, false), 1);
+        assert_eq!(program.evaluate(true, true, false, false), 0);
+        assert_eq!(program.evaluate(true, true, true, false), 1);
+    }
+
+    #[test]
+    fn program_hold_preserves_only_the_output_bit() {
+        let d = declare("name = hold\nkind = program\ntable = 2,2,2,2,2,2,2,2\n").unwrap();
+        let program = d.program.unwrap();
+        assert_eq!(program.evaluate(false, false, false, false), 0);
+        assert_eq!(program.evaluate(true, true, true, true), 1);
+    }
+
+    #[test]
+    fn malformed_program_tables_are_refused() {
+        assert_eq!(
+            declare("name = missing\nkind = program\n").unwrap_err(),
+            DeclareError::Missing("table")
+        );
+        for table in [
+            "0,1,1,0,1,0,0",
+            "0,1,1,0,1,0,0,1,0",
+            "0,1,1,0,1,0,0,3",
+            "0,1,1,0,1,0,0,nope",
+            "0,1,1,0,1,0,0,-1",
+        ] {
+            assert_eq!(
+                declare(&format!("name = bad\nkind = program\ntable = {table}\n")).unwrap_err(),
+                DeclareError::BadValue("table"),
+                "table {table}",
+            );
+        }
+        assert_eq!(
+            declare("name = not-a-program\nkind = solid\ntable = 0,0,0,0,0,0,0,0\n").unwrap_err(),
+            DeclareError::BadValue("table")
+        );
     }
 
 }

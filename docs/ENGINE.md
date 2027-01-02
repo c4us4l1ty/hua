@@ -38,8 +38,8 @@ models (the additional R1 guard in `ci/kernel-policy.sh`).
 
 - **256 × 256** blocks, **96** tall: 16 × 16 columns of 6 chunks of 16³ (`world.rs`).
 - A chunk is flat arrays (no per-block objects): block id, light, integer temperature, a fractional
-  heat residual, a per-id byte, a `u16` auxiliary word (organic ages, directed faces and SELECT
-  layouts), and one bit per cell for matter the player shaped by hand.
+  heat residual, a per-id byte, a `u16` auxiliary word (organic ages, directed faces and
+  SELECT/PROGRAM layouts), and one bit per cell for matter the player shaped by hand.
 - A column is generated and lit the first time it is needed, and stays resident.
 - Block ids are `u16`; air is 0. Each world owns a `Vec<Mat>` material table, seeded from the immutable built-in rows; declared rows append to that world's copy, capped at 256 rows. Declaration names may not collide with other declarations or the reserved built-in names/palette aliases.
 
@@ -158,7 +158,7 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | **Phase** | block id + temp | Water's vaporisation line is altitude-adjusted (DECISIONS D35): at the declared 1 400 m valley floor it is 368 K, exactly the steam condense pin — one saturation line; at sea level it remains 373 K. Ice and snow melt at 274; stone melts at 1500 and lava sets at 1150 (fusion line, pressure-independent). |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage; DIRT/GRASS `soil_fertility[]` + `soil_moisture[]` | Given effective light + water + fertile soil + viable temperature, advance `SEED → PLANT1 → PLANT2 → TALLGRASS`; the final gated stage grows `LOG`/`LEAVES`. Mature neighbours shade the light check; growth absorbs adjacent water or spends stored moisture; spread passes the same gate on grass. |
-| **Information** | information rows + `data[]` pulse/result state; `aux[]` directed faces and SELECT layouts | A live source (fire, lava) feeds the pulse with level 15; a line thins by one cell; a gate opens where two pulses meet it; a lamp lights on one. V9 SELECT chooses A or B by its control face and drives only its output face. State is saved and deterministic. |
+| **Information** | information rows + `data[]` pulse/result state; `aux[]` directed faces and SELECT/PROGRAM layouts | A live source (fire, lava) feeds the pulse with level 15; a line thins by one cell; a gate opens where two pulses meet it; a lamp lights on one. V9 SELECT chooses A or B by its control face and drives only its output face. V10 PROGRAM evaluates its declaration's eight-entry data table over control/A/B and drives only its output face. State is saved and deterministic. |
 
 V5 soil values are declared game indices, not measurements: fertility is 0..255 (zero is sterile),
 and moisture is 0..255 growth-water units. DIRT and GRASS receive deterministic nonzero defaults;
@@ -275,6 +275,37 @@ A malformed or incomplete layout closes every face and clears a stale output; it
 to an undirected all-face connection. The generic two-mask setter deliberately refuses SELECT because
 two masks cannot preserve the control/A/B roles.
 
+**V10 PROGRAM (`序` on declared rows, `KIND_PROGRAM = 13`) is a bounded truth table, not a scripting
+language.** A declaration uses the same `key = value` matter language as other rows and adds exactly
+one required field:
+
+```
+name = and_process
+kind = program
+table = 0,0,0,0,0,0,0,1
+```
+
+`table` contains eight decimal opcodes in `(control << 2) | (input_a << 1) | input_b` order, from
+`000` through `111`. Opcode `0` drives low, `1` drives high, and `2` holds the previous output bit.
+Any other opcode, a wrong entry count, a non-decimal entry, a missing table, or `table` on another
+kind is refused atomically. There are no expressions, callbacks, engine calls, `unsafe` blocks, or
+code-evaluation path in the declaration or its evaluator; the processor only reads the validated
+bytes and the ordinary directed neighbour pulses.
+
+PROGRAM uses the same four distinct axis faces as SELECT in control/A/B/output order, but packs them
+with the distinct `0xb000` auxiliary tag. Its zero word has the same useful default (control below,
+A east, B west, output up). `data` bit 0 is the result, and the directed router prevents output
+feedback. The generic two-mask setter refuses PROGRAM as it does SELECT; the explicit four-face ABI
+is `hua_get_program_faces`/`hua_set_program_faces`. Malformed wiring closes all faces and clears a
+stale output rather than becoming an undirected process.
+
+The canonical declaration source, including `table`, is persisted in HUA4/HUA5/HUA6 declaration
+sections and folded into `hua_state_hash`; the per-cell wiring and output use HUA6 auxiliary state.
+An unmarked legacy declaration layout cannot acquire PROGRAM retroactively. The table therefore
+changes both the sealed state and the computed function without changing the wiring. HUS2 carries the
+same canonical declaration source, so declaration-bearing replay remains data-only and validates the
+table through the real parser.
+
 Plant growth is a rules model, not a biological simulator. The remaining integration work is:
 
 1. replace bulk `Assumed` material values with sourced measurements where available, retaining
@@ -318,9 +349,11 @@ hua_world_declaration_source(w, index, out, cap) -> i32            // canonical 
 hua_get_soil(w, x, y, z, out) -> i32                               // fertility + moisture bytes
 hua_set_soil(w, x, y, z, fertility, moisture) -> i32               // resident DIRT/GRASS only
 hua_get_info_faces(w, x, y, z, out) -> i32                         // input/output masks (2 bytes)
-hua_set_info_faces(w, x, y, z, input, output) -> i32               // non-SELECT information rows
-hua_get_select_faces(w, x, y, z, out) -> i32                       // 12 i32: control/A/B/output vectors
-hua_set_select_faces(w, x, y, z, faces) -> i32                     // atomic four-face write
+hua_set_info_faces(w, x, y, z, input, output) -> i32               // ordinary information rows only
+hua_get_select_faces(w, x, y, z, out) -> i32                       // SELECT: 12 i32 control/A/B/output
+hua_set_select_faces(w, x, y, z, faces) -> i32                     // atomic SELECT four-face write
+hua_get_program_faces(w, x, y, z, out) -> i32                      // PROGRAM: same four roles
+hua_set_program_faces(w, x, y, z, faces) -> i32                    // atomic PROGRAM four-face write
 ```
 
 A frame is one block of words: matrices, camera and light, then the chunks to draw, nearest first,
@@ -350,8 +383,11 @@ V9 adds the SELECT data/face API: `hua_get_data`/`hua_set_data`
 read and write the row's output byte, `hua_get_info_faces` exposes SELECT's derived input-union and
 output masks, and `hua_get_select_faces`/`hua_set_select_faces` transfer the four named vectors as
 twelve i32 values. Invalid, duplicate, non-axis or non-SELECT layouts return 0 without changing the
-old layout. The TypeScript wrappers return ordinary nested arrays, not views into wasm memory.
-`tools/forge-smoke.mjs` runs the actual client
+old layout. PROGRAM has separate, strict `*_program_faces` functions: non-PROGRAM cells are refused,
+and TypeScript exposes `getProgramFaces`/`setProgramFaces` returning ordinary nested arrays rather
+than views into wasm memory. `tools/program-smoke.mjs` runs those functions against the real WASM
+ABI for all eight rows of two different tables on identical wiring, an asymmetric control/A/B table,
+custom faces, HOLD, malformed writes, unknown opcodes and HUA6/state-hash restoration. `tools/forge-smoke.mjs` runs the actual client
 `HuaKernel`/`MatterTable` modules against the real WASM validator and checks authoring, palette,
 refusal, canonical reads, placement, and HUA4/HUA5 restoration.
 
@@ -383,13 +419,13 @@ As built; all GLSL is in `web/src/shaders.ts`.
 
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
 - Format `HUA3` for ordinary built-in-only worlds, `HUA4` when declarations are present, `HUA5`
-  when explicit soil state differs from deterministic generation, and `HUA6` when nonzero V7–V9
+  when explicit soil state differs from deterministic generation, and `HUA6` when nonzero V7–V10
   auxiliary state must be persisted, stored in IndexedDB (localStorage if that fails). HUA4/HUA5/HUA6
   retain the HUA3 fields and chunk-count offset, then store a declaration count, a u64 canonical
   declaration-section length, a u64 integrity digest, and length-delimited canonical declaration
   source before the chunk records. HUA5 adds `SOIL_SPARSE` records containing
   `(index, fertility, moisture)`; HUA6 adds `AUXP` records containing `(index, auxiliary u16)` for
-  organic ages, directed face masks, dispersed-seed marks, and SELECT's four-face layout. Soil- or aux-only deltas need no cell
+  organic ages, directed face masks, dispersed-seed marks, and SELECT/PROGRAM four-face layouts. Soil- or aux-only deltas need no cell
   record. Old HUA3 saves still load with the built-in table; old HUA4/HUA5/HUA6 saves load their
   validated declaration table. Loading regenerates default soil before applying any explicit
   HUA5/HUA6 soil records. The world is reconstructed by regenerating from the seed and applying deltas, which keeps
@@ -405,8 +441,8 @@ As built; all GLSL is in `web/src/shaders.ts`.
   (`0x4000_0000`) preserves the narrow legacy `select`/`mux` name exception on re-save. `select`
   is canonical and `mux` is accepted as an authoring alias, canonicalized on storage; the legacy
   loader normalizes that alias only for the reserved names. An undeclared legacy id 35 is refused, never silently treated as
-  built-in SELECT. SELECT's nonzero auxiliary layout and output are included in HUA6 and the full
-  state hash.
+  built-in SELECT. SELECT's and PROGRAM's nonzero auxiliary layouts and outputs are included in HUA6
+  and the full state hash; PROGRAM's canonical table is also included in the declaration hash.
 - A modified chunk is diffed against the chunk the seed grows. A quarter or less changed (the old
   documentation's threshold is now the implemented 1024-cell cutoff): a sparse record — a tag word
   where the coordinates would sit, the count, then `(index, cell)` pairs at 4 bytes each. More than
@@ -428,7 +464,7 @@ As built; all GLSL is in `web/src/shaders.ts`.
   apart from the explicitly marked narrow legacy alias normalization, so formatting-only or semantic edits
   cannot silently change the persisted row. The page sets such
   a save aside before writing a new one, and says so at boot when storage will not answer at all.
-  Malformed face-mask or SELECT-layout encodings fail closed rather than opening feedback routes. Loading rebuilds the
+  Malformed face-mask, SELECT-layout or PROGRAM-layout encodings fail closed rather than opening feedback routes. Loading rebuilds the
   final awake worklist after all
   cell records, so duplicate records cannot resurrect stale work. Data-only writes mark their chunk
   modified, ensuring pulse and growth state reaches the next save.
@@ -446,6 +482,7 @@ As built; all GLSL is in `web/src/shaders.ts`.
 | Fire spreads and dies | a controlled box of wood; assert burnout. |
 | Water finds its level | a controlled basin; assert equal level. |
 | Phase change | heat water to steam; cool lava to stone. |
-| Save/load round-trip | `hua_world_hash` before == after; HUA6 also checks SELECT layout/output equality. |
+| Save/load round-trip | `hua_world_hash` before == after; HUA6 also checks SELECT/PROGRAM layout/output equality and PROGRAM table/hash equality. |
 | SELECT/MUX conditional composition | `tools/select-smoke.mjs` drives the real WASM ABI through all eight control/A/B rows, custom faces, malformed/data-write atomicity and HUA6 reload; native tests also cover declared custom-face routing, dense legacy migration, malformed-layout reload, legacy id refusal and refused ABI data writes. |
+| PROGRAM data-table execution | `tools/program-smoke.mjs` (`npm run check:program`, in gate and CI) drives all eight rows of AND and OR on identical wiring, an asymmetric control/A/B table, custom faces, HOLD, strict ABI refusal and HUA6/state-hash round trips; native tests cover parsing, fail-closed execution and persistence. |
 | Legacy scroll compatibility | `tools/replay-smoke.mjs` pins HUS1 bytes and id-35 refusal, reproduces the pre-V9 HUS2 zero/frame seals, and checks marked current-layout and legacy-name imports. |

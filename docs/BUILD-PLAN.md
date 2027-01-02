@@ -1011,4 +1011,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   the clock counts once per period in order. Gate: native 76/76.
 - **Gate:** golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak `287ea1e8ce3afd6c`,
   closure 95, replay `6a63a154cf37a4f8` all UNCHANGED; wasm 326,673 bytes.
-
+- Increment 19 (P3.4 load, D51): serial-bus load of a nibble through the bottom (clock) and top
+  (data) faces. Gate: `a_register_loads_a_nibble_serially_then_counts_and_holds` passes; full
+  `npm run gate` EXIT 0; native 78/78; golden `5c2f3b7dfaad16b5` unchanged. Debug: the lava
+  that appeared to vanish was a liquid falling into air, fixed by a stone clock floor in the test.

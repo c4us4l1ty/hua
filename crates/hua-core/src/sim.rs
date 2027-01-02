@@ -904,19 +904,35 @@ impl World {
         // value (bits 0-3, wrapping 15 -> 0) and holds it between edges. Its
         // top bit (bit 3) is its output; bit 4 is edge memory.
         if kind == KIND_REGISTER {
-            let mut inputs = 0u8;
-            for (nx, ny, nz) in neighbors6(x, y, z) {
+            // Faces: the four horizontal faces count (a rising edge on any of
+            // them steps the value); the bottom face is the serial clock and
+            // the top face the serial data. On a rising edge of the clock the
+            // value shifts left and takes the data bit, so four clock pulses,
+            // most significant bit first, load a nibble. Nothing else moves it.
+            let mut horizontal = 0u8;
+            for (nx, ny, nz) in [(x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1)] {
                 if self.feeds((x, y, z), (nx, ny, nz)) > 0 {
-                    inputs = inputs.saturating_add(1);
+                    horizontal = horizontal.saturating_add(1);
                 }
             }
-            let high = inputs > 0;
+            let clock = self.feeds((x, y, z), (x, y - 1, z)) > 0;
+            let data = self.feeds((x, y, z), (x, y + 1, z)) > 0;
+            let high = horizontal > 0;
             let current = self.get_data(x, y, z);
             let value = current & 15;
-            let prev = (current >> 4) & 1;
-            let edge = high && prev == 0;
-            let next_value = if edge { (value + 1) & 15 } else { value };
-            let next = next_value | (u8::from(high) << 4);
+            // Bit 4: previous horizontal-high (count edge). Bit 5: previous clock-high.
+            let prev_count = (current >> 4) & 1;
+            let prev_clock = (current >> 5) & 1;
+            let count_edge = high && prev_count == 0;
+            let clock_edge = clock && prev_clock == 0;
+            let next_value = if clock_edge {
+                ((value << 1) | u8::from(data)) & 15
+            } else if count_edge {
+                (value + 1) & 15
+            } else {
+                value
+            };
+            let next = next_value | (u8::from(high) << 4) | (u8::from(clock) << 5);
             if next != current {
                 self.pending_info.push((x, y, z, next));
                 self.enqueue(x, y, z);
@@ -2735,5 +2751,91 @@ mod tests {
             }
         }
         assert!(changed >= 8, "the reloaded machine must keep counting, got {changed} changes");
+    }
+
+    /// Give a register's bottom face one serial clock pulse: lava under the
+    /// cell, settled, then spent and settled again. Lava is a liquid and falls
+    /// into air, so the clock cell rests on a stone floor.
+    fn clock_pulse(w: &mut World, x: i32, y: i32, z: i32) {
+        w.set_block(x, y - 2, z, STONE);
+        w.set_block(x, y - 1, z, LAVA);
+        w.set_temp(x, y - 1, z, mat(LAVA).spawn_k);
+        w.enqueue(x, y - 1, z);
+        w.enqueue(x, y, z);
+        for _ in 0..8 {
+            w.step();
+        }
+        w.set_block(x, y - 1, z, AIR);
+        w.enqueue(x, y - 1, z);
+        w.enqueue(x, y, z);
+        for _ in 0..8 {
+            w.step();
+        }
+    }
+
+    #[test]
+    fn a_register_loads_a_nibble_serially_then_counts_and_holds() {
+        // The load gate (D51). Four clock pulses on the bottom face, with the
+        // bit on the top face before each, load 0b1011 most significant first.
+        // Between clock pulses the data face may change and nothing moves; the
+        // value then holds through a quiet run, and the horizontal count input
+        // counts on from the loaded value.
+        const SKY: i32 = 80;
+        let mut w = directed_room(9995);
+        w.set_block(0, SKY, 0, REGISTER);
+        w.set_block(-1, SKY, 0, DISPLAY);
+        w.set_block(0, SKY, 1, LAMP);
+        w.enqueue(0, SKY, 0);
+        w.enqueue(-1, SKY, 0);
+        w.enqueue(0, SKY, 1);
+        for _ in 0..4 {
+            w.step();
+        }
+        // A data change with the clock low must not load anything.
+        w.set_block(0, SKY + 1, 0, LAVA);
+        w.set_temp(0, SKY + 1, 0, mat(LAVA).spawn_k);
+        w.enqueue(0, SKY + 1, 0);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..8 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 15, 0, "data alone, with no clock edge, loads nothing");
+        w.set_block(0, SKY + 1, 0, AIR);
+        w.enqueue(0, SKY + 1, 0);
+        w.enqueue(0, SKY, 0);
+        for _ in 0..4 {
+            w.step();
+        }
+        // Bits of 0b1011, most significant first: 1, 0, 1, 1.
+        for bit in [true, false, true, true] {
+            if bit {
+                w.set_block(0, SKY + 1, 0, LAVA);
+                w.set_temp(0, SKY + 1, 0, mat(LAVA).spawn_k);
+            } else {
+                w.set_block(0, SKY + 1, 0, AIR);
+            }
+            w.enqueue(0, SKY + 1, 0);
+            w.enqueue(0, SKY, 0);
+            for _ in 0..4 {
+                w.step();
+            }
+            clock_pulse(&mut w, 0, SKY, 0);
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 15, 0b1011, "four serial pulses load the nibble");
+        assert_eq!(w.get_data(-1, SKY, 0) & 15, 0b1011, "the display reads the loaded value");
+        assert_eq!(w.get_data(0, SKY, 1), 1, "the loaded top bit lights the lamp");
+        // Hold through a quiet run.
+        w.set_block(0, SKY + 1, 0, AIR);
+        w.enqueue(0, SKY + 1, 0);
+        for _ in 0..100 {
+            w.step();
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 15, 0b1011, "the loaded value holds");
+        // Counting continues from the loaded value: five counts wrap 11 to 0.
+        for edge in 1..=5u32 {
+            let before = w.get_data(0, SKY, 0) & 15;
+            assert!(pulse_edge(&mut w, |w| w.get_data(0, SKY, 0) & 15, before), "count {edge} did not step");
+        }
+        assert_eq!(w.get_data(0, SKY, 0) & 15, 0, "eleven plus five wraps to zero");
     }
 }

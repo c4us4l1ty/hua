@@ -32,7 +32,7 @@ kernel is a physically grounded slice with explicitly recorded discretisation an
 not yet an exact real-world simulator (see [`ENGINE.md`](ENGINE.md) §7).
 
 - Build: `npm ci`, `npm run rust:install`, `npm run build:wasm`, then `npm run dev` or `npm run build`.
-- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (69 native physics,
+- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (78 native physics,
   material, ledger and simulation tests), `npm run build:wasm`, `npm run check:physics` (physics ABI and
   reference readings), `npm run check:ledger` (conservation account books heat's energy/entropy and
   combustion's chemical potential),

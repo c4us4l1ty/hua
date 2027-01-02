@@ -57,7 +57,7 @@ export const MATTER: Matter[] = [
   m('计', 'counter', 0x4a3f54, 'metal', 'a rising edge steps it; its high bit holds for two counts'),
   m('非', 'inverter', 0x5b6470, 'metal', 'set against a block, it faces away: lit while nothing reaches it from behind'),
   m('显', 'display', 0x8a6a2e, 'metal', 'shows the counter or register beside it as its brightness'),
-  m('存', 'register', 0x3d5a4a, 'metal', 'counts rising edges to fifteen and holds; its top bit is its output'),
+  m('存', 'register', 0x3d5a4a, 'metal', 'counts rising edges to fifteen; loads a nibble from its clock and data faces'),
 ];
 
 export const WATER = 5;

@@ -163,13 +163,17 @@ fn write_material_rows(mats: &[blocks::Mat], out: &mut [i32]) {
     }
 }
 
-fn physics_row(physical: blocks::PhysicalMat) -> [f64; 12] {
-    let quantities = [
+fn physics_quantities(physical: &blocks::PhysicalMat) -> [physics::Quantity; 4] {
+    [
         physical.density_kg_m3,
         physical.specific_heat_j_kg_k,
         physical.thermal_conductivity_w_m_k,
         physical.emissivity,
-    ];
+    ]
+}
+
+fn physics_row(physical: blocks::PhysicalMat) -> [f64; 12] {
+    let quantities = physics_quantities(&physical);
     let mut row = [0.0; 12];
     for (j, quantity) in quantities.iter().enumerate() {
         let code = match quantity.prov() {
@@ -190,6 +194,52 @@ fn write_physics_rows(mats: &[blocks::Mat], out: &mut [f64]) {
     for (i, m) in mats.iter().enumerate().take(out.len() / 12) {
         out[i * 12..(i + 1) * 12].copy_from_slice(&physics_row(m.physical));
     }
+}
+
+const PHYSICS_SOURCE_FIELD_BYTES: usize = 192;
+const PHYSICS_SOURCE_SLOT_BYTES: usize = PHYSICS_SOURCE_FIELD_BYTES * 2;
+
+/// Number of bytes in one built-in material/quantity source slot. Each slot is
+/// a zero-padded dataset field followed by a zero-padded revision field. Slots
+/// are ordered by material id, then density/cp/conductivity/emissivity.
+#[no_mangle]
+pub extern "C" fn hua_material_physics_source_stride() -> i32 {
+    PHYSICS_SOURCE_SLOT_BYTES as i32
+}
+
+/// Read-only pinned source metadata for the built-in material table. Returns
+/// the number of quantity slots written, zero for an invalid buffer, or -1 if
+/// a source does not fit the fixed-width fields. Assumed, Unknown and Defined
+/// quantities have empty slots unless they explicitly carry a Source.
+#[no_mangle]
+pub extern "C" fn hua_material_physics_sources(out: *mut u8, cap: i32) -> i32 {
+    if out.is_null() || cap <= 0 {
+        return 0;
+    }
+    let n = ((cap as usize) / PHYSICS_SOURCE_SLOT_BYTES).min(blocks::BLOCK_COUNT * 4);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out, n * PHYSICS_SOURCE_SLOT_BYTES) };
+    for slot in 0..n {
+        let row = slot / 4;
+        let quantities = physics_quantities(&BUILTIN_MATS[row].physical);
+        let quantity = quantities[slot % 4];
+        let source = match quantity.prov() {
+            physics::Prov::Measured { .. } | physics::Prov::Derived { .. } => quantity.source(),
+            _ => None,
+        };
+        let dst = &mut bytes[slot * PHYSICS_SOURCE_SLOT_BYTES..(slot + 1) * PHYSICS_SOURCE_SLOT_BYTES];
+        dst.fill(0);
+        if let Some(source) = source {
+            if source.dataset.len() > PHYSICS_SOURCE_FIELD_BYTES
+                || source.revision.len() > PHYSICS_SOURCE_FIELD_BYTES
+            {
+                return -1;
+            }
+            dst[..source.dataset.len()].copy_from_slice(source.dataset.as_bytes());
+            let revision = PHYSICS_SOURCE_FIELD_BYTES;
+            dst[revision..revision + source.revision.len()].copy_from_slice(source.revision.as_bytes());
+        }
+    }
+    n as i32
 }
 
 /// Number of built-in block ids. Use `hua_world_block_count` for a world's

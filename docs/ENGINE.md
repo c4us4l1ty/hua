@@ -230,8 +230,20 @@ water row is no longer an approximation: its density, specific heat, conductivit
 vaporisation enthalpy are **derived** from a cited equation of state (CoolProp 8.2.0, default
 `Water`, values read 2027-01-01; the vaporisation enthalpy evaluated at the valley's
 altitude-adjusted T_sat), pinned on the physics ABI smoke and guarded by a native test. Fusion
-and liquid-surface emissivity remain declared Assumed-class by construction; no row anywhere
-claims measurement until a source revision is pinned.
+and liquid-surface emissivity remain declared Assumed-class by construction. D53/D54 established
+the source-revision rule and approved pinned secondary sources; D54 promoted granite only. V14
+promotes additional quantities only from a published range, a reported uncertainty, or a computed
+computed means and sample SDs from published replicate or across-type readings; all other quantities stay Assumed or
+Unknown rather than receiving an invented sigma. The final V14 audit keeps granite and dirt
+conductivity `Measured`, marks the three sand across-type summaries `Derived`, and restores dirt
+density/cp and all gravel bulk values to their original `Assumed` calibrations. Cobble and glass
+remain explicitly `Assumed` because their candidate sources do not match the rows closely enough.
+Sand uses the 43-row Table 1 dataset in [`PHYSICS-SOURCES.md`](PHYSICS-SOURCES.md): cp is derived
+per sample as volumetric heat capacity divided by density, and the reported sample SDs describe
+between-sample variability, not instrument uncertainty. Range-only claims retain D54's half-range
+convention. `hua_material_physics_sources` exposes zero-padded dataset/revision fields alongside
+the unchanged 12-f64 numeric ABI. Obsidian has no block row in this checkout and remains an explicit
+open item, not a relabelling of stone or glass.
 
 The heat solver uses SI `rho*cp` capacity and conductivity in an energy-conserving face law. Its
 `HEAT_TIME_SCALE` and voxel size are declared game calibrations, not a claim that one tick is a real

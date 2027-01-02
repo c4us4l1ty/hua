@@ -1144,3 +1144,31 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   `dist/hua_core.wasm` matches.
 - **Honest meter:** no real-browser visual, device, or real-legacy-file audit is claimed. The law is
   deterministic and tested in native and real WASM, but remains a coarse whole-cell approximation.
+
+### 2027-01-02 (V14 — sourced rocks & earth audit, increment 29)
+- **The increment:** the provenance audit finished with quantity-level decisions rather than a blanket
+  relabelling. STONE keeps its pinned granite readings; DIRT conductivity is measured from the CGJ
+  dry-soil range in section 2.3.1. SAND's three values are derived across-type summaries of the 43
+  dry samples in Campanale et al. Table 1: density 1468 ± 175 kg m^-3, cp 796 ± 65 J kg^-1 K^-1,
+  and conductivity 0.245 ± 0.043 W m^-1 K^-1. The source rows are archived in `tools/sand-source.csv`
+  and recomputed by `node tools/sand-summary.mjs`; cp is `(rho*c)/rho` per sample before the summary.
+- **Demotions and compatibility:** DIRT density/cp and all GRAVEL bulk values return to their original
+  `Assumed` calibrations. The Procedia crushed-aggregate tables are not loose gravel, the E3S candidate
+  is consolidated rock, and the Sensors table's rendered columns are incomplete. COBBLE and GLASS stay
+  `Assumed`; obsidian remains absent. The read-only source ABI adds 384-byte slots with 192-byte
+  dataset/revision fields, while the numeric 12-f64 material ABI, block ids, saves, HUS and gameplay
+  transitions remain unchanged.
+- **Gate:** `npm run gate`, `npm run typecheck` and `npm run build` all EXIT 0. Native **150/150**,
+  policy R1–R7, closure **99**, real-WASM physics/source ABI, kernel/tree/SELECT/PROGRAM/vapour,
+  replay including legacy seals, Forge, asks, ledger, performance and native==WASM golden all pass.
+- **Hashes and measurements:** golden moves intentionally from the V13 committed **`b7d24f8315b18f3b`**
+  to **`f510bc3406deb5b4`** because the material heat capacities/conductivity changed; native and WASM
+  agree. Ledger digest **`ab7ffa9fda6065b6`** covers **1,013,584** faces, **2,050** OPEN terms and **0**
+  refusals. Seeded soak remains **`4657b4983eeb7a97`** with **762** witnessed transformations; replay
+  state/player remain **`10f8592a7d856875`/`f63ccaaf8260ac6f`**. Final tick ×600 measured **144.0 ms**.
+  Rebuilt ignored WASM artifact: **488,325 bytes**, SHA-256
+  **`793da2b214f22f9e79a555bf0108faf90dd906fb8dd86c6da61c625dbd7df52a`**; `dist/hua_core.wasm` matches.
+- **Honest meter:** the sand SDs are across-type variability, not instrument uncertainty; all rows are
+  dry material-class approximations. No real-browser, device or real-legacy-file audit is claimed. The
+  V13 slope-carving/delta-deposition scenario remains unproven, and obsidian still needs a separate
+  block-id/save/UI/gameplay decision.

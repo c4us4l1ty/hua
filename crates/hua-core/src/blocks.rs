@@ -509,9 +509,9 @@ impl Mat {
 /// `Unknown`.
 const fn steam_physical() -> PhysicalMat {
     PhysicalMat {
-        density_kg_m3: Quantity::derived_static(0.5549439034904987, "kg m^-3", 5.0e-3, STEAM_EOS_METHOD),
-        specific_heat_j_kg_k: Quantity::derived_static(2009.2902478486992, "J kg^-1 K^-1", 5.0, STEAM_EOS_METHOD),
-        thermal_conductivity_w_m_k: Quantity::derived_static(2.683028972628991e-2, "W m^-1 K^-1", 5.0e-4, STEAM_EOS_METHOD),
+        density_kg_m3: Quantity::derived_sourced_static(0.5549439034904987, "kg m^-3", 5.0e-3, STEAM_EOS_METHOD, COOLPROP_SOURCE),
+        specific_heat_j_kg_k: Quantity::derived_sourced_static(2009.2902478486992, "J kg^-1 K^-1", 5.0, STEAM_EOS_METHOD, COOLPROP_SOURCE),
+        thermal_conductivity_w_m_k: Quantity::derived_sourced_static(2.683028972628991e-2, "W m^-1 K^-1", 5.0e-4, STEAM_EOS_METHOD, COOLPROP_SOURCE),
         emissivity: Quantity::unknown("dimensionless"),
         latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
         latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
@@ -520,9 +520,9 @@ const fn steam_physical() -> PhysicalMat {
 
 const fn water_physical() -> PhysicalMat {
     PhysicalMat {
-        density_kg_m3: Quantity::derived_static(998.2071504679437, "kg m^-3", 1.0e-1, WATER_EOS_METHOD),
-        specific_heat_j_kg_k: Quantity::derived_static(4184.0509245230505, "J kg^-1 K^-1", 5.0e-1, WATER_EOS_METHOD),
-        thermal_conductivity_w_m_k: Quantity::derived_static(5.980123555234505e-1, "W m^-1 K^-1", 2.0e-3, WATER_EOS_METHOD),
+        density_kg_m3: Quantity::derived_sourced_static(998.2071504679437, "kg m^-3", 1.0e-1, WATER_EOS_METHOD, COOLPROP_SOURCE),
+        specific_heat_j_kg_k: Quantity::derived_sourced_static(4184.0509245230505, "J kg^-1 K^-1", 5.0e-1, WATER_EOS_METHOD, COOLPROP_SOURCE),
+        thermal_conductivity_w_m_k: Quantity::derived_sourced_static(5.980123555234505e-1, "W m^-1 K^-1", 2.0e-3, WATER_EOS_METHOD, COOLPROP_SOURCE),
         emissivity: Quantity::assumed_static(0.96, "dimensionless", 0.96 * 0.05, "water-liquid-surface-emissivity-declared"),
         latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
         latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
@@ -537,6 +537,32 @@ const GRANITE_SOURCE: Source = Source {
     revision: "fetched-2027-01-01",
 };
 
+// D54/V14 pinned readings. A revision identifies the retrieved dataset, not a
+// claim that a secondary aggregation is a primary measurement. Quantities that
+// do not match the row's material class and dry state remain Assumed instead.
+const SOIL_CONDUCTIVITY_REVIEW_SOURCE: Source = Source {
+    dataset: "Canadian Geotechnical Journal — Effective thermal conductivity of granular soils",
+    revision: "doi:10.1139/cgj-2023-0465; online 2024-10-23; section 2.3.1 dry-soil range 0.15-0.45; fetched-2027-01-02",
+};
+const SAND_DATASET_SOURCE: Source = Source {
+    dataset: "Campanale et al. 2025 — Thermal properties of sands, Table 1 (43 dry samples)",
+    revision: "doi:10.1038/s41598-025-93054-w; PMC11897330; fetched-2027-01-02; tools/sand-source.csv; rounded mean +/- sample SD",
+};
+const SAND_DENSITY_METHOD: &str =
+    "Campanale et al. 2025 Table 1: rounded mean and sample SD of bulk density over 43 dry samples; across-type variability, not instrument uncertainty";
+const SAND_CP_METHOD: &str =
+    "Campanale et al. 2025 Table 1: per-sample cp=(rho*c)/rho from volumetric heat capacity and bulk density; rounded mean and sample SD over 43 dry samples";
+const SAND_CONDUCTIVITY_METHOD: &str =
+    "Campanale et al. 2025 Table 1: rounded mean and sample SD of thermal conductivity over 43 dry samples; across-type variability, not instrument uncertainty";
+const COOLPROP_SOURCE: Source = Source {
+    dataset: "CoolProp 8.2.0 — default Water EOS (PyPI wheel, x86_64)",
+    revision: "8.2.0; read 2027-01-01; state points in method",
+};
+const ISA_SOURCE: Source = Source {
+    dataset: "ISA-1976 standard atmosphere — sea-level ideal-gas density",
+    revision: "1976; physics.rs isa-1976-sea-level-ideal-gas",
+};
+
 const fn granite_physical() -> PhysicalMat {
     PhysicalMat {
         // Density 2640..2760 kg m^-3.
@@ -546,6 +572,26 @@ const fn granite_physical() -> PhysicalMat {
         // Thermal conductivity 1.2..4.2 W m^-1 K^-1.
         thermal_conductivity_w_m_k: Quantity::measured_static(2.5, "W m^-1 K^-1", 1.5, GRANITE_SOURCE),
         emissivity: Quantity::assumed_static(0.90, "dimensionless", 0.05, "granite-emissivity-game-approximation"),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
+    }
+}
+
+/// Bulk readings audited under D54. Each thermal/bulk quantity carries its own
+/// measured, derived or assumed provenance; emissivity and latent heats retain
+/// their explicit assumption/unknown contracts.
+const fn sourced_bulk_physical(
+    density: Quantity,
+    specific_heat: Quantity,
+    conductivity: Quantity,
+    emissivity: f64,
+    basis: &'static str,
+) -> PhysicalMat {
+    PhysicalMat {
+        density_kg_m3: density,
+        specific_heat_j_kg_k: specific_heat,
+        thermal_conductivity_w_m_k: conductivity,
+        emissivity: Quantity::assumed_static(emissivity, "dimensionless", 0.05, basis),
         latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
         latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
     }
@@ -616,11 +662,12 @@ const fn gas_physical(density: f64, cp: f64, conductivity: f64, basis: &'static 
 /// approximations, and emissivity is unknown rather than zero.
 const fn air_physical() -> PhysicalMat {
     PhysicalMat {
-        density_kg_m3: Quantity::derived_static(
+        density_kg_m3: Quantity::derived_sourced_static(
             1.225_000_018,
             "kg m^-3",
             0.0,
             "isa-1976-sea-level-ideal-gas",
+            ISA_SOURCE,
         ),
         specific_heat_j_kg_k: Quantity::assumed_static(
             1005.0,
@@ -669,11 +716,12 @@ const LATENT_WATER_FUSION: Quantity =
 /// the T_sat the world's boil/condense laws ride, D35), not at the 373.15 K
 /// sea-level reference — the row pays its latent bills where it actually boils.
 /// The same method at 373.15 K reads 2.2564e6 J/kg (σ 5.0e3).
-const LATENT_WATER_VAPOR: Quantity = Quantity::derived_static(
+const LATENT_WATER_VAPOR: Quantity = Quantity::derived_sourced_static(
     2.2695248e6,
     "J kg^-1",
     5.0e3,
     "CoolProp 8.2.0 default 'Water' EOS, h(sat vapour) - h(sat liquid) at 368.15 K (valley T_sat, D35); 2.2564e6 J/kg at 373.15 K",
+    COOLPROP_SOURCE,
 );
 const LATENT_BASALT_FUSION: Quantity =
     Quantity::assumed_static(4.2e5, "J kg^-1", 1.0e5, "molten-basalt-fusion-enthalpy-game-approximation");
@@ -691,13 +739,35 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(granite_physical().with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
     // dirt
     m(true, true, false, false, KIND_SOLID, 0, 0, 40, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(1600.0, 800.0, 0.30, 0.90, "dry-soil-bulk-game-approximation")),
+        .with_physical(sourced_bulk_physical(
+            // The density and cp remain the original declared calibrations:
+            // the candidate density table is moisture-dependent and ORNL calls
+            // its typical 850 J kg^-1 K^-1 an assumed value, not a measurement.
+            Quantity::assumed_static(1600.0, "kg m^-3", 160.0, "dry-soil-bulk-game-approximation"),
+            Quantity::assumed_static(800.0, "J kg^-1 K^-1", 80.0, "dry-soil-bulk-game-approximation"),
+            // The CGJ review directly gives dry-soil effective conductivity
+            // 0.15..0.45 W m^-1 K^-1 over the stated porosity range.
+            Quantity::measured_static(0.30, "W m^-1 K^-1", 0.15, SOIL_CONDUCTIVITY_REVIEW_SOURCE),
+            0.90,
+            "dry-soil-emissivity-game-approximation",
+        )),
     // grass
     m(true, true, false, false, KIND_SOLID, 0, 0, 45, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1500.0, 800.0, 0.30, 0.90, "dry-turf-bulk-game-approximation")),
     // sand — falls; held in great heat (1100 K, lava-class heat) it melts to glass
     m(true, true, false, false, KIND_SOLID, 0, 0, 35, 30, 96, 1100, GLASS, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
-        .with_physical(assumed_physical(1600.0, 830.0, 0.25, 0.90, "dry-quartz-bulk-game-approximation").with_latent(LATENT_SILICA_FUSION, LATENT_UNKNOWN)),
+        .with_physical(sourced_bulk_physical(
+            // Campanale et al. (2025), Table 1: 43 dry sand types, measured at
+            // room temperature. All three rows are derived across-type summaries
+            // (rounded mean +/- sample SD) of tools/sand-source.csv, not instrument
+            // uncertainties. cp is derived per sample as volumetric heat capacity
+            // / bulk density before summarising.
+            Quantity::derived_sourced_static(1468.0, "kg m^-3", 175.0, SAND_DENSITY_METHOD, SAND_DATASET_SOURCE),
+            Quantity::derived_sourced_static(796.0, "J kg^-1 K^-1", 65.0, SAND_CP_METHOD, SAND_DATASET_SOURCE),
+            Quantity::derived_sourced_static(0.245, "W m^-1 K^-1", 0.043, SAND_CONDUCTIVITY_METHOD, SAND_DATASET_SOURCE),
+            0.90,
+            "dry-quartz-emissivity-game-approximation",
+        ).with_latent(LATENT_SILICA_FUSION, LATENT_UNKNOWN)),
     // water — boils 373 K to steam, freezes 270 K to ice; spreads 6, every tick
     m(false, false, true, true, KIND_LIQUID, 0, 0, 0, 80, 255, 0, 0, 373, STEAM, 270, ICE, 0, 0, 1, 6, false, false)
         .with_physical(water_physical().with_latent(LATENT_WATER_FUSION, LATENT_WATER_VAPOR)),
@@ -723,12 +793,17 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(550.0, 1700.0, 0.15, 0.90, "pine-planks-game-approximation")),
     // cobble — melts to lava at 1500 K
     m(true, true, false, false, KIND_SOLID, 0, 0, 100, 55, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        // Basalt is only a declared class approximation, not a cobble
+        // measurement; keep the original calibration and provenance honest.
         .with_physical(assumed_physical(2800.0, 800.0, 2.0, 0.90, "basalt-bulk-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
     // brick
     m(true, true, false, false, KIND_SOLID, 0, 0, 110, 55, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1800.0, 840.0, 0.70, 0.90, "fired-clay-game-approximation")),
     // glass — never melts (melt 0: the row, not a special case)
     m(true, false, true, false, KIND_SOLID, 0, 0, 20, 10, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        // Schott's broad silicate/optical-glass ranges and MakeItFrom's
+        // soda-lime ranges are not one measurement of this row. Retain the
+        // declared game calibration instead of inventing a precise sigma.
         .with_physical(assumed_physical(2500.0, 840.0, 1.0, 0.84, "soda-lime-glass-game-approximation")),
     // ice — melts 274 K to water
     m(true, false, true, false, KIND_SOLID, 0, 0, 30, 60, 128, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
@@ -744,6 +819,10 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(steam_physical().with_latent(LATENT_UNKNOWN, LATENT_WATER_VAPOR)),
     // gravel — falls
     m(true, true, false, false, KIND_SOLID, 0, 0, 50, 45, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, false)
+        // All three bulk values stay at the original calibration. The
+        // Definecivil density page is internally inconsistent, the E3S cp
+        // dataset is consolidated Cretaceous rock rather than loose gravel,
+        // and the Sensors table's rendered columns are incomplete.
         .with_physical(assumed_physical(1700.0, 800.0, 0.30, 0.90, "dry-gravel-bulk-game-approximation")),
     // bedrock
     m(true, true, false, false, KIND_SOLID, 0, 0, 255, 10, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
@@ -980,12 +1059,10 @@ mod tests {
     }
 
     #[test]
-    fn the_water_row_is_derived_not_measured_and_no_row_claims_measurement() {
-        // D39: water's three cited-EOS quantities are Derived (a named,
-        // checkable method), not Measured — no measurement claim exists in
-        // this world until a source revision is pinned and recorded. The
-        // guard is global on purpose: an Assumed row silently relabelled as a
-        // measurement is exactly the failure this test exists to catch.
+    fn knowledge_rows_carry_pinned_sources() {
+        // D39/D54/V14: every material Measured or Derived claim carries a
+        // non-empty dataset and revision. Assumed and Unknown remain honest
+        // alternatives; they are never silently promoted by this guard.
         let water = &BUILTIN_MATS[WATER as usize].physical;
         assert!(matches!(water.density_kg_m3.prov(), Prov::Derived { .. }));
         assert!(matches!(water.specific_heat_j_kg_k.prov(), Prov::Derived { .. }));
@@ -1000,17 +1077,81 @@ mod tests {
                 row.physical.latent_vaporisation_j_kg,
             ];
             for q in quantities {
-                if matches!(q.prov(), Prov::Measured { .. }) {
-                    // D54: a measurement claim needs a pinned source, and only
-                    // the granite row has one so far.
-                    assert_eq!(id, STONE as usize, "row {id} claims a measurement with no pinned source");
-                    assert!(q.source().is_some_and(|s| !s.dataset.is_empty() && !s.revision.is_empty()));
+                if matches!(q.prov(), Prov::Measured { .. } | Prov::Derived { .. }) {
+                    assert!(q.source().is_some_and(|s| !s.dataset.is_empty() && !s.revision.is_empty()),
+                        "row {id} knowledge claim has no pinned source");
                 }
+            }
+        }
+        let stone = BUILTIN_MATS[STONE as usize].physical;
+        for q in [stone.density_kg_m3, stone.specific_heat_j_kg_k, stone.thermal_conductivity_w_m_k] {
+            assert!(matches!(q.prov(), Prov::Measured { .. }));
+            assert!(q.source().is_some_and(|s| !s.dataset.is_empty() && !s.revision.is_empty()));
+        }
+        let dirt = BUILTIN_MATS[DIRT as usize].physical;
+        assert!(matches!(dirt.density_kg_m3.prov(), Prov::Assumed { .. }));
+        assert!(matches!(dirt.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
+        assert!(matches!(dirt.thermal_conductivity_w_m_k.prov(), Prov::Measured { .. }));
+        assert!(dirt.thermal_conductivity_w_m_k.source().is_some());
+        let sand = BUILTIN_MATS[SAND as usize].physical;
+        assert!(matches!(sand.density_kg_m3.prov(), Prov::Derived { .. }));
+        assert!(matches!(sand.specific_heat_j_kg_k.prov(), Prov::Derived { .. }));
+        assert!(matches!(sand.thermal_conductivity_w_m_k.prov(), Prov::Derived { .. }));
+        for q in [sand.density_kg_m3, sand.specific_heat_j_kg_k, sand.thermal_conductivity_w_m_k] {
+            assert!(q.source().is_some_and(|s| !s.dataset.is_empty() && !s.revision.is_empty()));
+        }
+        let gravel = BUILTIN_MATS[GRAVEL as usize].physical;
+        assert!(matches!(gravel.density_kg_m3.prov(), Prov::Assumed { .. }));
+        assert!(matches!(gravel.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
+        assert!(matches!(gravel.thermal_conductivity_w_m_k.prov(), Prov::Assumed { .. }));
+        assert_eq!(gravel.thermal_conductivity_w_m_k.value(), 0.30);
+        assert_eq!(gravel.thermal_conductivity_w_m_k.sigma(), 0.03);
+        for physical in [stone, dirt, sand, gravel] {
+            assert!(matches!(physical.emissivity.prov(), Prov::Assumed { .. }));
+        }
+        // Do not promote a different material's table to cobble or glass:
+        // these remain explicitly declared game calibrations (V14 audit).
+        for id in [COBBLE, GLASS] {
+            let physical = BUILTIN_MATS[id as usize].physical;
+            for q in [physical.density_kg_m3, physical.specific_heat_j_kg_k, physical.thermal_conductivity_w_m_k, physical.emissivity] {
+                assert!(matches!(q.prov(), Prov::Assumed { .. }), "V14 row {id} must stay Assumed");
             }
         }
         assert!(matches!(BUILTIN_MATS[AIR as usize].physical.emissivity.prov(), Prov::Unknown));
         assert!(matches!(BUILTIN_MATS[FIRE as usize].physical.emissivity.prov(), Prov::Unknown));
         assert!(matches!(BUILTIN_MATS[STEAM as usize].physical.emissivity.prov(), Prov::Unknown));
+    }
+
+    #[test]
+    fn v14_dry_state_readings_match_their_declared_uncertainty_basis() {
+        let dirt = BUILTIN_MATS[DIRT as usize].physical;
+        assert_eq!(dirt.density_kg_m3.value(), 1600.0);
+        assert_eq!(dirt.density_kg_m3.sigma(), 160.0);
+        assert!(matches!(dirt.density_kg_m3.prov(), Prov::Assumed { .. }));
+        assert_eq!(dirt.specific_heat_j_kg_k.value(), 800.0);
+        assert_eq!(dirt.specific_heat_j_kg_k.sigma(), 80.0);
+        assert!(matches!(dirt.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
+        assert_eq!(dirt.thermal_conductivity_w_m_k.value(), 0.30);
+        assert_eq!(dirt.thermal_conductivity_w_m_k.sigma(), 0.15);
+
+        let sand = BUILTIN_MATS[SAND as usize].physical;
+        assert_eq!(sand.density_kg_m3.value(), 1468.0);
+        assert_eq!(sand.density_kg_m3.sigma(), 175.0);
+        assert_eq!(sand.specific_heat_j_kg_k.value(), 796.0);
+        assert_eq!(sand.specific_heat_j_kg_k.sigma(), 65.0);
+        assert!(matches!(sand.specific_heat_j_kg_k.prov(), Prov::Derived { .. }));
+        assert_eq!(sand.thermal_conductivity_w_m_k.value(), 0.245);
+        assert_eq!(sand.thermal_conductivity_w_m_k.sigma(), 0.043);
+
+        let gravel = BUILTIN_MATS[GRAVEL as usize].physical;
+        assert_eq!(gravel.density_kg_m3.value(), 1700.0);
+        assert_eq!(gravel.density_kg_m3.sigma(), 170.0);
+        assert!(matches!(gravel.density_kg_m3.prov(), Prov::Assumed { .. }));
+        assert_eq!(gravel.specific_heat_j_kg_k.value(), 800.0);
+        assert_eq!(gravel.specific_heat_j_kg_k.sigma(), 80.0);
+        assert!(matches!(gravel.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
+        assert_eq!(gravel.thermal_conductivity_w_m_k.value(), 0.30);
+        assert_eq!(gravel.thermal_conductivity_w_m_k.sigma(), 0.03);
     }
 
     #[test]

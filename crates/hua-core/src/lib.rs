@@ -820,6 +820,137 @@ pub extern "C" fn hua_set_soil(w: *mut World, x: i32, y: i32, z: i32, fertility:
     }
 }
 
+/// V11 atmospheric read stride: `[mass_g, humidity_permille]` as exact u64
+/// entries. The humidity value is the declared coarse index, not an EOS RH.
+#[no_mangle]
+pub extern "C" fn hua_vapour_stride() -> i32 {
+    2
+}
+
+#[no_mangle]
+pub extern "C" fn hua_vapour_read(
+    w: *const World,
+    x: i32,
+    y: i32,
+    z: i32,
+    out: *mut u64,
+    cap: i32,
+) -> i32 {
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    if out.is_null() || cap < 2 {
+        return 0;
+    }
+    let row = [
+        w.vapour_at(x, y, z),
+        u64::from(w.vapour_humidity_permille(x, y, z)),
+    ];
+    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, 2) };
+    2
+}
+
+/// Total water mass in the sparse atmospheric field, in grams.
+#[no_mangle]
+pub extern "C" fn hua_vapour_total(w: *const World) -> u64 {
+    unsafe { w.as_ref() }.map_or(0, World::vapour_total_g)
+}
+
+/// Read-only V11 calibration vector: cell size, wind xyz, rise xyz, advection
+/// period, rise period, evaporation period, minimum warm delta K, and the
+/// declared humidity-index denominator. All values are Assumed game settings.
+#[no_mangle]
+pub extern "C" fn hua_vapour_config_stride() -> i32 {
+    12
+}
+
+#[no_mangle]
+pub extern "C" fn hua_vapour_config(out: *mut i32, cap: i32) -> i32 {
+    if out.is_null() || cap < 12 {
+        return 0;
+    }
+    let row = [
+        crate::world::VAPOUR_CELL,
+        crate::world::VAPOUR_WIND[0],
+        crate::world::VAPOUR_WIND[1],
+        crate::world::VAPOUR_WIND[2],
+        crate::world::VAPOUR_RISE[0],
+        crate::world::VAPOUR_RISE[1],
+        crate::world::VAPOUR_RISE[2],
+        crate::world::VAPOUR_ADVECT_TICKS as i32,
+        crate::world::VAPOUR_RISE_TICKS as i32,
+        crate::world::EVAPORATION_PERIOD_TICKS as i32,
+        crate::world::EVAPORATION_MIN_WARM_K as i32,
+        crate::world::VAPOUR_SATURATION_G as i32,
+    ];
+    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, row.len()) };
+    row.len() as i32
+}
+
+/// V12 weather read stride: `[phase, packets, cloud_ticks_left, raw_aux]` as
+/// exact u64 entries. Phase 1 is cloud, 2 is rain, and 0 is ordinary matter.
+#[no_mangle]
+pub extern "C" fn hua_weather_stride() -> i32 {
+    4
+}
+
+#[no_mangle]
+pub extern "C" fn hua_weather_read(
+    w: *const World,
+    x: i32,
+    y: i32,
+    z: i32,
+    out: *mut u64,
+    cap: i32,
+) -> i32 {
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    if out.is_null() || cap < 4 {
+        return 0;
+    }
+    let phase = w.weather_at(x, y, z);
+    let packets = u64::from(phase != 0);
+    let hold = if phase == crate::world::WEATHER_CLOUD {
+        u64::from(w.get_data(x, y, z))
+    } else {
+        0
+    };
+    let row = [u64::from(phase), packets, hold, u64::from(w.get_aux(x, y, z))];
+    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, row.len()) };
+    row.len() as i32
+}
+
+/// Total whole water-voxel packets held by V12 cloud/rain cells.
+#[no_mangle]
+pub extern "C" fn hua_weather_total(w: *const World) -> u64 {
+    unsafe { w.as_ref() }.map_or(0, World::weather_total_packets)
+}
+
+/// Combined declared water account in grams: resident liquid WATER + coarse
+/// vapour + whole V12 cloud/rain packets. Soil moisture is not a mass unit.
+#[no_mangle]
+pub extern "C" fn hua_water_account(w: *const World) -> u64 {
+    unsafe { w.as_ref() }.map_or(0, World::water_account_g)
+}
+
+/// Read-only V12 calibration vector: condensation period, cloud hold ticks,
+/// and the non-mass soil-moisture increment on rain impact.
+#[no_mangle]
+pub extern "C" fn hua_weather_config_stride() -> i32 {
+    3
+}
+
+#[no_mangle]
+pub extern "C" fn hua_weather_config(out: *mut i32, cap: i32) -> i32 {
+    if out.is_null() || cap < 3 {
+        return 0;
+    }
+    let row = [
+        crate::world::CONDENSATION_PERIOD_TICKS as i32,
+        i32::from(crate::world::CLOUD_HOLD_TICKS),
+        i32::from(crate::world::RAIN_SOIL_MOISTURE),
+    ];
+    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, row.len()) };
+    row.len() as i32
+}
+
 #[no_mangle]
 pub extern "C" fn hua_get_light(w: *mut World, x: i32, y: i32, z: i32) -> u8 {
     match unsafe { w.as_ref() } {
@@ -1015,6 +1146,7 @@ pub extern "C" fn hua_world_hash(w: *mut World) -> u64 {
             h = h.wrapping_mul(0x100000001b3);
         }
     }
+    w.fold_vapour(&mut h);
     h
 }
 

@@ -35,6 +35,17 @@ interface Exports {
   hua_set_program_faces(w: number, x: number, y: number, z: number, faces: number): number;
   hua_get_soil(w: number, x: number, y: number, z: number, out: number): number;
   hua_set_soil(w: number, x: number, y: number, z: number, fertility: number, moisture: number): number;
+  hua_vapour_stride(): number;
+  hua_vapour_read(w: number, x: number, y: number, z: number, out: number, cap: number): number;
+  hua_vapour_total(w: number): bigint;
+  hua_vapour_config_stride(): number;
+  hua_vapour_config(out: number, cap: number): number;
+  hua_weather_stride(): number;
+  hua_weather_read(w: number, x: number, y: number, z: number, out: number, cap: number): number;
+  hua_weather_total(w: number): bigint;
+  hua_water_account(w: number): bigint;
+  hua_weather_config_stride(): number;
+  hua_weather_config(out: number, cap: number): number;
   hua_get_light(w: number, x: number, y: number, z: number): number;
   hua_get_temp(w: number, x: number, y: number, z: number): number;
   hua_tod(w: number): number;
@@ -288,6 +299,78 @@ export class HuaKernel {
 
   getTemp(x: number, y: number, z: number): number {
     return this.ex.hua_get_temp(this.w, x | 0, y | 0, z | 0);
+  }
+
+  /** V11 coarse atmospheric mass and declared humidity index at a voxel. */
+  vapour(x: number, y: number, z: number): { massGrams: bigint; humidityPermille: number } | null {
+    const ptr = this.alloc(2 * 8);
+    try {
+      if (this.ex.hua_vapour_read(this.w, x | 0, y | 0, z | 0, ptr, 2) !== 2) return null;
+      const view = new DataView(this.heap.u8.buffer, ptr, 2 * 8);
+      return {
+        massGrams: view.getBigUint64(0, true),
+        humidityPermille: Number(view.getBigUint64(8, true)),
+      };
+    } finally {
+      this.ex.hua_free(ptr, 2 * 8);
+    }
+  }
+
+  vapourTotal(): bigint {
+    return BigInt.asUintN(64, this.ex.hua_vapour_total(this.w));
+  }
+
+  /** The declared wind/rise/period configuration, or null on an ABI refusal. */
+  vapourConfig(): number[] | null {
+    const stride = this.ex.hua_vapour_config_stride();
+    const ptr = this.alloc(stride * 4);
+    try {
+      if (this.ex.hua_vapour_config(ptr, stride) !== stride) return null;
+      return Array.from(this.heap.i32.slice(ptr >>> 2, (ptr >>> 2) + stride));
+    } finally {
+      this.ex.hua_free(ptr, stride * 4);
+    }
+  }
+
+  /** V12 cloud/rain state at a voxel. Packets are whole water voxels. */
+  weather(x: number, y: number, z: number): {
+    phase: number;
+    packets: number;
+    cloudTicksLeft: number;
+    aux: number;
+  } | null {
+    const ptr = this.alloc(4 * 8);
+    try {
+      if (this.ex.hua_weather_read(this.w, x | 0, y | 0, z | 0, ptr, 4) !== 4) return null;
+      const view = new DataView(this.heap.u8.buffer, ptr, 4 * 8);
+      return {
+        phase: Number(view.getBigUint64(0, true)),
+        packets: Number(view.getBigUint64(8, true)),
+        cloudTicksLeft: Number(view.getBigUint64(16, true)),
+        aux: Number(view.getBigUint64(24, true)),
+      };
+    } finally {
+      this.ex.hua_free(ptr, 4 * 8);
+    }
+  }
+
+  weatherTotal(): bigint {
+    return BigInt.asUintN(64, this.ex.hua_weather_total(this.w));
+  }
+
+  waterAccount(): bigint {
+    return BigInt.asUintN(64, this.ex.hua_water_account(this.w));
+  }
+
+  weatherConfig(): number[] | null {
+    const stride = this.ex.hua_weather_config_stride();
+    const ptr = this.alloc(stride * 4);
+    try {
+      if (this.ex.hua_weather_config(ptr, stride) !== stride) return null;
+      return Array.from(this.heap.i32.slice(ptr >>> 2, (ptr >>> 2) + stride));
+    } finally {
+      this.ex.hua_free(ptr, stride * 4);
+    }
   }
 
   /** The world's own time of day (0 midnight .. 1 midnight) — time moves only

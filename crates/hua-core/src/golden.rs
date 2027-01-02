@@ -119,5 +119,6 @@ pub fn scenario_hash(seed: u64) -> u64 {
             }
         }
     }
+    w.fold_vapour(&mut h);
     h
 }

@@ -84,6 +84,14 @@ pub mod cause {
     pub const QUENCH: u8 = 6;
     pub const GROW: u8 = 7;
     pub const DISPERSE: u8 = 8;
+    /// V11 liquid water became atmospheric vapour; the matching mass is in
+    /// the coarse field rather than in a newly created block.
+    pub const EVAPORATE: u8 = 12;
+    /// V12 saturated vapour became one loaded cloud packet.
+    pub const CONDENSE: u8 = 13;
+    /// V12 rain became liquid water on impact; soil moisture remains a
+    /// separate gameplay index, not an additional mass transfer.
+    pub const RAIN: u8 = 14;
 }
 
 /// One transformation the laws performed. Nothing scripts these: the journal
@@ -489,7 +497,7 @@ impl World {
     }
 
     /// Change a cell as a consequence of a law, and remember that it happened.
-    fn transform(&mut self, x: i32, y: i32, z: i32, to: u16, cause: u8) {
+    fn transform(&mut self, x: i32, y: i32, z: i32, to: u16, cause: u8) -> u16 {
         let from = self.set_block(x, y, z, to);
         if from != to
             && self.events.len() < MAX_EVENTS
@@ -498,6 +506,7 @@ impl World {
         {
             self.events.push(Event { x, y, z, from: from as u8, to: to as u8, cause });
         }
+        from
     }
 
     // ------------------------------------------------------------ the tick
@@ -519,7 +528,7 @@ impl World {
 
         let cells: Vec<(i32, i32, i32)> = self.queued.iter().cloned().collect();
         self.queued.clear();
-        for (x, y, z) in cells {
+        for &(x, y, z) in &cells {
             self.process_cell(x, y, z);
         }
         // Commit the information writes together: each information cell read
@@ -553,6 +562,138 @@ impl World {
                 self.process_organic(x, y, z, id);
             }
         }
+
+        // V11 is a sparse atmospheric pass, after the ordinary matter laws.
+        // It uses the same start-of-tick candidate snapshot plus the hot set,
+        // so a warm pool high above the player is not accidentally skipped.
+        self.step_vapour(&cells);
+    }
+
+    /// V11 evaporation and coarse atmospheric transport. A due, warm,
+    /// sky-facing water voxel is removed and exactly its declared mass is
+    /// inserted into the sparse field. The field is advected from a snapshot,
+    /// so map order cannot affect the result and no mass is duplicated.
+    fn step_vapour(&mut self, candidates: &[(i32, i32, i32)]) {
+        // Unmarked legacy replay worlds retain their pre-V11 behaviour. New
+        // current worlds opt into the law by using the normal world constructor.
+        if self.legacy_layout {
+            return;
+        }
+        // Condense the previous field before advection/evaporation. This keeps
+        // each pass atomic with respect to the start-of-tick atmospheric state
+        // and gives warm and cool columns a deterministic saturation reading.
+        if self.tick % crate::world::CONDENSATION_PERIOD_TICKS == 0 {
+            self.condense_vapour();
+        }
+        if !self.vapour.is_empty() {
+            if self.tick % crate::world::VAPOUR_RISE_TICKS == 0 {
+                self.advect_vapour(crate::world::VAPOUR_RISE);
+            }
+            if self.tick % crate::world::VAPOUR_ADVECT_TICKS == 0 {
+                self.advect_vapour(crate::world::VAPOUR_WIND);
+            }
+        }
+        if self.tick % crate::world::EVAPORATION_PERIOD_TICKS != 0 {
+            return;
+        }
+
+        // `queued` is the ordinary active set; `hot` keeps a warm pool above
+        // the player alive even when it is outside the enqueue_area band.
+        let mut due = candidates.to_vec();
+        due.extend(self.hot.iter().copied());
+        for &(x, y, z) in &due {
+            let id = self.get_block(x, y, z);
+            let Some((mass_g, latent_j_kg)) = self.evaporation_properties(id) else {
+                continue;
+            };
+            let row = self.mat(id);
+            let temperature = i32::from(self.get_temp(x, y, z));
+            let warm = i32::from(AMBIENT_K) + i32::from(crate::world::EVAPORATION_MIN_WARM_K);
+            let boil = i32::from(row.boil) - i32::from(crate::thermo::boil_adjust_k(y));
+            if temperature < warm || temperature >= boil || self.get_block(x, y + 1, z) != AIR {
+                continue;
+            }
+            let Some(key) = crate::world::vapour_key(x, y, z) else {
+                continue;
+            };
+            let latent_j = (mass_g as f64 / 1000.0) * latent_j_kg;
+            if !latent_j.is_finite() || !self.vapour_add(key, mass_g) {
+                continue;
+            }
+            let from = self.transform(x, y, z, AIR, cause::EVAPORATE);
+            if from != id {
+                // The block write refused; do not leave an unmatched vapour
+                // packet behind. Normal validated writes cannot take this path.
+                self.vapour_remove(key, mass_g);
+                continue;
+            }
+            // Latent heat leaves the thermal account into the declared
+            // atmosphere. OPEN is intentional: this coarse gas model is not
+            // presented as a closed, exact thermodynamic system.
+            let _ = self
+                .ledger
+                .book_energy(Books::OPEN, -latent_j, Some("evaporation"));
+        }
+    }
+
+    /// Read the row-driven properties needed for one whole-voxel evaporation.
+    /// Declared rows have no invented transition or SI values and therefore do
+    /// not accidentally join the water cycle.
+    fn evaporation_properties(&self, id: u16) -> Option<(u64, f64)> {
+        let row = self.mat(id);
+        if row.kind != KIND_LIQUID
+            || !row.liquid
+            || row.boil <= 0
+            || row.boil_to != STEAM
+        {
+            return None;
+        }
+        let density = row.physical.density_kg_m3.value();
+        let latent = row.physical.latent_vaporisation_j_kg.value();
+        if !density.is_finite()
+            || density <= 0.0
+            || !latent.is_finite()
+            || latent <= 0.0
+        {
+            return None;
+        }
+        let mass_g = self.voxel_mass_g(id)?;
+        Some((mass_g, latent))
+    }
+
+    /// Move every packet by one declared coarse-cell vector. Destinations must
+    /// be inside the finite world and resident; otherwise the packet stays.
+    /// Combining packets uses checked integer addition and restores the old
+    /// snapshot on any unexpected overflow rather than dropping matter.
+    fn advect_vapour(&mut self, delta: [i32; 3]) {
+        let old = std::mem::take(&mut self.vapour);
+        let mut next: std::collections::BTreeMap<crate::world::VapourKey, u64> =
+            std::collections::BTreeMap::new();
+        for (&key, &mass) in old.iter() {
+            let candidate = (
+                key.0 + delta[0] * crate::world::VAPOUR_CELL,
+                key.1 + delta[1] * crate::world::VAPOUR_CELL,
+                key.2 + delta[2] * crate::world::VAPOUR_CELL,
+            );
+            let destination = if crate::world::valid_vapour_key(candidate)
+                && self.resident(candidate.0, candidate.1, candidate.2)
+            {
+                candidate
+            } else {
+                key
+            };
+            let combined = next
+                .get(&destination)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(mass);
+            let Some(combined) = combined else {
+                self.vapour = old;
+                return;
+            };
+            next.insert(destination, combined);
+        }
+        self.vapour = next;
     }
 
     /// A source holds its row's `source_k`. The energy that takes is a declared
@@ -734,6 +875,16 @@ impl World {
             return;
         }
         let m = self.mat(id);
+
+        // V12 marked steam is owned by the weather law, not by ordinary gas
+        // rise/dispersal or phase condensation. Unmarked steam is unchanged.
+        if id == STEAM {
+            let phase = crate::world::weather_phase(self.get_aux(x, y, z));
+            if phase != 0 {
+                self.process_weather(x, y, z, phase);
+                return;
+            }
+        }
 
         // Dispatch on the row's kind, never on the id (D19).
         match m.kind {
@@ -1269,6 +1420,197 @@ impl World {
             self.transform(x, y, z, AIR, cause::DISPERSE);
         } else {
             self.store_heat((x, y, z), folded);
+        }
+    }
+
+    /// V12 weather cells are marked steam, so the ordinary gas processor never
+    /// moves or condenses away a packet behind the weather law's back.
+    fn process_weather(&mut self, x: i32, y: i32, z: i32, phase: u8) {
+        match phase {
+            crate::world::WEATHER_CLOUD => {
+                let left = self.get_data(x, y, z);
+                if left > 0 {
+                    self.set_data(x, y, z, left - 1);
+                    self.enqueue(x, y, z);
+                    return;
+                }
+                if self.set_aux(x, y, z, crate::world::RAIN_AUX) {
+                    self.set_data(x, y, z, 0);
+                    self.enqueue(x, y, z);
+                }
+            }
+            crate::world::WEATHER_RAIN => self.process_rain(x, y, z),
+            _ => {}
+        }
+    }
+
+    /// Rain that lands above soil also raises its separate growth-water index.
+    /// The liquid voxel remains in the mass account; moisture is not a second
+    /// copy of that mass.
+    fn rain_soil_impact(&mut self, x: i32, y: i32, z: i32) {
+        if !matches!(self.get_block(x, y - 1, z), DIRT | GRASS) {
+            return;
+        }
+        let (fertility, moisture) = self.get_soil(x, y - 1, z);
+        self.set_soil(
+            x,
+            y - 1,
+            z,
+            fertility,
+            moisture.saturating_add(crate::world::RAIN_SOIL_MOISTURE),
+        );
+    }
+
+    /// One whole water-voxel packet falls at most one cell per tick. Rain that
+    /// touches flame quenches it and becomes liquid water; rain that reaches
+    /// any other occupied cell also becomes liquid water. In particular soil
+    /// moisture is a gameplay index, not a second copy of the water mass.
+    fn process_rain(&mut self, x: i32, y: i32, z: i32) {
+        if self.weather_at(x, y, z) != crate::world::WEATHER_RAIN {
+            return;
+        }
+        let exact_temp = self.thermal((x, y, z)).map(|th| th.temp);
+        let flame = neighbors6(x, y, z)
+            .into_iter()
+            .find(|&(nx, ny, nz)| self.get_block(nx, ny, nz) == FIRE);
+        if let Some((fx, fy, fz)) = flame {
+            let old_fire = self.transform(fx, fy, fz, AIR, cause::QUENCH);
+            let old_rain = self.transform(x, y, z, WATER, cause::RAIN);
+            if old_fire == FIRE && old_rain == STEAM {
+                if let Some(exact) = exact_temp {
+                    self.store_heat((x, y, z), exact);
+                }
+                self.hot.remove(&(fx, fy, fz));
+                self.rain_soil_impact(x, y, z);
+                self.enqueue(fx, fy, fz);
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
+        let below = self.get_block(x, y - 1, z);
+        if below == AIR && y > 0 && self.resident(x, y - 1, z) {
+            // Do not overwrite an occupied or malformed destination. The
+            // source remains the sole owner of the packet until both writes
+            // have succeeded.
+            if self.get_aux(x, y - 1, z) != 0 {
+                self.enqueue(x, y, z);
+                return;
+            }
+            self.set_block(x, y - 1, z, STEAM);
+            // `set_block` intentionally clears data and auxiliary state. Set
+            // the weather marker last so the destination cannot lose its phase
+            // between the block write and the following weather tick.
+            self.set_data(x, y - 1, z, 0);
+            if !self.set_aux(x, y - 1, z, crate::world::RAIN_AUX) {
+                self.set_block(x, y - 1, z, AIR);
+                self.enqueue(x, y, z);
+                return;
+            }
+            self.set_block(x, y, z, AIR);
+            self.hot.remove(&(x, y, z));
+            if let Some(exact) = exact_temp {
+                self.store_heat((x, y - 1, z), exact);
+            }
+            self.enqueue(x, y - 1, z);
+            self.enqueue(x, y, z);
+            return;
+        }
+
+        // Impact: the rain packet becomes one ordinary water voxel. If the
+        // cell below is soil, also raise its declared growth-water index; the
+        // liquid voxel remains in the mass account rather than being absorbed
+        // into an untracked moisture number.
+        let old = self.transform(x, y, z, WATER, cause::RAIN);
+        if old != STEAM {
+            return;
+        }
+        if let Some(exact) = exact_temp {
+            // A phase change lands at its thermodynamic state, not at the new
+            // row's spawn temperature. Preserve the exact falling-packet
+            // temperature through the coarse rain-to-liquid transition.
+            self.store_heat((x, y, z), exact);
+        } else {
+            self.set_temp(x, y, z, self.mat(STEAM).freeze);
+        }
+        self.rain_soil_impact(x, y, z);
+        self.enqueue(x, y, z);
+        self.enqueue(x, y - 1, z);
+        for (nx, ny, nz) in neighbors6(x, y, z) {
+            self.enqueue(nx, ny, nz);
+        }
+    }
+
+    /// Choose a deterministic resident air cell in one coarse vapour key.
+    /// Only a cell at or below the steam row's declared saturation temperature
+    /// can condense; warm sunny cells leave their packet in the field.
+    fn cloud_destination(&self, key: crate::world::VapourKey) -> Option<(i32, i32, i32)> {
+        let saturation = self.mat(STEAM).freeze;
+        if saturation <= 0 {
+            return None;
+        }
+        for dy in 0..crate::world::VAPOUR_CELL {
+            for dz in 0..crate::world::VAPOUR_CELL {
+                for dx in 0..crate::world::VAPOUR_CELL {
+                    let at = (key.0 + dx, key.1 + dy, key.2 + dz);
+                    if !self.resident(at.0, at.1, at.2)
+                        || self.get_block(at.0, at.1, at.2) != AIR
+                        || self.get_aux(at.0, at.1, at.2) != 0
+                        || self.get_temp(at.0, at.1, at.2) > saturation
+                    {
+                        continue;
+                    }
+                    return Some(at);
+                }
+            }
+        }
+        None
+    }
+
+    /// Condense at most one whole packet from each saturated coarse key. The
+    /// field is changed only after a cloud cell and its marker have been
+    /// installed; a refused write restores the packet and leaves no cloud.
+    fn condense_vapour(&mut self) {
+        let Some((packet_g, latent_j_kg)) = self.evaporation_properties(WATER) else {
+            return;
+        };
+        let keys: Vec<crate::world::VapourKey> = self.vapour.keys().copied().collect();
+        for key in keys {
+            let Some(&mass) = self.vapour.get(&key) else { continue };
+            // Remove only a whole packet. Any remainder stays in the sparse
+            // field, so arbitrary valid HUA7 masses never lose or gain water.
+            let saturation_mass = packet_g.max(crate::world::VAPOUR_SATURATION_G);
+            if mass < saturation_mass {
+                continue;
+            }
+            let Some((x, y, z)) = self.cloud_destination(key) else { continue };
+            if !self.vapour_remove(key, packet_g) {
+                continue;
+            }
+            let old = self.transform(x, y, z, STEAM, cause::CONDENSE);
+            if old != AIR || !self.set_aux(x, y, z, crate::world::CLOUD_AUX) {
+                // Normal validated writes cannot take this branch. Restore the
+                // field and the cell rather than silently dropping a packet.
+                if old == AIR {
+                    self.set_block(x, y, z, AIR);
+                }
+                let _ = self.vapour_add(key, packet_g);
+                continue;
+            }
+            self.set_data(x, y, z, crate::world::CLOUD_HOLD_TICKS);
+            // Condensation lands on the steam row's declared saturation line,
+            // not on the 400 K spawn used by ordinary boiled steam.
+            self.set_temp(x, y, z, self.mat(STEAM).freeze);
+            let latent_j = (packet_g as f64 / 1000.0) * latent_j_kg;
+            if latent_j.is_finite() {
+                let _ = self
+                    .ledger
+                    .book_energy(Books::OPEN, latent_j, Some("condensation"));
+            }
+            self.enqueue(x, y, z);
         }
     }
 
@@ -4134,4 +4476,315 @@ mod tests {
         assert_eq!(bedrock(&w), bedrock_before, "no bedrock was created in the sealed plot");
     }
 
+}
+
+#[cfg(test)]
+mod vapour_tests {
+    use super::*;
+    use crate::world::{DAY_LENGTH_TICKS, VAPOUR_CELL, WCY, CHUNK};
+
+    const SKY: i32 = 80;
+
+    /// The V12 closed water account: ordinary liquid voxels, coarse vapour,
+    /// and whole packets in cloud/rain cells. Soil moisture and ordinary steam
+    /// are deliberately not silently assigned a water mass.
+    fn water_account(w: &World) -> u64 {
+        let packet = w.evaporation_properties(WATER).unwrap().0;
+        let liquid = w.chunks.iter().flatten().fold(0u64, |total, c| {
+            total + c.blocks.iter().filter(|&&id| id == WATER).count() as u64
+        });
+        liquid * packet + w.vapour_total_g() + w.weather_total_packets() * packet
+    }
+
+    /// A sealed, sky-open pool isolates V11 from the ordinary flow and phase
+    /// laws. Resident natural water is cleared only in this test fixture.
+    fn pool_world() -> World {
+        let mut w = World::new(1107);
+        w.set_player(0, 0);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                for cy in 0..WCY {
+                    w.ensure_chunk(cx, cy, cz);
+                }
+            }
+        }
+        for chunk in w.chunks.iter_mut().flatten() {
+            for id in &mut chunk.blocks {
+                if *id == WATER {
+                    *id = AIR;
+                }
+            }
+        }
+        for dz in -1..=2 {
+            for dx in -1..=2 {
+                for y in 79..=90 {
+                    w.set_block(dx, y, dz, AIR);
+                }
+            }
+        }
+        for dz in -1..=2 {
+            for dx in -1..=2 {
+                w.set_block(dx, 79, dz, STONE);
+                if dx == -1 || dx == 2 || dz == -1 || dz == 2 {
+                    for y in 80..=83 {
+                        w.set_block(dx, y, dz, STONE);
+                    }
+                }
+            }
+        }
+        for dz in 0..=1 {
+            for dx in 0..=1 {
+                for y in 80..=83 {
+                    w.set_block(dx, y, dz, WATER);
+                    w.set_temp(dx, y, dz, 350);
+                }
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn warm_pool_transfers_mass_and_wind_carries_it_downwind_and_up() {
+        let mut w = pool_world();
+        let (mass_g, _) = w.evaporation_properties(WATER).unwrap();
+        let initial_water = (0..=1)
+            .flat_map(|dx| (0..=1).flat_map(move |dz| (80..=83).map(move |y| (dx, y, dz))))
+            .filter(|&(x, y, z)| w.get_block(x, y, z) == WATER)
+            .count();
+        assert_eq!(initial_water, 16);
+        let open_before = w.ledger.open_terms;
+        for _ in 0..256 {
+            w.step();
+        }
+        assert_eq!(w.vapour_total_g(), mass_g * 4, "the first exposed layer transfers exactly its mass");
+        assert!(w.vapour_at(VAPOUR_CELL, 80 + VAPOUR_CELL, 0) > 0,
+            "wind and buoyancy must produce a downwind, higher vapour cell");
+        assert!(w.ledger.open_terms > open_before, "evaporation must book an OPEN term");
+        let remaining = (0..=1)
+            .flat_map(|dx| (0..=1).flat_map(move |dz| (80..=83).map(move |y| (dx, y, dz))))
+            .filter(|&(x, y, z)| w.get_block(x, y, z) == WATER)
+            .count();
+        assert_eq!(remaining, 12, "one of four pool layers evaporated");
+        assert_eq!(w.vapour_total_g(), (initial_water - remaining) as u64 * mass_g);
+    }
+
+    #[test]
+    fn cold_covered_water_and_over_bound_vapour_are_refused() {
+        let mut w = World::new(1108);
+        w.ensure_chunk(0, SKY / CHUNK, 0);
+        let at = (0, SKY, 0);
+        w.set_block(0, SKY - 1, 0, STONE);
+        w.set_block(0, SKY + 1, 0, STONE);
+        w.set_block(at.0, at.1, at.2, WATER);
+        let cells = vec![at];
+        w.tick = crate::world::EVAPORATION_PERIOD_TICKS;
+
+        w.set_temp(at.0, at.1, at.2, AMBIENT_K);
+        w.step_vapour(&cells);
+        assert_eq!(w.get_block(at.0, at.1, at.2), WATER, "cold water stays liquid");
+        assert!(w.vapour.is_empty());
+
+        w.set_temp(at.0, at.1, at.2, 350);
+        w.step_vapour(&cells);
+        assert_eq!(w.get_block(at.0, at.1, at.2), WATER, "a covered face stays liquid");
+        assert!(w.vapour.is_empty());
+
+        w.set_block(0, SKY + 1, 0, AIR);
+        w.step_vapour(&cells);
+        assert_eq!(w.get_block(at.0, at.1, at.2), AIR, "the same warm face evaporates when opened");
+        assert_eq!(w.vapour_total_g(), w.evaporation_properties(WATER).unwrap().0);
+
+        let mut bounded = World::new(1109);
+        assert!(!bounded.vapour_add((1, SKY, 0), 1), "unaligned keys are refused");
+        assert!(!bounded.vapour_add((0, SKY, 0), 0), "empty packets are refused");
+        assert!(bounded.vapour_add((0, SKY, 0), crate::world::MAX_VAPOUR_TOTAL_G));
+        assert!(!bounded.vapour_add((8, SKY, 0), 1), "the total mass cap is fail-closed");
+        assert_eq!(bounded.vapour_total_g(), crate::world::MAX_VAPOUR_TOTAL_G);
+    }
+
+    #[test]
+    fn non_packet_vapour_condenses_only_whole_packets_and_keeps_remainder() {
+        let mut w = World::new(1114);
+        w.ensure_chunk(0, SKY / CHUNK, 0);
+        let packet = w.evaporation_properties(WATER).unwrap().0;
+        let key = (0, SKY, 0);
+        w.set_block(0, SKY, 0, AIR);
+        assert!(w.set_aux(0, SKY, 0, 0));
+        w.set_temp(0, SKY, 0, AMBIENT_K);
+        assert!(w.vapour_add(key, packet + 1));
+        let before = w.water_account_g();
+        w.condense_vapour();
+        assert_eq!(w.weather_at(0, SKY, 0), crate::world::WEATHER_CLOUD);
+        assert_eq!(w.weather_total_packets(), 1);
+        assert_eq!(w.vapour_total_g(), 1, "the non-packet remainder stays in the field");
+        assert_eq!(w.water_account_g(), before, "the whole packet plus remainder is conserved");
+    }
+
+    #[test]
+    fn a_committed_day_loses_pool_mass_without_creating_matter() {
+        let mut w = pool_world();
+        let (mass_g, _) = w.evaporation_properties(WATER).unwrap();
+        let count_pool = |w: &World| {
+            (0..=1)
+                .flat_map(|dx| (0..=1).flat_map(move |dz| (80..=83).map(move |y| (dx, y, dz))))
+                .filter(|&(x, y, z)| w.get_block(x, y, z) == WATER)
+                .count()
+        };
+        let initial = count_pool(&w);
+        let initial_account = water_account(&w);
+        // The fixture starts warm; no per-tick temperature writes are used.
+        for _ in 0..DAY_LENGTH_TICKS {
+            w.step();
+        }
+        let remaining = count_pool(&w);
+        assert!(remaining < initial, "a pool must lose mass over one committed day");
+        assert_eq!(water_account(&w), initial_account,
+            "liquid, vapour, cloud and rain packets conserve the declared water account");
+        assert!(w.vapour.iter().any(|((x, y, _), _)| *x > 0 && *y >= 80)
+            || w.weather_total_packets() > 0,
+            "the day's water includes downwind, rising transport or a cloud packet");
+        // Keep the packet value live in this regression test: the old
+        // vapour-only equality is intentionally replaced by the closed account.
+        assert!(mass_g > 0);
+    }
+
+    #[test]
+    fn sunny_basin_to_cool_ridge_is_a_closed_water_cycle() {
+        let mut w = World::new(1112);
+        w.set_player(0, 0);
+        w.ensure_chunk(0, SKY / CHUNK, 0);
+        for chunk in w.chunks.iter_mut().flatten() {
+            for id in &mut chunk.blocks {
+                if *id == WATER {
+                    *id = AIR;
+                }
+            }
+        }
+        let basin = (0, SKY, 0);
+        w.set_block(0, SKY - 1, 0, STONE);
+        w.set_block(basin.0, basin.1, basin.2, WATER);
+        w.set_temp(basin.0, basin.1, basin.2, 350);
+        w.tick = crate::world::EVAPORATION_PERIOD_TICKS;
+        w.step_vapour(&[basin]);
+        let packet = w.evaporation_properties(WATER).unwrap().0;
+        assert_eq!(w.get_block(basin.0, basin.1, basin.2), AIR);
+        assert_eq!(w.vapour_total_g(), packet);
+        assert_eq!(water_account(&w), packet);
+
+        // The sunny basin remains above the steam saturation threshold. Even
+        // after evaporation resets the source cell, every air cell in its
+        // coarse key is warm, so no cloud may be created here.
+        for dy in 0..crate::world::VAPOUR_CELL {
+            for dz in 0..crate::world::VAPOUR_CELL {
+                for dx in 0..crate::world::VAPOUR_CELL {
+                    let at = (dx, SKY + dy, dz);
+                    if w.resident(at.0, at.1, at.2) {
+                        w.set_temp(at.0, at.1, at.2, 400);
+                    }
+                }
+            }
+        }
+        w.tick = crate::world::CONDENSATION_PERIOD_TICKS * 2;
+        w.condense_vapour();
+        assert_eq!(w.weather_total_packets(), 0, "warm basin does not condense");
+        assert_eq!(w.vapour_total_g(), packet);
+
+        // Use the existing deterministic rise and +x wind laws to reach the
+        // cool ridge's coarse key, then make its origin the only candidate.
+        w.advect_vapour(crate::world::VAPOUR_RISE);
+        w.advect_vapour(crate::world::VAPOUR_WIND);
+        assert_eq!(w.vapour_at(8, 88, 0), packet);
+        for y in SKY..=88 {
+            w.set_block(8, y, 0, AIR);
+        }
+        w.set_block(8, SKY - 1, 0, GRASS);
+        let initial_moisture = w.get_soil(8, SKY - 1, 0).1;
+        for dy in 0..crate::world::VAPOUR_CELL {
+            for dz in 0..crate::world::VAPOUR_CELL {
+                for dx in 0..crate::world::VAPOUR_CELL {
+                    let at = (8 + dx, 88 + dy, dz);
+                    if w.resident(at.0, at.1, at.2) {
+                        w.set_temp(at.0, at.1, at.2, AMBIENT_K);
+                    }
+                }
+            }
+        }
+        w.set_block(8, 88, 0, AIR);
+        w.set_temp(8, 88, 0, AMBIENT_K);
+        w.condense_vapour();
+        assert_eq!(w.weather_at(8, 88, 0), crate::world::WEATHER_CLOUD);
+        assert_eq!(w.get_temp(8, 88, 0), w.mat(crate::blocks::STEAM).freeze,
+            "a new cloud starts at saturation, not steam's spawn temperature");
+        assert_eq!(w.vapour_total_g(), 0);
+        assert_eq!(water_account(&w), packet);
+
+        let mut saw_cloud = false;
+        let mut saw_rain = false;
+        for _ in 0..48 {
+            w.step();
+            saw_cloud |= w.weather_at(8, 88, 0) == crate::world::WEATHER_CLOUD;
+            saw_rain |= (SKY..=88).any(|y| w.weather_at(8, y, 0) == crate::world::WEATHER_RAIN);
+            if w.get_soil(8, SKY - 1, 0).1 > initial_moisture {
+                break;
+            }
+        }
+        assert!(saw_cloud, "the condensed packet was visible as a cloud");
+        assert!(saw_rain, "the loaded cloud became falling rain");
+        assert!(w.get_soil(8, SKY - 1, 0).1 > initial_moisture,
+            "rain wets the ridge soil");
+        assert_eq!(water_account(&w), packet,
+            "evaporation, cloud, rain and liquid impact conserve one packet");
+    }
+
+    #[test]
+    fn rain_quenches_fire_without_losing_its_packet() {
+        let mut w = World::new(1113);
+        w.ensure_chunk(0, SKY / CHUNK, 0);
+        for chunk in w.chunks.iter_mut().flatten() {
+            for id in &mut chunk.blocks {
+                if *id == WATER {
+                    *id = AIR;
+                }
+            }
+        }
+        let at = (0, SKY, 0);
+        w.set_block(at.0, at.1, at.2, STEAM);
+        assert!(w.set_aux(at.0, at.1, at.2, crate::world::RAIN_AUX));
+        w.set_data(at.0, at.1, at.2, 0);
+        w.set_block(0, SKY - 1, 0, FIRE);
+        let before = water_account(&w);
+        assert_eq!(before, w.evaporation_properties(WATER).unwrap().0);
+        w.tick = 1;
+        w.step();
+        assert_eq!(w.get_block(0, SKY - 1, 0), AIR, "rain extinguishes the flame");
+        assert_eq!(w.get_block(at.0, at.1, at.2), WATER,
+            "the quenched rain packet remains as liquid water");
+        assert_eq!(w.weather_total_packets(), 0);
+        assert_eq!(water_account(&w), before);
+
+        // Quenching above soil has the same wetting boundary as an ordinary
+        // rain impact; it does not skip the soil index when flame is adjacent.
+        let mut soil_world = World::new(1115);
+        soil_world.ensure_chunk(0, SKY / CHUNK, 0);
+        for chunk in soil_world.chunks.iter_mut().flatten() {
+            for id in &mut chunk.blocks {
+                if *id == WATER {
+                    *id = AIR;
+                }
+            }
+        }
+        soil_world.set_block(0, SKY, 0, STEAM);
+        assert!(soil_world.set_aux(0, SKY, 0, crate::world::RAIN_AUX));
+        soil_world.set_block(0, SKY - 1, 0, GRASS);
+        soil_world.set_block(1, SKY, 0, FIRE);
+        let initial_moisture = soil_world.get_soil(0, SKY - 1, 0).1;
+        let before = water_account(&soil_world);
+        soil_world.tick = 1;
+        soil_world.step();
+        assert_eq!(soil_world.get_block(1, SKY, 0), AIR);
+        assert_eq!(soil_world.get_block(0, SKY, 0), WATER);
+        assert_eq!(soil_world.get_soil(0, SKY - 1, 0).1,
+            initial_moisture.saturating_add(crate::world::RAIN_SOIL_MOISTURE));
+        assert_eq!(water_account(&soil_world), before);
+    }
 }

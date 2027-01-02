@@ -7,11 +7,13 @@
 //! length-delimited canonical declaration section, and an integrity digest.
 //! HUA5 is used only when explicit V5 soil state differs from deterministic
 //! generation; it retains the HUA4 declaration layout and adds sparse soil
-//! records. HUA6 additionally persists V7–V9 auxiliary face/age/layout state when it
+//! records. HUA6 additionally persists V7–V10 auxiliary face/age/layout state when it
 //! differs from the zero default. Ordinary built-in-only and declared saves
 //! therefore remain byte-for-byte HUA3/HUA4/HUA5 as appropriate. All readers
 //! are supported, and every record is validated before the destination world
-//! changes. V9 adds a built-in SELECT row at id 35. New declaration sections
+//! changes. V9 adds a built-in SELECT row at id 35; V11 adds HUA7 for nonempty
+//! vapour state. V12 cloud/rain markers reuse HUA6/HUA7 auxiliary records; no
+//! new header or material-id boundary is introduced. New declaration sections
 //! carry `DECLARATION_LAYOUT_V2`; an unmarked HUA4/HUA5/HUA6 section is the
 //! legacy 35-row layout, whose declared cell ids are translated by one on load.
 //! Legacy names `select` and `mux` are accepted only on that compatibility
@@ -31,6 +33,8 @@ const DECLARED_MAGIC: &[u8; 4] = b"HUA4";
 const SOIL_MAGIC: &[u8; 4] = b"HUA5";
 /// HUA6 adds sparse V7–V9 auxiliary state (face masks, organic ages and SELECT layouts).
 const AUX_MAGIC: &[u8; 4] = b"HUA6";
+/// HUA7 adds the V11 sparse coarse vapour field; it also carries HUA5/HUA6 records.
+const VAPOUR_MAGIC: &[u8; 4] = b"HUA7";
 const HEADER: usize = 40;
 /// HUA4 header: common fields through byte 35, chunk count at 36, declaration
 /// count at 40, section length (u64) at 44, section digest (u64) at 52.
@@ -51,6 +55,9 @@ const SPARSE: i32 = 0x5341_5250; // "SARP"
 const SOIL_SPARSE: i32 = 0x534f_4952; // "SOIR"
 /// A HUA6-only record: index and auxiliary value for changed cells.
 const AUX_SPARSE: i32 = 0x4155_5850; // "AUXP"
+/// A HUA7-only atmospheric record: one aligned coarse key and its u64 grams.
+const VAPOUR_SPARSE: i32 = 0x5250_4156; // little-endian bytes "VAPR"
+const VAPOUR_RECORD: usize = 24;
 /// Above this many changed cells a chunk writes dense; below it, sparse.
 const SPARSE_MAX: usize = 1024;
 
@@ -63,6 +70,7 @@ const HAND: u16 = 0x8000;
 type CellRecord = (i32, i32, i32, Vec<(u16, u16)>);
 type SoilRecord = (i32, i32, i32, Vec<(u16, u8, u8)>);
 type AuxRecord = (i32, i32, i32, Vec<(u16, u16)>);
+type VapourRecord = (crate::world::VapourKey, u64);
 
 #[inline]
 fn i32_at(bytes: &[u8], at: usize) -> Option<i32> {
@@ -217,6 +225,67 @@ fn migrate_cell(
     }
 }
 
+/// Weather markers are interpreted only on steam in the current declaration
+/// layout. Validate them against the final block records before committing any
+/// destination state; an aux-only or legacy marker is refused rather than
+/// allowing a crafted save to invent a water packet.
+fn weather_records_valid(
+    legacy_layout: bool,
+    records: &[CellRecord],
+    aux_records: &[AuxRecord],
+) -> bool {
+    // Records are applied in order, and a dense record replaces the whole
+    // chunk. Validate the cell that will actually own each auxiliary value,
+    // not merely some earlier record for the same chunk.
+    let mut final_cells: BTreeMap<(i32, i32, i32), BTreeMap<u16, u16>> = BTreeMap::new();
+    for (cx, cy, cz, cells) in records {
+        let by_index = final_cells.entry((*cx, *cy, *cz)).or_default();
+        if cells.len() == CHUNK_VOL {
+            by_index.clear();
+        }
+        for (index, cell) in cells {
+            by_index.insert(*index, cell & 0xff);
+        }
+    }
+    // Auxiliary overlays are also last-write-wins. Validate the value that
+    // will actually be committed, not an earlier overwritten malformed one.
+    let mut final_aux: BTreeMap<(i32, i32, i32, u16), u16> = BTreeMap::new();
+    for (cx, cy, cz, aux) in aux_records {
+        for (index, value) in aux {
+            final_aux.insert((*cx, *cy, *cz, *index), *value);
+        }
+    }
+    for ((cx, cy, cz, index), value) in final_aux {
+        if value & crate::world::WEATHER_AUX_MASK == 0 {
+            continue;
+        }
+        let final_cell = final_cells
+            .get(&(cx, cy, cz))
+            .and_then(|cells| cells.get(&index))
+            .copied();
+        match final_cell {
+            Some(crate::blocks::STEAM) => {
+                if slot_index(cx, cy, cz).is_none()
+                    || legacy_layout
+                    || !crate::world::valid_weather_aux(value)
+                {
+                    return false;
+                }
+            }
+            Some(_) => {
+                // High bits also belong to legacy information/organic
+                // layouts. They are not weather on a non-steam cell.
+            }
+            None => {
+                // Aux-only records are valid legacy state. Generated
+                // chunks never contain steam, so there is no weather
+                // packet to inject without an explicit final cell record.
+            }
+        }
+    }
+    true
+}
+
 impl World {
     pub fn save(&mut self) -> Vec<u8> {
         // A row without its declaration cannot be reconstructed on load. Do
@@ -224,6 +293,15 @@ impl World {
         // satisfy this invariant through `declare_matter`.
         let builtin_count = if self.legacy_layout { LEGACY_BUILTIN_COUNT } else { BLOCK_COUNT };
         if self.mats.len() != builtin_count + self.declarations.len() {
+            return Vec::new();
+        }
+        // A legacy replay table must never acquire the new atmospheric state.
+        // Weather markers are likewise current-layout-only, and malformed
+        // markers must never be emitted as an unloadable save.
+        if !self.weather_state_valid()
+            || (self.legacy_layout
+                && (!self.vapour.is_empty() || self.weather_total_packets() != 0))
+        {
             return Vec::new();
         }
         let has_declarations = !self.declarations.is_empty();
@@ -261,9 +339,11 @@ impl World {
         });
         // A legacy replay world still needs an unmarked declaration section;
         // only the layout flag, not the section itself, is suppressed.
-        let declaration_section = has_declarations || soil_aware || aux_aware || v2_required;
+        let declaration_section = has_declarations || soil_aware || aux_aware || v2_required || !self.vapour.is_empty();
         let mut out = Vec::with_capacity(64 + 8192 * 16);
-        out.extend_from_slice(if aux_aware {
+        out.extend_from_slice(if !self.vapour.is_empty() {
+            VAPOUR_MAGIC
+        } else if aux_aware {
             AUX_MAGIC
         } else if soil_aware {
             SOIL_MAGIC
@@ -413,6 +493,14 @@ impl World {
                 }
             }
         }
+        for (&(x, y, z), &mass) in &self.vapour {
+            out.extend_from_slice(&VAPOUR_SPARSE.to_le_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&z.to_le_bytes());
+            out.extend_from_slice(&mass.to_le_bytes());
+            written += 1;
+        }
         out[records_at..records_at + 4].copy_from_slice(&written.to_le_bytes());
         out
     }
@@ -444,8 +532,9 @@ impl World {
         let is_hua4 = &bytes[..4] == DECLARED_MAGIC;
         let is_hua5 = &bytes[..4] == SOIL_MAGIC;
         let is_hua6 = &bytes[..4] == AUX_MAGIC;
-        if !is_hua3 && !is_hua4 && !is_hua5 && !is_hua6
-            || ((is_hua4 || is_hua5 || is_hua6) && bytes.len() < DECLARED_HEADER)
+        let is_hua7 = &bytes[..4] == VAPOUR_MAGIC;
+        if !is_hua3 && !is_hua4 && !is_hua5 && !is_hua6 && !is_hua7
+            || ((is_hua4 || is_hua5 || is_hua6 || is_hua7) && bytes.len() < DECLARED_HEADER)
         {
             return false;
         }
@@ -457,7 +546,7 @@ impl World {
         // Parse declarations and all chunk records into local state first.
         // Nothing below this point mutates `self` until every check passes.
         let (declarations, mats, mut pos, declaration_count, legacy_layout) =
-            if is_hua4 || is_hua5 || is_hua6 {
+            if is_hua4 || is_hua5 || is_hua6 || is_hua7 {
                 let count_word = match u32_at(bytes, 40) {
                     Some(count) => count,
                     None => return false,
@@ -466,6 +555,11 @@ impl World {
                 let legacy_names = count_word & DECLARATION_LEGACY_NAMES != 0;
                 let declaration_count = (count_word & DECLARATION_COUNT_MASK) as usize;
                 let legacy_layout = !layout_v2;
+                // HUA7 is a current-format atmospheric record and cannot be
+                // used to inject V11 state into an unmarked legacy table.
+                if is_hua7 && legacy_layout {
+                    return false;
+                }
                 // An unmarked section is the old 35-row declaration layout.
                 // The explicit flag lets a migrated row survive another save.
                 let allow_legacy_names = legacy_layout || legacy_names;
@@ -508,13 +602,48 @@ impl World {
         let mut records: Vec<CellRecord> = Vec::with_capacity(record_count.min(4096));
         let mut soil_records: Vec<SoilRecord> = Vec::new();
         let mut aux_records: Vec<AuxRecord> = Vec::new();
+        let mut vapour_records: Vec<VapourRecord> = Vec::new();
+        let mut vapour_total = 0u64;
         for _ in 0..record_count {
             let tag = match i32_at(bytes, pos) {
                 Some(tag) => tag,
                 None => return false,
             };
-            if tag == SOIL_SPARSE {
-                if !is_hua5 && !is_hua6 {
+            if tag == VAPOUR_SPARSE {
+                if !is_hua7 {
+                    return false;
+                }
+                let header_end = match pos.checked_add(VAPOUR_RECORD) {
+                    Some(end) if end <= bytes.len() => end,
+                    _ => return false,
+                };
+                let key = match (
+                    i32_at(bytes, pos + 4),
+                    i32_at(bytes, pos + 8),
+                    i32_at(bytes, pos + 12),
+                ) {
+                    (Some(x), Some(y), Some(z)) => (x, y, z),
+                    _ => return false,
+                };
+                let mass = match u64_at(bytes, pos + 16) {
+                    Some(mass) => mass,
+                    None => return false,
+                };
+                if mass == 0
+                    || !crate::world::valid_vapour_key(key)
+                    || vapour_records.len() >= crate::world::MAX_VAPOUR_CELLS
+                    || vapour_records.iter().any(|(old, _)| *old == key)
+                {
+                    return false;
+                }
+                vapour_total = match vapour_total.checked_add(mass) {
+                    Some(total) if total <= crate::world::MAX_VAPOUR_TOTAL_G => total,
+                    _ => return false,
+                };
+                vapour_records.push((key, mass));
+                pos = header_end;
+            } else if tag == SOIL_SPARSE {
+                if !is_hua5 && !is_hua6 && !is_hua7 {
                     return false;
                 }
                 let Some(header_end) = pos.checked_add(18) else { return false };
@@ -545,7 +674,7 @@ impl World {
                 pos = record_end;
                 soil_records.push((cx, cy, cz, soil));
             } else if tag == AUX_SPARSE {
-                if !is_hua6 {
+                if !is_hua6 && !is_hua7 {
                     return false;
                 }
                 let Some(header_end) = pos.checked_add(18) else { return false };
@@ -629,9 +758,13 @@ impl World {
                 records.push((cx, cy, cz, cells));
             }
         }
-        // HUA4/HUA5/HUA6 are length-delimited end to end; HUA3 retains its
+        if !weather_records_valid(legacy_layout, &records, &aux_records) {
+            return false;
+        }
+
+        // HUA4/HUA5/HUA6/HUA7 are length-delimited end to end; HUA3 retains its
         // historical tolerance of trailing bytes for existing saves.
-        if (is_hua4 || is_hua5 || is_hua6) && pos != bytes.len() {
+        if (is_hua4 || is_hua5 || is_hua6 || is_hua7) && pos != bytes.len() {
             return false;
         }
 
@@ -690,6 +823,7 @@ impl World {
         // carry it, and retaining it would mix two seeds and two thermal
         // histories into one conservation account.
         self.ledger = crate::ledger::Ledger::ZERO;
+        self.vapour = vapour_records.into_iter().collect();
         self.shape_land();
 
         // Keep the final awake overlay separate from the worklist. A duplicate
@@ -1455,5 +1589,133 @@ mod tests {
         let mut loaded = World::new(1);
         assert!(loaded.load(&bytes));
         assert_eq!(loaded.get_data(0, 1, 0), 1, "the saved data byte survives");
+    }
+
+    #[test]
+    fn weather_aux_round_trips_and_refuses_malformed_or_legacy_markers() {
+        let mut source = fixture(12346);
+        source.set_block(0, 1, 0, crate::blocks::STEAM);
+        assert!(source.set_aux(0, 1, 0, crate::world::CLOUD_AUX));
+        source.set_data(0, 1, 0, crate::world::CLOUD_HOLD_TICKS);
+        source.set_block(1, 1, 0, crate::blocks::STEAM);
+        assert!(source.set_aux(1, 1, 0, crate::world::RAIN_AUX));
+        settle(&mut source);
+        let hash = source.state_hash();
+        assert_eq!(source.weather_total_packets(), 2);
+        let bytes = source.save();
+        assert_eq!(&bytes[..4], b"HUA6");
+
+        let mut loaded = World::new(999);
+        assert!(loaded.load(&bytes));
+        align_residency(&mut loaded);
+        assert_eq!(loaded.weather_at(0, 1, 0), crate::world::WEATHER_CLOUD);
+        assert_eq!(loaded.weather_at(1, 1, 0), crate::world::WEATHER_RAIN);
+        assert_eq!(loaded.weather_total_packets(), 2);
+        assert_eq!(loaded.state_hash(), hash);
+        assert_eq!(loaded.save(), bytes);
+
+        // Even an unchanged malformed value must be refused; the early
+        // unchanged-value return must not bypass weather validation.
+        let mut malformed_writer = fixture(12347);
+        malformed_writer.set_block(0, 1, 0, crate::blocks::STEAM);
+        let slot = slot_index(0, 0, 0).unwrap();
+        let index = lidx(0, 1, 0);
+        malformed_writer.chunks[slot].as_mut().unwrap().aux[index] = 0xc001;
+        assert!(!malformed_writer.set_aux(0, 1, 0, 0xc001));
+
+        // Change the cloud marker to an invalid two-phase value. The block
+        // record is still steam, so this must be refused before destination
+        // state is touched.
+        let cloud = crate::world::CLOUD_AUX.to_le_bytes();
+        let at = bytes.windows(2).position(|window| window == cloud).unwrap();
+        let mut malformed = bytes.clone();
+        malformed[at..at + 2].copy_from_slice(&0xc001u16.to_le_bytes());
+        let mut destination = fixture(777);
+        let before = destination.state_hash();
+        assert!(!destination.load(&malformed));
+        assert_eq!(destination.state_hash(), before);
+
+        // Clearing the current-layout flag makes this an unmarked legacy
+        // declaration section. Weather is not allowed to inject into that
+        // 35-row compatibility path.
+        let legacy = legacy_declaration_bytes(&bytes);
+        assert!(!destination.load(&legacy));
+        assert_eq!(destination.state_hash(), before);
+    }
+
+    #[test]
+    fn weather_validation_uses_the_final_cell_record() {
+        // The last chunk record does not mention index 7. It must not hide the
+        // earlier final STEAM record when the auxiliary overlay is applied.
+        let records = vec![
+            (0, 0, 0, vec![(7, crate::blocks::STEAM)]),
+            (0, 0, 0, vec![(8, AIR)]),
+        ];
+        let cloud = vec![(0, 0, 0, vec![(7, crate::world::CLOUD_AUX)])];
+        assert!(!weather_records_valid(true, &records, &cloud));
+        let malformed = vec![(0, 0, 0, vec![(7, 0xc001)])];
+        assert!(!weather_records_valid(false, &records, &malformed));
+        let superseded = vec![
+            (0, 0, 0, vec![(7, 0xc001)]),
+            (0, 0, 0, vec![(7, crate::world::CLOUD_AUX)]),
+        ];
+        assert!(weather_records_valid(false, &records, &superseded));
+        let invalid_final = vec![
+            (0, 0, 0, vec![(7, crate::world::CLOUD_AUX)]),
+            (0, 0, 0, vec![(7, 0xc001)]),
+        ];
+        assert!(!weather_records_valid(false, &records, &invalid_final));
+        let outside = crate::world::WCX / 2;
+        let outside_records = vec![(outside, 0, 0, vec![(7, crate::blocks::STEAM)])];
+        let outside_cloud = vec![(outside, 0, 0, vec![(7, crate::world::CLOUD_AUX)])];
+        assert!(!weather_records_valid(false, &outside_records, &outside_cloud));
+    }
+
+    #[test]
+    fn vapour_state_round_trips_in_hua7_and_refuses_malformed_records() {
+        let mut source = fixture(12345);
+        // Keep the atmospheric destination resident as well as the source
+        // voxel, so the post-load ticks exercise actual rise/wind transport.
+        source.ensure_chunk(0, SKY / CHUNK, 0);
+        source.set_block(8, SKY, 0, STONE);
+        source.set_block(0, SKY, 0, crate::blocks::WATER);
+        let key = (0, SKY, 0);
+        settle(&mut source);
+        let hash_without_vapour = source.state_hash();
+        assert!(source.vapour_add(key, 998_207));
+        let hash = source.state_hash();
+        assert_ne!(hash_without_vapour, hash, "a nonempty vapour field is state, not decoration");
+        let bytes = source.save();
+        assert_eq!(&bytes[..4], b"HUA7");
+
+        let mut loaded = World::new(12345);
+        assert!(loaded.load(&bytes), "HUA7 must carry atmospheric state");
+        align_residency(&mut loaded);
+        assert_eq!(loaded.vapour, source.vapour);
+        assert_eq!(loaded.state_hash(), hash);
+        assert_eq!(loaded.save(), bytes, "a HUA7 load/re-save is stable");
+
+        // The field is not a one-shot save payload: both sides continue the
+        // same deterministic rise/wind schedule after the reload.
+        for _ in 0..64 {
+            source.step();
+            loaded.step();
+        }
+        assert_eq!(loaded.vapour, source.vapour, "post-load atmospheric transport is deterministic");
+        assert_eq!(loaded.state_hash(), source.state_hash(), "post-load full state remains aligned");
+
+        // A zero-mass atmospheric record is malformed, and refusal must not
+        // erase a destination world's existing field.
+        let tag = VAPOUR_SPARSE.to_le_bytes();
+        let at = bytes.windows(4).position(|window| window == tag).unwrap();
+        let mut malformed = bytes.clone();
+        malformed[at + 16..at + 24].fill(0);
+        let mut destination = fixture(777);
+        assert!(destination.vapour_add((8, 88, 0), 42));
+        let before = destination.vapour.clone();
+        let before_state = destination.state_hash();
+        assert!(!destination.load(&malformed));
+        assert_eq!(destination.vapour, before, "a refused HUA7 is atomic");
+        assert_eq!(destination.state_hash(), before_state, "refusal leaves the whole world unchanged");
     }
 }

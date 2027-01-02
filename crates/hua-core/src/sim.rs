@@ -108,8 +108,8 @@ pub struct Event {
 /// after the invested enthalpy has reached the row's latent heat per kilogram
 /// times the voxel's mass — no arrival with extra sensible heat skips the
 /// plateau, and no transition ever pays or receives for free.
-fn phase_completed(id: u16, t: i16, latent_j: f64, boil_adjust: i16) -> Option<(u16, u8, i16)> {
-    let m = mat(id);
+fn phase_completed(mats: &[Mat], id: u16, t: i16, latent_j: f64, boil_adjust: i16) -> Option<(u16, u8, i16)> {
+    let m = mat(mats, id);
     // The vaporisation line shifts with absolute altitude (DECISIONS D35);
     // the fusion line does not.
     let boil = m.boil - boil_adjust;
@@ -151,8 +151,8 @@ fn phase_completed(id: u16, t: i16, latent_j: f64, boil_adjust: i16) -> Option<(
 
 /// Whether a cell of this matter at this temperature is anywhere near a
 /// declared transition, so the worklist should keep it warm.
-fn transition_near(id: u16, t: i16, boil_adjust: i16) -> bool {
-    let m = mat(id);
+fn transition_near(mats: &[Mat], id: u16, t: i16, boil_adjust: i16) -> bool {
+    let m = mat(mats, id);
     (m.melt > 0 && t >= m.melt) || (m.boil > 0 && t >= m.boil - boil_adjust) || (m.freeze > 0 && t <= m.freeze)
 }
 
@@ -186,24 +186,26 @@ impl World {
         let lx = x.rem_euclid(crate::world::CHUNK) as usize;
         let ly = y.rem_euclid(crate::world::CHUNK) as usize;
         let lz = z.rem_euclid(crate::world::CHUNK) as usize;
+        let id = self.get_block(x, y, z);
+        let old = self.get_data(x, y, z);
+        if old == v {
+            return;
+        }
+        let old_glow = self.row_glow(id, old);
+        let new_glow = self.row_glow(id, v);
         let mut relit_reach = 0u8;
         if let Some(c) = self.chunk_mut(cx, cy, cz) {
             let i = crate::world::lidx(lx, ly, lz);
-            let old = c.data[i];
-            if old == v {
-                return;
-            }
-            let id = c.blocks[i];
-            let old_glow = crate::blocks::row_glow(id, old);
-            let new_glow = crate::blocks::row_glow(id, v);
             if (old_glow > 0) != (new_glow > 0) {
                 if old_glow > 0 {
                     c.emitters.retain(|&j| j != i as u16);
-                } else {
+                } else if !c.emitters.contains(&(i as u16)) {
                     c.emitters.push(i as u16);
                 }
-                // Glow membership is part of lighting. Intensity is binary
-                // for information rows, so only a quiet/lit crossing relights.
+            }
+            // Every glow-level change affects the flood, including one lit
+            // information row becoming brighter or dimmer without going dark.
+            if old_glow != new_glow {
                 relit_reach = old_glow.max(new_glow);
             }
             c.data[i] = v;
@@ -387,7 +389,7 @@ impl World {
             return exact;
         }
         let id = self.get_block(x, y, z);
-        let row = mat(id);
+        let row = self.mat(id);
         if row.melt == 0 && row.boil == 0 && row.freeze == 0 {
             return exact;
         }
@@ -506,7 +508,7 @@ impl World {
         // Sources hold their own temperature — their row's `source_k`.
         let hot: Vec<(i32, i32, i32)> = self.hot.iter().cloned().collect();
         for (x, y, z) in hot {
-            let sk = mat(self.get_block(x, y, z)).source_k;
+            let sk = self.mat(self.get_block(x, y, z)).source_k;
             if sk > 0 {
                 self.hold_source(x, y, z, sk);
             }
@@ -605,7 +607,7 @@ impl World {
         if self.get_block(x, y + 1, z) != AIR {
             return (0.0, 0.0, 0.0);
         }
-        let emissivity = mat(id).physical.emissivity.value();
+        let emissivity = self.mat(id).physical.emissivity.value();
         if !emissivity.is_finite() || emissivity <= 0.0 {
             return (0.0, 0.0, 0.0);
         }
@@ -641,7 +643,7 @@ impl World {
     /// (declared)`) — the air's humidity is not the world's. The atmosphere
     /// is unmodeled beyond the one declared scene humidity constant.
     fn process_dew(&mut self, x: i32, y: i32, z: i32, id: u16, t_face: f64) -> f64 {
-        let m = mat(id);
+        let m = self.mat(id);
         // Rows whose `data` byte carries declared gameplay meaning — the plant
         // growth counter (SEED/PLANT1/PLANT2/TALLGRASS, D37) — are refused:
         // the film may not silently share a gameplay byte.
@@ -661,7 +663,7 @@ impl World {
         }
         // Grams of water row's declared vaporisation enthalpy: the film does
         // real thermodynamic work on the face, and that is what bounds it.
-        let j_per_g = mat(WATER).physical.latent_vaporisation_j_kg.value() / 1000.0;
+        let j_per_g = self.mat(WATER).physical.latent_vaporisation_j_kg.value() / 1000.0;
         let current = self.get_data(x, y, z) as i64; // whole grams
         let step = ((deficit.abs() * 0.5).floor() as i64).max(1);
         let next = if deficit > 0.0 {
@@ -691,13 +693,13 @@ impl World {
         if id == AIR {
             return;
         }
-        let m = mat(id);
+        let m = self.mat(id);
 
         // Dispatch on the row's kind, never on the id (D19).
         match m.kind {
             KIND_LIQUID => self.process_liquid(x, y, z, id),
-            KIND_GAS => self.process_steam(x, y, z),
-            KIND_FIRE => self.process_fire(x, y, z),
+            KIND_GAS => self.process_steam(x, y, z, id),
+            KIND_FIRE => self.process_fire(x, y, z, id),
             KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER | KIND_NOT | KIND_DISPLAY | KIND_REGISTER => {
                 self.process_information(x, y, z)
             }
@@ -735,7 +737,7 @@ impl World {
     /// lava), one less per signal cell, full strength out of an open gate. The
     /// level lives in `data[]`; lighting reads it through `row_glow`.
     fn pulse_input(&self, id: u16, data: u8) -> u8 {
-        let m = mat(id);
+        let m = self.mat(id);
         if m.source_k > 0 {
             15
         } else if m.kind == KIND_SIGNAL && data != 0 {
@@ -762,7 +764,7 @@ impl World {
     fn feeds(&self, reader: (i32, i32, i32), src: (i32, i32, i32)) -> u8 {
         let (rx, ry, rz) = reader;
         let (sx, sy, sz) = src;
-        if mat(self.get_block(rx, ry, rz)).kind == KIND_NOT {
+        if self.mat(self.get_block(rx, ry, rz)).kind == KIND_NOT {
             if let Some(f) = not_facing(self.get_data(rx, ry, rz)) {
                 if (sx, sy, sz) != (rx - f[0], ry - f[1], rz - f[2]) {
                     return 0;
@@ -771,7 +773,7 @@ impl World {
         }
         let sid = self.get_block(sx, sy, sz);
         let sd = self.get_data(sx, sy, sz);
-        if mat(sid).kind == KIND_NOT {
+        if self.mat(sid).kind == KIND_NOT {
             if let Some(f) = not_facing(sd) {
                 if (sx + f[0], sy + f[1], sz + f[2]) != (rx, ry, rz) {
                     return 0;
@@ -783,7 +785,7 @@ impl World {
 
     fn process_information(&mut self, x: i32, y: i32, z: i32) {
         let id = self.get_block(x, y, z);
-        let kind = mat(id).kind;
+        let kind = self.mat(id).kind;
         if kind == KIND_SIGNAL {
             let mut best = 0u8;
             for (nx, ny, nz) in neighbors6(x, y, z) {
@@ -794,7 +796,7 @@ impl World {
                 }
                 // A signal source loses one step crossing into the next cell;
                 // a declared heat source or an open gate starts it fresh.
-                let step = if mat(nid).source_k > 0 || mat(nid).kind == KIND_GATE {
+                let step = if self.mat(nid).source_k > 0 || self.mat(nid).kind == KIND_GATE {
                     0
                 } else {
                     1
@@ -884,7 +886,7 @@ impl World {
             for (nx, ny, nz) in neighbors6(x, y, z) {
                 let nid = self.get_block(nx, ny, nz);
                 let nd = self.get_data(nx, ny, nz);
-                let read = match mat(nid).kind {
+                let read = match self.mat(nid).kind {
                     KIND_COUNTER => Some(nd & 3),
                     KIND_REGISTER => Some(nd & 15),
                     _ => None,
@@ -1004,7 +1006,7 @@ impl World {
     /// processed, the water becomes steam and the lava becomes stone
     /// (`cause::MEET`); lava also kindles flammable neighbours it touches.
     fn process_liquid(&mut self, x: i32, y: i32, z: i32, id: u16) {
-        let m = mat(id);
+        let m = self.mat(id);
         if m.source_k > 0 {
             self.set_temp(x, y, z, m.source_k);
         }
@@ -1014,7 +1016,7 @@ impl World {
         }
         for (nx, ny, nz) in neighbors6(x, y, z) {
             let nid = self.get_block(nx, ny, nz);
-            if id == LAVA && mat(nid).flammable > 0 {
+            if id == LAVA && self.mat(nid).flammable > 0 {
                 self.ignite(nx, ny, nz);
             }
             if id == WATER && nid == LAVA {
@@ -1067,7 +1069,7 @@ impl World {
 
     /// Steam rises and thins away, losing a degree a tick. Once it is below
     /// the boil it falls back as water (`process_phase`).
-    fn process_steam(&mut self, x: i32, y: i32, z: i32) {
+    fn process_steam(&mut self, x: i32, y: i32, z: i32, id: u16) {
         self.enqueue(x, y, z);
         // It climbs one cell a tick: a cell it has just reached waits.
         let now = (self.tick & 0x7f) as u8;
@@ -1101,11 +1103,11 @@ impl World {
         // only strictly above the plateau, where unsaturated steam can expand
         // into unsaturated surroundings. Dispersal is booked with everything
         // it erases; a named declared term, never a silent hole.
-        let plateau = mat(STEAM).freeze;
+        let plateau = self.mat(id).freeze;
         let at_plateau = plateau > 0 && (th.temp as i16) <= plateau;
         let salt = self.seed ^ self.tick.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         if self.get_block(x, y + 1, z) == AIR && hash01(salt ^ 0xcccc, x, y, z) < 0.5 {
-            self.set_block(x, y + 1, z, STEAM);
+            self.set_block(x, y + 1, z, id);
             self.set_block(x, y, z, AIR);
             self.set_data(x, y + 1, z, now);
             // The newborn cell carries the row's spawn warmth from set_block;
@@ -1145,7 +1147,7 @@ impl World {
         // here and depletes as it burns (D29). The charge itself books
         // nothing — unspent fuel potential has not moved; the books account
         // each joule the moment it leaves chemical form.
-        let spawn = mat(FIRE).spawn_k;
+        let spawn = self.mat(FIRE).spawn_k;
         if let Some(th) = self.thermal((x, y, z)) {
             let delta = (spawn as f64 - self.get_temp(x, y, z) as f64) * th.capacity;
             if delta != 0.0 {
@@ -1160,7 +1162,7 @@ impl World {
         self.transform(x, y, z, FIRE, cause::KINDLE);
         self.set_data(x, y, z, 0);
         self.set_temp(x, y, z, spawn);
-        self.set_fuel(x, y, z, crate::thermo::combustion_store_j(fuel));
+        self.set_fuel(x, y, z, crate::thermo::combustion_store_j(&self.mats, fuel));
         self.enqueue(x, y, z);
     }
 
@@ -1176,8 +1178,8 @@ impl World {
     /// the books say so instead of pretending it does not (D29). What the burn
     /// pays into heat is a closed CHEMICAL→ENERGY transfer (D32); what leaves
     /// as light is declared OPEN (`radiated light`).
-    fn process_fire(&mut self, x: i32, y: i32, z: i32) {
-        let fk = mat(FIRE).source_k;
+    fn process_fire(&mut self, x: i32, y: i32, z: i32, id: u16) {
+        let fk = self.mat(id).source_k;
 
         // HUA3 resets the transient store on load; a flame that survives a
         // save/reload is charged one fresh declared store. A reload is not a
@@ -1236,7 +1238,7 @@ impl World {
                 self.set_temp(nx, ny, nz, raised);
             }
             let nid = self.get_block(nx, ny, nz);
-            if MATS[nid as usize].flammable > 0 && nid != FIRE {
+            if self.mats[nid as usize].flammable > 0 && self.mat(nid).kind != KIND_FIRE {
                 self.ignite(nx, ny, nz);
             }
             if nid == WATER {
@@ -1287,13 +1289,13 @@ impl World {
             (c.temp[i] as f64 + c.temp_residual[i], c.blocks[i])
         });
         let (temp, id) = cell.unwrap_or((AMBIENT_K as f64, if y < 0 { BEDROCK } else { AIR }));
-        let p = &MATS[id as usize].physical;
+        let p = &self.mats[id as usize].physical;
         let rho = p.density_kg_m3.value();
         let cp = p.specific_heat_j_kg_k.value();
         // Nonzero legacy rows use their SI conductivity directly. The zero
         // legacy gas rows use a declared small game-scale multiplier so heated
         // gas can still cool into matter without a runaway gas-only front.
-        let gas_scale = if MATS[id as usize].conductivity == 0 {
+        let gas_scale = if self.mats[id as usize].conductivity == 0 {
             GAS_HEAT_CONDUCTIVITY_SCALE
         } else {
             1.0
@@ -1434,7 +1436,7 @@ impl World {
             } else {
                 // Warmth needs looking at only where it could change something.
                 let id = self.get_block(x, y, z);
-                if transition_near(id, t, crate::thermo::boil_adjust_k(y)) || (MATS[id as usize].flammable > 0 && t >= IGNITION_K) {
+                if transition_near(&self.mats, id, t, crate::thermo::boil_adjust_k(y)) || (self.mat(id).flammable > 0 && t >= IGNITION_K) {
                     self.enqueue(x, y, z);
                 }
             }
@@ -1450,7 +1452,7 @@ impl World {
     /// free. (DECISIONS D28)
     fn process_phase(&mut self, x: i32, y: i32, z: i32) {
         let id = self.get_block(x, y, z);
-        let row = mat(id);
+        let row = self.mat(id);
         if row.melt == 0 && row.boil == 0 && row.freeze == 0 {
             return;
         }
@@ -1462,7 +1464,7 @@ impl World {
         let t = self.get_temp(x, y, z);
         let lat = self.latent_at(x, y, z);
         let boil_adjust = crate::thermo::boil_adjust_k(y);
-        if let Some((to, why, threshold)) = phase_completed(id, t, lat, boil_adjust) {
+        if let Some((to, why, threshold)) = phase_completed(&self.mats, id, t, lat, boil_adjust) {
             self.transform(x, y, z, to, why);
             // set_block restores nature's shape and takes the accumulated
             // bill with it; the cell lands at the threshold, never at the
@@ -1473,6 +1475,79 @@ impl World {
     }
 
     // ------------------------------------------------------------ growth
+    /// V5's viable plant temperature band is a declared game bound (0–50 °C),
+    /// not a measured tolerance for every species. Light and water are checked
+    /// here as well as in `process_plant`, so spread cannot bypass the gate.
+    const PLANT_MIN_TEMP_K: i16 = 273;
+    const PLANT_MAX_TEMP_K: i16 = 323;
+    const PLANT_WATER_UPTAKE: u8 = 16;
+
+    /// Mature neighbours compete for the same daylight. This is a declared
+    /// game-scale shade penalty on the growth check, not a second lighting
+    /// solver and not a change to the rendered skylight field.
+    fn plant_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        let competitors = neighbors6(x, y, z)
+            .into_iter()
+            .filter(|&(nx, ny, nz)| matches!(self.get_block(nx, ny, nz), PLANT1 | PLANT2 | TALLGRASS))
+            .count() as u8;
+        self.get_light(x, y, z).saturating_sub(competitors.saturating_mul(2))
+    }
+
+    fn plant_conditions(&self, x: i32, y: i32, z: i32) -> bool {
+        let below = self.get_block(x, y - 1, z);
+        if !matches!(below, DIRT | GRASS) || self.plant_light(x, y, z) < 8 {
+            return false;
+        }
+        let temperature = self.get_temp(x, y, z);
+        if !(Self::PLANT_MIN_TEMP_K..=Self::PLANT_MAX_TEMP_K).contains(&temperature) {
+            return false;
+        }
+        let (fertility, moisture) = self.get_soil(x, y - 1, z);
+        fertility > 0 && (moisture > 0 || self.adjacent_matches(x, y, z, WATER))
+    }
+
+    /// A V6 tree is committed only when its complete trunk and crown can be
+    /// placed in resident cells. Existing wood may be reused, but unrelated
+    /// matter and another living plant are never overwritten. Otherwise the
+    /// sapling keeps its counter and retries on a later tick.
+    fn tree_growth_ready(&self, x: i32, y: i32, z: i32) -> bool {
+        if self.get_block(x, y, z) != TALLGRASS {
+            return false;
+        }
+        let t = self.seed_tree(x, y, z);
+        let cells = self.tree_shape(x, y, z, t);
+        let root_is_trunk = cells.iter().any(|&(cx, cy, cz, id)| {
+            (cx, cy, cz) == (x, y, z) && id == LOG
+        });
+        root_is_trunk && cells.iter().all(|&(cx, cy, cz, id)| {
+            if !self.resident(cx, cy, cz) {
+                return false;
+            }
+            let current = self.get_block(cx, cy, cz);
+            current == AIR
+                || matches!(current, LOG | LEAVES)
+                || ((cx, cy, cz) == (x, y, z) && current == TALLGRASS && id == LOG)
+        })
+    }
+
+    /// Apply the same shape used by worldgen through the normal law/event
+    /// path. Leaves fill air; a trunk may replace leaves, matching `put` in
+    /// worldgen. The root tallgrass cell becomes the first log.
+    fn grow_tree(&mut self, x: i32, y: i32, z: i32) {
+        let t = self.seed_tree(x, y, z);
+        let cells = self.tree_shape(x, y, z, t);
+        for (cx, cy, cz, id) in cells {
+            let current = self.get_block(cx, cy, cz);
+            let root = (cx, cy, cz) == (x, y, z);
+            let write = current == AIR
+                || (id == LOG && current == LEAVES)
+                || (root && current == TALLGRASS && id == LOG);
+            if write && current != id {
+                self.transform(cx, cy, cz, id, cause::GROW);
+            }
+        }
+    }
+
     fn process_plant(&mut self, x: i32, y: i32, z: i32, id: u16) {
         let below = self.get_block(x, y - 1, z);
         // A grown plant goes when the ground is dug from under it.
@@ -1480,41 +1555,77 @@ impl World {
             self.set_block(x, y, z, AIR);
             return;
         }
-        if !matches!(id, SEED | PLANT1 | PLANT2) {
+        if !matches!(id, SEED | PLANT1 | PLANT2 | TALLGRASS) {
             return;
         }
         // A young plant stays awake until it is grown, near the player or not.
         self.enqueue(x, y, z);
-        // Conditions: light, something under it, and soil or water beside it.
-        if below == AIR || self.get_light(x, y, z) < 8 {
+        // Light, viable temperature, fertile soil and water are all mandatory.
+        // In particular, adjacent dirt/water can never make bare stone soil.
+        if !self.plant_conditions(x, y, z) {
+            // Pause progress without rewriting the plant's growth byte.
             return;
         }
-        let counter = self.get_data(x, y, z).saturating_add(1);
-        if counter < 20 {
-            self.set_data(x, y, z, counter);
-            return;
-        }
-        let near_water = self.adjacent_matches(x, y, z, WATER) || self.get_block(x, y, z + 1) == WATER;
-        if !near_water && !self.adjacent_matches(x, y, z, DIRT) && !self.adjacent_matches(x, y, z, GRASS) {
-            self.set_data(x, y, z, 0);
+        let (fertility, _) = self.get_soil(x, y - 1, z);
+        // Fertility changes the declared growth interval, while remaining a
+        // relative index rather than a pretend physical measurement.
+        let required = 20u16 + (255u16 - fertility as u16) / 32;
+        let counter = self.get_data(x, y, z).saturating_add(1) as u16;
+        if counter < required {
+            self.set_data(x, y, z, counter as u8);
             return;
         }
         let next = match id {
             SEED => PLANT1,
             PLANT1 => PLANT2,
             PLANT2 => TALLGRASS,
+            TALLGRASS => {
+                // Do not spend the final water uptake until the whole tree can
+                // be placed; an unloaded or obstructed crown simply waits.
+                if !self.tree_growth_ready(x, y, z) {
+                    return;
+                }
+                LOG
+            }
             _ => return,
         };
-        self.transform(x, y, z, next, cause::GROW);
+        let water = neighbors6(x, y, z)
+            .into_iter()
+            .find(|&(nx, ny, nz)| self.get_block(nx, ny, nz) == WATER);
+        let (_, moisture) = self.get_soil(x, y - 1, z);
+        if moisture == 0 && water.is_none() {
+            self.set_data(x, y, z, 0);
+            return;
+        }
+        // Uptake is real: an adjacent water voxel is removed and its water is
+        // absorbed into the soil, then one unit is spent by this growth stage.
+        // Without a neighbouring voxel, growth spends stored soil moisture.
+        let next_moisture = if water.is_some() {
+            moisture.saturating_add(Self::PLANT_WATER_UPTAKE).saturating_sub(1)
+        } else {
+            moisture.saturating_sub(1)
+        };
+        if let Some((wx, wy, wz)) = water {
+            self.transform(wx, wy, wz, AIR, cause::GROW);
+        }
+        self.set_soil(x, y - 1, z, fertility, next_moisture);
+        if id == TALLGRASS {
+            self.grow_tree(x, y, z);
+        } else {
+            self.transform(x, y, z, next, cause::GROW);
+        }
         self.set_data(x, y, z, 0);
-        // Spread.
+        // Spread only into a cell that independently passes the same gate.
         if next == TALLGRASS {
             let start = (hash01(self.seed ^ 0xeeee, x, y, z) * 4.0) as usize;
             for k in 0..4 {
                 let d = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)][(start + k) % 4];
                 let nx = x + d.0;
                 let nz = z + d.1;
-                if self.get_block(nx, y, nz) == AIR && self.get_block(nx, y - 1, nz) == GRASS {
+                if self.get_block(nx, y, nz) == AIR
+                    && self.get_block(nx, y - 1, nz) == GRASS
+                    && self.plant_conditions(nx, y, nz)
+                {
                     self.set_block(nx, y, nz, SEED);
                     self.enqueue(nx, y, nz);
                     break;
@@ -1568,31 +1679,31 @@ mod tests {
         // The arbiter itself, in joules, with the rows' declared masses:
         // water (row-derived: 998.2 kg/m3 x 2.2695e6 J/kg at the valley T_sat,
         // D39), ice 916.7, lava 2600, steam 0.555 (D40) x the same row latent.
-        let water_row = mat(WATER);
+        let water_row = mat(&BUILTIN_MATS, WATER);
         let vapor_water = water_row.physical.density_kg_m3.value()
             * water_row.physical.latent_vaporisation_j_kg.value();
         let fusion_water = water_row.physical.density_kg_m3.value() * 3.34e5;
         let fusion_lava = 2600.0 * 4.2e5;
-        let vapor_steam = mat(STEAM).physical.density_kg_m3.value() * water_row.physical.latent_vaporisation_j_kg.value();
-        assert!(phase_completed(WATER, 373, vapor_water - 1.0, 0).is_none());
-        assert_eq!(phase_completed(WATER, 373, vapor_water, 0).map(|(to, _, _)| to), Some(STEAM));
+        let vapor_steam = mat(&BUILTIN_MATS, STEAM).physical.density_kg_m3.value() * water_row.physical.latent_vaporisation_j_kg.value();
+        assert!(phase_completed(&BUILTIN_MATS, WATER, 373, vapor_water - 1.0, 0).is_none());
+        assert_eq!(phase_completed(&BUILTIN_MATS, WATER, 373, vapor_water, 0).map(|(to, _, _)| to), Some(STEAM));
         // In the valley (1 480 m band, DECISIONS D35) the vaporisation line
         // sits 5 K lower: 368 K, exactly where the steam condense pin rests.
-        assert!(phase_completed(WATER, 367, vapor_water, 5).is_none());
-        assert_eq!(phase_completed(WATER, 368, vapor_water, 5).map(|(to, _, t)| (to, t)), Some((STEAM, 368)));
-        assert!(phase_completed(WATER, 373, -vapor_water, 0).is_none());
-        assert_eq!(phase_completed(ICE, 274, 916.7 * 3.34e5, 5).map(|(to, _, _)| to), Some(WATER));
-        assert!(phase_completed(ICE, 274, 916.7 * 3.34e5 - 1.0, 0).is_none());
+        assert!(phase_completed(&BUILTIN_MATS, WATER, 367, vapor_water, 5).is_none());
+        assert_eq!(phase_completed(&BUILTIN_MATS, WATER, 368, vapor_water, 5).map(|(to, _, t)| (to, t)), Some((STEAM, 368)));
+        assert!(phase_completed(&BUILTIN_MATS, WATER, 373, -vapor_water, 0).is_none());
+        assert_eq!(phase_completed(&BUILTIN_MATS, ICE, 274, 916.7 * 3.34e5, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(&BUILTIN_MATS, ICE, 274, 916.7 * 3.34e5 - 1.0, 0).is_none());
         // Heat-out transitions: a negative bill is the mirror image.
-        assert_eq!(phase_completed(WATER, 270, -fusion_water, 0).map(|(to, _, _)| to), Some(ICE));
-        assert!(phase_completed(WATER, 270, -fusion_water + 1.0, 0).is_none());
-        assert_eq!(phase_completed(LAVA, 1150, -fusion_lava, 0).map(|(to, _, _)| to), Some(STONE));
-        assert!(phase_completed(LAVA, 1150, -fusion_lava + 1.0, 0).is_none());
-        assert_eq!(phase_completed(STEAM, 368, -vapor_steam, 5).map(|(to, _, _)| to), Some(WATER));
-        assert!(phase_completed(STEAM, 368, -vapor_steam + 1.0, 0).is_none());
+        assert_eq!(phase_completed(&BUILTIN_MATS, WATER, 270, -fusion_water, 0).map(|(to, _, _)| to), Some(ICE));
+        assert!(phase_completed(&BUILTIN_MATS, WATER, 270, -fusion_water + 1.0, 0).is_none());
+        assert_eq!(phase_completed(&BUILTIN_MATS, LAVA, 1150, -fusion_lava, 0).map(|(to, _, _)| to), Some(STONE));
+        assert!(phase_completed(&BUILTIN_MATS, LAVA, 1150, -fusion_lava + 1.0, 0).is_none());
+        assert_eq!(phase_completed(&BUILTIN_MATS, STEAM, 368, -vapor_steam, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(&BUILTIN_MATS, STEAM, 368, -vapor_steam + 1.0, 0).is_none());
         // A transition never fires the wrong way round or off-plateau.
-        assert!(phase_completed(WATER, 374, -vapor_water, 0).is_none());
-        assert!(phase_completed(WATER, 373, 0.0, 0).is_none());
+        assert!(phase_completed(&BUILTIN_MATS, WATER, 374, -vapor_water, 0).is_none());
+        assert!(phase_completed(&BUILTIN_MATS, WATER, 373, 0.0, 0).is_none());
     }
 
     #[test]
@@ -1741,7 +1852,7 @@ mod tests {
             }
         }
         w.set_block(0, SKY, 0, STEAM);
-        w.set_temp(0, SKY, 0, mat(STEAM).spawn_k);
+        w.set_temp(0, SKY, 0, mat(&BUILTIN_MATS, STEAM).spawn_k);
         // Steam enters the worklist through the laws that create it (boil flip,
         // lava+water); a direct set_block is the only test entry, so enqueue it
         // exactly as those laws do — otherwise it never starts thinning.
@@ -1774,7 +1885,7 @@ mod tests {
         // store (FIRE_FUEL_J) drains at the declared idle draw, so the clock is
         // the chemistry, not a magic tick count.
         w.set_block(0, SKY, 0, FIRE);
-        w.set_temp(0, SKY, 0, mat(FIRE).spawn_k);
+        w.set_temp(0, SKY, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
         let mut spent_at = None;
         for tick in 1..=80 {
             w.step();
@@ -1998,7 +2109,7 @@ mod tests {
         }
         w.set_block(0, SKY, 0, LATCH);
         w.set_block(1, SKY, 0, FIRE);
-        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.set_temp(1, SKY, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
         w.enqueue(1, SKY, 0);
         w.enqueue(0, SKY, 0);
         let mut flipped_up = false;
@@ -2027,7 +2138,7 @@ mod tests {
         assert!(w.get_data(0, SKY, 0) & 1 == 1, "the latch forgot once the pulse ended");
         // A fresh flame is a new rising edge: the bit flips back.
         w.set_block(1, SKY, 0, FIRE);
-        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.set_temp(1, SKY, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
         w.enqueue(1, SKY, 0);
         w.enqueue(0, SKY, 0);
         let mut flipped_down = false;
@@ -2058,7 +2169,7 @@ mod tests {
         }
         w.set_block(0, SKY + 1, 0, LATCH);
         w.set_block(-1, SKY + 1, 0, FIRE); // flips the latch once
-        w.set_temp(-1, SKY + 1, 0, mat(FIRE).spawn_k);
+        w.set_temp(-1, SKY + 1, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
         w.enqueue(-1, SKY + 1, 0);
         w.enqueue(0, SKY + 1, 0);
         for x in 1..=4 {
@@ -2112,7 +2223,7 @@ mod tests {
         for edge in 1..=4 {
             let before = w.get_data(0, SKY, 0) & 3;
             w.set_block(1, SKY, 0, FIRE);
-            w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+            w.set_temp(1, SKY, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
             w.enqueue(1, SKY, 0);
             w.enqueue(0, SKY, 0);
             let mut stepped = false;
@@ -2168,7 +2279,7 @@ mod tests {
         for (edge, &want) in want_lit.iter().enumerate() {
             let before = w.get_data(0, SKY, 0) & 3;
             w.set_block(1, SKY, 0, FIRE);
-            w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+            w.set_temp(1, SKY, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
             w.enqueue(1, SKY, 0);
             w.enqueue(0, SKY, 0);
             let mut stepped = false;
@@ -2405,7 +2516,7 @@ mod tests {
 
         // A flame on the source side: the inverter goes dark and the lamp with it.
         w.set_block(1, SKY, 0, FIRE);
-        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.set_temp(1, SKY, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
         w.enqueue(1, SKY, 0);
         w.enqueue(0, SKY, 0);
         for _ in 0..10 {
@@ -2531,7 +2642,7 @@ mod tests {
             // run; a bare flame burns out and would change the answer.
             if input {
                 w.set_block(-2, SKY, 0, LAVA);
-                w.set_temp(-2, SKY, 0, mat(LAVA).spawn_k);
+                w.set_temp(-2, SKY, 0, mat(&BUILTIN_MATS, LAVA).spawn_k);
             }
             w.set_block(-1, SKY, 0, SIGNAL);
             w.set_block(0, SKY, 0, NOT);
@@ -2574,7 +2685,7 @@ mod tests {
     fn pulse_edge(w: &mut World, probe: impl Fn(&World) -> u8, before: u8) -> bool {
         const SKY: i32 = 80;
         w.set_block(1, SKY, 0, FIRE);
-        w.set_temp(1, SKY, 0, mat(FIRE).spawn_k);
+        w.set_temp(1, SKY, 0, mat(&BUILTIN_MATS, FIRE).spawn_k);
         w.enqueue(1, SKY, 0);
         w.enqueue(0, SKY, 0);
         let mut changed = false;
@@ -2595,7 +2706,7 @@ mod tests {
     }
 
     #[test]
-    fn a_display_shows_the_counter_beside_it_through_a_full_cycle() {
+    fn a_display_showws_the_counter_beside_it_through_a_full_cycle() {
         // The readout gate: at every state of a full cycle the display's
         // value is the counter's count, including the wrap back to zero.
         const SKY: i32 = 80;
@@ -2616,9 +2727,9 @@ mod tests {
             assert_eq!(count, edge % 4, "the counter itself wraps at four");
         }
         // The brightness coding is monotone in value, and zero is dark.
-        assert_eq!(row_glow(DISPLAY, 0), 0);
-        assert!(row_glow(DISPLAY, 1) < row_glow(DISPLAY, 2));
-        assert!(row_glow(DISPLAY, 2) < row_glow(DISPLAY, 3));
+        assert_eq!(row_glow(&BUILTIN_MATS, DISPLAY, 0), 0);
+        assert!(row_glow(&BUILTIN_MATS, DISPLAY, 1) < row_glow(&BUILTIN_MATS, DISPLAY, 2));
+        assert!(row_glow(&BUILTIN_MATS, DISPLAY, 2) < row_glow(&BUILTIN_MATS, DISPLAY, 3));
     }
 
     #[test]
@@ -2759,7 +2870,7 @@ mod tests {
     fn clock_pulse(w: &mut World, x: i32, y: i32, z: i32) {
         w.set_block(x, y - 2, z, STONE);
         w.set_block(x, y - 1, z, LAVA);
-        w.set_temp(x, y - 1, z, mat(LAVA).spawn_k);
+        w.set_temp(x, y - 1, z, mat(&BUILTIN_MATS, LAVA).spawn_k);
         w.enqueue(x, y - 1, z);
         w.enqueue(x, y, z);
         for _ in 0..8 {
@@ -2793,7 +2904,7 @@ mod tests {
         }
         // A data change with the clock low must not load anything.
         w.set_block(0, SKY + 1, 0, LAVA);
-        w.set_temp(0, SKY + 1, 0, mat(LAVA).spawn_k);
+        w.set_temp(0, SKY + 1, 0, mat(&BUILTIN_MATS, LAVA).spawn_k);
         w.enqueue(0, SKY + 1, 0);
         w.enqueue(0, SKY, 0);
         for _ in 0..8 {
@@ -2810,7 +2921,7 @@ mod tests {
         for bit in [true, false, true, true] {
             if bit {
                 w.set_block(0, SKY + 1, 0, LAVA);
-                w.set_temp(0, SKY + 1, 0, mat(LAVA).spawn_k);
+                w.set_temp(0, SKY + 1, 0, mat(&BUILTIN_MATS, LAVA).spawn_k);
             } else {
                 w.set_block(0, SKY + 1, 0, AIR);
             }
@@ -2838,4 +2949,453 @@ mod tests {
         }
         assert_eq!(w.get_data(0, SKY, 0) & 15, 0, "eleven plus five wraps to zero");
     }
+    fn growth_fixture() -> World {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        w.set_block(0, SKY, 0, DIRT);
+        w.set_block(0, SKY + 1, 0, SEED);
+        w.compute_light_all();
+        assert!(w.get_light(0, SKY + 1, 0) >= 8, "growth fixture needs daylight");
+        w
+    }
+
+    fn set_growth_light(w: &mut World, value: u8) {
+        const SKY: i32 = 80;
+        let i = crate::world::lidx(0, (SKY + 1).rem_euclid(16) as usize, 0);
+        w.chunk_mut(0, (SKY + 1) / 16, 0).unwrap().light[i] = value;
+    }
+
+    #[test]
+    fn v5_growth_requires_light_soil_water_and_viable_temperature() {
+        const SKY: i32 = 80;
+        let mut w = growth_fixture();
+        assert!(w.set_soil(0, SKY, 0, 200, 100));
+        w.set_data(0, SKY + 1, 0, 255);
+        set_growth_light(&mut w, 0);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), SEED, "darkness cannot grow a seed");
+
+        set_growth_light(&mut w, 15);
+        w.set_temp(0, SKY + 1, 0, 250);
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), SEED, "cold cannot grow a seed");
+        w.set_temp(0, SKY + 1, 0, 400);
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), SEED, "heat outside the band cannot grow a seed");
+
+        w.set_temp(0, SKY + 1, 0, 293);
+        assert!(w.set_soil(0, SKY, 0, 200, 0));
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), SEED, "dry soil cannot grow without neighbouring water");
+        assert!(w.set_soil(0, SKY, 0, 0, 100));
+        w.set_block(1, SKY + 1, 0, WATER);
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), SEED, "zero fertility is not soil");
+
+        w.set_block(0, SKY, 0, STONE);
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), SEED, "bare stone never grows a seed");
+    }
+
+    #[test]
+    fn v5_growth_uptakes_neighbouring_water_and_spends_soil_moisture() {
+        const SKY: i32 = 80;
+        let mut w = growth_fixture();
+        assert!(w.set_soil(0, SKY, 0, 200, 100));
+        w.set_block(1, SKY + 1, 0, WATER);
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), PLANT1);
+        assert_eq!(w.get_block(1, SKY + 1, 0), AIR, "growth measurably removes neighbouring water");
+        assert_eq!(w.get_soil(0, SKY, 0), (200, 115), "water is absorbed, then one unit is spent");
+
+        let mut dry = growth_fixture();
+        assert!(dry.set_soil(0, SKY, 0, 200, 1));
+        dry.set_data(0, SKY + 1, 0, 255);
+        dry.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(dry.get_block(0, SKY + 1, 0), PLANT1);
+        assert_eq!(dry.get_soil(0, SKY, 0).1, 0, "stored moisture is consumed without liquid water");
+        dry.set_data(0, SKY + 1, 0, 255);
+        dry.process_plant(0, SKY + 1, 0, PLANT1);
+        assert_eq!(dry.get_block(0, SKY + 1, 0), PLANT1, "the next stage stops when water is exhausted");
+    }
+
+    #[test]
+    fn v5_mature_plants_compete_for_light() {
+        const SKY: i32 = 80;
+        let mut w = growth_fixture();
+        assert!(w.set_soil(0, SKY, 0, 200, 100));
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            w.set_block(dx, SKY + 1, dz, TALLGRASS);
+        }
+        w.compute_light_all();
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), SEED, "four mature neighbours shade the seed below the light gate");
+        w.set_block(1, SKY + 1, 0, AIR);
+        w.compute_light_all();
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(w.get_block(0, SKY + 1, 0), PLANT1, "removing competition restores enough light");
+    }
+
+    fn v6_tree_fixture(seed: u64) -> World {
+        let mut w = World::new(seed);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+        // Keep the test independent of any tree or terrain above the platform.
+        for dz in -6..=6 {
+            for dx in -6..=6 {
+                for dy in 1..=14 {
+                    w.set_block(dx, SKY + dy, dz, AIR);
+                }
+            }
+        }
+        w.set_block(0, SKY, 0, DIRT);
+        w.set_block(0, SKY + 1, 0, SEED);
+        assert!(w.set_soil(0, SKY, 0, 255, 255));
+        w.compute_light_all();
+        assert!(w.get_light(0, SKY + 1, 0) >= 8, "growth fixture needs daylight");
+        w
+    }
+
+    fn v6_advance(w: &mut World, id: u16) {
+        const SKY: i32 = 80;
+        assert_eq!(w.get_block(0, SKY + 1, 0), id);
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, id);
+    }
+
+    #[test]
+    fn v6_seed_grows_a_complete_tree_and_sterile_plot_stays_bare() {
+        const SKY: i32 = 80;
+        // These seeds select different deterministic species at the fixture root.
+        for seed in [0, 2] {
+            let mut w = v6_tree_fixture(seed);
+            let t = w.seed_tree(0, SKY + 1, 0);
+            for id in [SEED, PLANT1, PLANT2, TALLGRASS] {
+                v6_advance(&mut w, id);
+            }
+            assert_eq!(w.get_block(0, SKY + 1, 0), LOG, "the sapling becomes a trunk");
+            let trunk_top = if t.broad { t.ground + t.height } else { t.ground + t.height - 4 };
+            assert_eq!(w.get_block(0, trunk_top, 0), LOG, "the selected species' trunk is complete");
+            let mut leaves = 0;
+            for dz in -6..=6 {
+                for dx in -6..=6 {
+                    for dy in 1..=14 {
+                        leaves += usize::from(w.get_block(dx, SKY + dy, dz) == LEAVES);
+                    }
+                }
+            }
+            assert!(leaves > 0, "a complete tree has a canopy, not just a trunk");
+            let expected = w.tree_shape(0, SKY + 1, 0, t);
+            for &(cx, cy, cz, id) in &expected {
+                // A trunk wins where the shape routines emit both materials;
+                // this is the same order and overwrite rule as worldgen's put.
+                let planned = if expected.iter().any(|&(x, y, z, other)| {
+                    (x, y, z) == (cx, cy, cz) && other == LOG
+                }) {
+                    LOG
+                } else {
+                    id
+                };
+                assert_eq!(w.get_block(cx, cy, cz), planned,
+                    "every planned trunk/canopy cell must be committed at ({cx},{cy},{cz})");
+            }
+        }
+
+        let mut sterile = growth_fixture();
+        sterile.set_block(0, SKY, 0, STONE);
+        sterile.set_block(0, SKY + 1, 0, SEED);
+        for _ in 0..100 {
+            sterile.step();
+        }
+        assert_eq!(sterile.get_block(0, SKY + 1, 0), SEED, "bare stone never grows a tree");
+        assert_eq!(sterile.get_soil(0, SKY, 0), (0, 0));
+    }
+
+    #[test]
+    fn v6_final_tree_stage_uses_the_same_water_uptake() {
+        const SKY: i32 = 80;
+        let mut w = v6_tree_fixture(0);
+        for id in [SEED, PLANT1, PLANT2] {
+            v6_advance(&mut w, id);
+        }
+        assert_eq!(w.get_block(0, SKY + 1, 0), TALLGRASS);
+        let t = w.seed_tree(0, SKY + 1, 0);
+        let cells = w.tree_shape(0, SKY + 1, 0, t);
+        let water = neighbors6(0, SKY + 1, 0).into_iter().find(|&(x, y, z)| {
+            !cells.iter().any(|&(cx, cy, cz, _)| (cx, cy, cz) == (x, y, z))
+        }).expect("a neighbour outside the crown can supply water");
+        w.set_block(water.0, water.1, water.2, WATER);
+        assert!(w.set_soil(0, SKY, 0, 200, 100));
+        w.set_data(0, SKY + 1, 0, 255);
+        w.process_plant(0, SKY + 1, 0, TALLGRASS);
+        assert_eq!(w.get_block(0, SKY + 1, 0), LOG);
+        assert_eq!(w.get_block(water.0, water.1, water.2), AIR);
+        assert_eq!(w.get_soil(0, SKY, 0), (200, 115));
+    }
+
+    #[test]
+    fn v6_seed_tree_is_deterministic_and_supports_both_species() {
+        let w = World::new(12345);
+        let mut broad = false;
+        let mut spruce = false;
+        for x in -8..=8 {
+            let t = w.seed_tree(x, 81, 0);
+            let again = w.seed_tree(x, 81, 0);
+            assert_eq!((t.ground, t.height, t.broad), (again.ground, again.height, again.broad));
+            let cells = w.tree_shape(x, 81, 0, t);
+            assert!(cells.iter().any(|&(_, _, _, id)| id == LOG));
+            assert!(cells.iter().any(|&(_, _, _, id)| id == LEAVES));
+            let trunk_top = if t.broad { t.ground + t.height } else { t.ground + t.height - 4 };
+            assert!(cells.iter().any(|&(cx, cy, cz, id)| {
+                (cx, cz) == (x, 0) && cy == trunk_top && id == LOG
+            }));
+            if t.broad { broad = true; } else { spruce = true; }
+        }
+        assert!(broad && spruce, "the seed law must be able to grow both tree shapes");
+    }
+
+    #[test]
+    fn v6_worldgen_keeps_only_the_seven_composed_roots() {
+        const VIEW: [(i32, i32, i32); 7] = [
+            (-11, -10, 17), (-2, -17, 11), (1, -21, 9), (-5, -23, 8),
+            (15, -15, 7), (19, -24, 9), (-14, -3, 10),
+        ];
+        let w = World::new(12345);
+        let (ax, az) = w.arrival;
+        for (dx, dz, height) in VIEW {
+            let (x, z) = (ax + dx, az + dz);
+            let h = w.height_at(x, z);
+            if h > crate::world::SEA + 1 && h < 76 {
+                let t = w.tree_at(x, z).expect("a composed arrival root must remain");
+                assert_eq!((t.ground, t.height, t.broad), (h, height, false));
+            }
+        }
+        for cx in [-8, -4, 0, 4] {
+            for cz in [-8, -4, 0, 4] {
+                let (_, roots) = w.column_context(cx, cz);
+                for (x, z, _) in roots {
+                    assert!(VIEW.iter().any(|(dx, dz, _)| (x, z) == (ax + dx, az + dz)),
+                        "worldgen found a non-composed adult root at {x},{z}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v6_sapling_counter_and_soil_survive_save_load() {
+        const SKY: i32 = 80;
+        let mut a = growth_fixture();
+        assert!(a.set_soil(0, SKY, 0, 200, 100));
+        a.set_data(0, SKY + 1, 0, 255);
+        a.process_plant(0, SKY + 1, 0, SEED);
+        assert_eq!(a.get_block(0, SKY + 1, 0), PLANT1);
+        a.set_data(0, SKY + 1, 0, 7);
+        let soil = a.get_soil(0, SKY, 0);
+        let bytes = a.save();
+        assert!(!bytes.is_empty());
+        let mut b = World::new(12345);
+        assert!(b.load(&bytes));
+        assert_eq!(b.get_block(0, SKY + 1, 0), PLANT1);
+        assert_eq!(b.get_data(0, SKY + 1, 0), 7, "the persisted growth counter must resume");
+        assert_eq!(b.get_soil(0, SKY, 0), soil);
+        b.set_data(0, SKY + 1, 0, 255);
+        b.process_plant(0, SKY + 1, 0, PLANT1);
+        assert_eq!(b.get_block(0, SKY + 1, 0), PLANT2, "growth continues after loading");
+    }
+
+    #[test]
+    fn v6_tree_waits_for_an_unloaded_crown() {
+        let mut w = World::new(12345);
+        w.ensure_chunk(0, 0, 0);
+        const X: i32 = 15;
+        const Y: i32 = 81;
+        const Z: i32 = 8;
+        let t = w.seed_tree(X, Y, Z);
+        let cells = w.tree_shape(X, Y, Z, t);
+        assert!(cells.iter().any(|&(x, _, _, _)| x >= 16), "fixture must cross a chunk edge");
+        w.set_block(X, Y - 1, Z, DIRT);
+        assert!(w.set_soil(X, Y - 1, Z, 255, 255));
+        w.set_block(X, Y, Z, TALLGRASS);
+        for &(x, y, z, _) in &cells {
+            if (x, y, z) != (X, Y, Z) && w.resident(x, y, z) {
+                w.set_block(x, y, z, AIR);
+            }
+        }
+        let blocked = cells.iter().find(|&&(x, y, z, _)| {
+            (x, y, z) != (X, Y, Z) && w.resident(x, y, z)
+        }).copied().expect("the root column contains crown cells");
+        w.set_block(blocked.0, blocked.1, blocked.2, STONE);
+        let water = (X - 1, Y, Z);
+        assert!(!cells.iter().any(|&(x, y, z, _)| (x, y, z) == water));
+        w.set_block(water.0, water.1, water.2, WATER);
+        assert!(w.set_soil(X, Y - 1, Z, 255, 100));
+        w.set_data(X, Y, Z, 255);
+        w.compute_light_all();
+        assert!(w.plant_conditions(X, Y, Z), "the wait fixture must pass the ordinary growth gates");
+        let soil = w.get_soil(X, Y - 1, Z);
+        w.process_plant(X, Y, Z, TALLGRASS);
+        assert_eq!(w.get_block(X, Y, Z), TALLGRASS, "a blocked crown must not partially commit");
+        assert_eq!(w.get_block(blocked.0, blocked.1, blocked.2), STONE);
+        assert_eq!(w.get_block(water.0, water.1, water.2), WATER, "a blocked retry must not take up water");
+        assert_eq!(w.get_soil(X, Y - 1, Z), soil, "a blocked retry must not spend moisture");
+        assert!(!w.tree_growth_ready(X, Y, Z), "unrelated matter must block a crown, not be overwritten");
+        w.set_block(blocked.0, blocked.1, blocked.2, AIR);
+        w.process_plant(X, Y, Z, TALLGRASS);
+        assert_eq!(w.get_block(X, Y, Z), TALLGRASS, "an unloaded crown must not partially commit");
+        assert_eq!(w.get_block(water.0, water.1, water.2), WATER);
+        assert_eq!(w.get_soil(X, Y - 1, Z), soil);
+        assert!(!w.tree_growth_ready(X, Y, Z), "an unloaded crown must wait");
+        w.ensure_chunk(1, 0, 0);
+        for &(x, y, z, _) in &cells {
+            if (x, y, z) != (X, Y, Z) {
+                w.set_block(x, y, z, AIR);
+            }
+        }
+        assert!(w.tree_growth_ready(X, Y, Z), "the same plan is ready once its chunks are resident");
+        w.grow_tree(X, Y, Z);
+        assert_eq!(w.get_block(X, Y, Z), LOG);
+    }
+
+    #[test]
+    fn declared_solid_fuel_and_signal_rows_use_the_builtin_processors() {
+        let mut w = World::new(12345);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        const SKY: i32 = 80;
+
+        let solid = w.declare_matter(
+            "name = declared-stone\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\nconductivity = 60\nheat_capacity = 128\n",
+        ).unwrap();
+        let fuel = w.declare_matter(
+            "name = declared-fuel\nkind = solid\nsolid = true\nopaque = true\nhardness = 60\nflammable = 90\n",
+        ).unwrap();
+        let signal = w.declare_matter(
+            "name = declared-signal\nkind = signal\nsolid = true\nopaque = false\nhardness = 4\n",
+        ).unwrap();
+
+        // A declared solid has the same face/light behavior as the built-in
+        // solid row with the same gameplay flags, and is not a special case.
+        w.set_block(0, SKY, 0, solid);
+        assert_eq!(w.get_block(0, SKY, 0), solid);
+        assert_eq!(w.mat(solid).solid, w.mat(STONE).solid);
+        assert_eq!(w.mat(solid).opaque, w.mat(STONE).opaque);
+        assert_eq!(w.light_transmits(solid), w.light_transmits(STONE));
+        assert_eq!(w.draw_face(solid, AIR), w.draw_face(STONE, AIR));
+        w.process_cell(0, SKY, 0);
+        assert_eq!(w.get_block(0, SKY, 0), solid);
+
+        // A flammable declared solid kindles through the ordinary adjacency
+        // law, just like a built-in fuel, and becomes the ordinary flame row.
+        w.set_block(2, SKY, 0, fuel);
+        w.set_block(2, SKY - 1, 0, FIRE);
+        w.set_temp(2, SKY, 0, 600);
+        w.process_cell(2, SKY, 0);
+        assert_eq!(w.get_block(2, SKY, 0), FIRE);
+        assert!(w.fuel_at(2, SKY, 0) > 0.0);
+
+        // A declared signal uses the same pulse decoder and glow coding as
+        // SIGNAL; the fire neighbour supplies the same full-strength pulse.
+        w.set_block(0, SKY, 2, signal);
+        w.set_block(0, SKY - 1, 2, FIRE);
+        assert_eq!(w.pulse_input(signal, 7), w.pulse_input(SIGNAL, 7));
+        assert_eq!(w.row_glow(signal, 1), w.row_glow(SIGNAL, 1));
+        w.process_information(0, SKY, 2);
+        assert_eq!(w.pending_info, vec![(0, SKY, 2, 15)]);
+    }
+
+    #[test]
+    fn declared_gas_rows_rise_as_their_own_row() {
+        let mut w = World::new(12345);
+        w.ensure_chunk(0, 5, 0);
+        let gas = w.declare_matter("name = declared-gas\nkind = gas\n").unwrap();
+        // Give this fixture known thermal provenance so the gas law gets past
+        // the intentional unknown-SI refusal; the row id and thresholds remain
+        // the declared row's, not STEAM's.
+        w.mats[gas as usize].physical = w.mat(STEAM).physical;
+        w.set_block(0, 80, 0, gas);
+        w.set_temp(0, 80, 0, 400);
+        w.set_data(0, 80, 0, 255);
+        let tick = (0..128u64)
+            .find(|tick| {
+                let salt = w.seed ^ tick.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                hash01(salt ^ 0xcccc, 0, 80, 0) < 0.5
+            })
+            .expect("a deterministic rising branch");
+        w.tick = tick;
+        w.process_steam(0, 80, 0, gas);
+        assert_eq!(w.get_block(0, 81, 0), gas,
+            "a declared gas must not be replaced by the built-in steam row");
+    }
+
+    #[test]
+    fn declared_fire_rows_use_their_own_source_temperature() {
+        let mut w = World::new(12345);
+        w.ensure_chunk(0, 5, 0);
+        let fire = w.declare_matter("name = declared-fire\nkind = fire\n").unwrap();
+        w.mats[fire as usize].physical = w.mat(FIRE).physical;
+        w.mats[fire as usize].source_k = 400;
+        w.set_block(1, 80, 0, fire);
+        w.set_block(1, 79, 0, STONE);
+        w.set_temp(1, 80, 0, 400);
+        w.set_temp(1, 79, 0, 293);
+        w.set_fuel(1, 80, 0, crate::thermo::FIRE_FUEL_J);
+        w.process_fire(1, 80, 0, fire);
+        assert_eq!(w.get_temp(1, 79, 0), 400,
+            "a declared fire must not heat toward the built-in FIRE row's source");
+    }
+
+    #[test]
+    fn block_and_data_writes_keep_emitter_light_bookkeeping_consistent() {
+        let mut w = World::new(12345);
+        w.ensure_chunk(0, 5, 0);
+        const X: i32 = 0;
+        const Y: i32 = 80;
+        const Z: i32 = 0;
+        let idx = crate::world::lidx(0, 0, 0) as u16;
+
+        w.set_block(X, Y, Z, LAMP);
+        w.set_data(X, Y, Z, 1);
+        assert!(w.chunk(0, 5, 0).unwrap().emitters.contains(&idx));
+        w.set_block(X, Y, Z, STONE);
+        assert!(!w.chunk(0, 5, 0).unwrap().emitters.contains(&idx),
+            "replacing a lit information row must remove its emitter");
+        assert_eq!(w.get_data(X, Y, Z), 0);
+
+        w.set_block(X, Y, Z, DISPLAY);
+        w.set_data(X, Y, Z, 1);
+        let s = crate::world::slot_of(0, 5, 0).unwrap();
+        w.relit[s] = false;
+        w.stale[s] = false;
+        w.set_data(X, Y, Z, 2);
+        assert!(w.relit[s], "a lit display becoming brighter must relight its neighbourhood");
+
+        w.set_block(X, Y, Z, LAVA);
+        let emitters = &w.chunk(0, 5, 0).unwrap().emitters;
+        assert_eq!(emitters.iter().filter(|&&i| i == idx).count(), 1,
+            "a block replacement must not duplicate an emitter");
+    }
+
 }

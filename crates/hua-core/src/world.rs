@@ -71,6 +71,12 @@ pub struct Chunk {
     /// state and not part of HUA3 saves, like `temp_residual` and `latent`.
     pub fuel: Vec<f64>,
     pub data: Vec<u8>,
+    /// V5 soil state is deliberately separate from `data`: plant growth,
+    /// dew, liquid pressure and information rows all give `data` its own
+    /// declared meaning. Fertility is a relative 0..255 index; moisture is
+    /// 0..255 growth-water units. Both are meaningful only on DIRT/GRASS.
+    pub soil_fertility: Vec<u8>,
+    pub soil_moisture: Vec<u8>,
     /// One bit per cell: matter set down by hand, which keeps a true edge.
     pub shaped: [u64; CHUNK_VOL / 64],
     /// The cells that give light (fire and lava), so none need searching for.
@@ -88,14 +94,16 @@ impl Chunk {
             latent: vec![0.0; CHUNK_VOL],
             fuel: vec![0.0; CHUNK_VOL],
             data: vec![0; CHUNK_VOL],
+            soil_fertility: vec![0; CHUNK_VOL],
+            soil_moisture: vec![0; CHUNK_VOL],
             shaped: [0; CHUNK_VOL / 64],
             emitters: Vec::new(),
         }
     }
 
     /// Call after writing `blocks` directly.
-    pub fn find_emitters(&mut self) {
-        let lit = |&(i, &id): &(usize, &u16)| crate::blocks::row_glow(id, self.data[i]) > 0;
+    pub fn find_emitters(&mut self, mats: &[Mat]) {
+        let lit = |&(i, &id): &(usize, &u16)| crate::blocks::row_glow(mats, id, self.data[i]) > 0;
         self.emitters = self.blocks.iter().enumerate().filter(lit).map(|(i, _)| i as u16).collect();
     }
 }
@@ -105,6 +113,20 @@ impl Chunk {
 pub struct Pristine {
     pub blocks: Box<[u16; CHUNK_VOL]>,
     pub data: Box<[u8; CHUNK_VOL]>,
+}
+
+/// The deterministic soil laid down with a newly generated or hand-written
+/// soil cell. Fertility and moisture are game-scale indices, not claimed
+/// measurements. Every natural soil cell starts fertile and moist; stone and
+/// every other row have no soil state and therefore cannot support growth.
+pub fn default_soil(seed: u64, x: i32, y: i32, z: i32, id: u16) -> (u8, u8) {
+    if id != DIRT && id != GRASS {
+        return (0, 0);
+    }
+    let roll = hash3(seed ^ 0x5011_5011, x, y, z);
+    let fertility = 128 + (roll & 0x7f) as u8; // 128..=255
+    let moisture = 64 + ((roll >> 8) & 0x7f) as u8; // 64..=191
+    (fertility, moisture)
 }
 
 /// A tree the land grows: where its trunk stands and how tall it is.
@@ -117,6 +139,13 @@ pub struct Tree {
 
 pub struct World {
     pub seed: u64,
+    /// The material table this world obeys: the built-in rows plus any rows
+    /// declared in this world (V1/V2). Every lookup goes through here.
+    pub mats: Vec<Mat>,
+    /// Validated source rows for ids `BLOCK_COUNT..mats.len()`. Kept beside
+    /// the behavior table so V3 can persist and hash the declarations without
+    /// putting owned strings into the `Copy` Mat rows.
+    pub declarations: Vec<crate::declare::Declared>,
     pub tick: u64,
     pub chunks: Vec<Option<Chunk>>,
     pub dirty: Vec<bool>,
@@ -167,10 +196,137 @@ pub fn slot_of(cx: i32, cy: i32, cz: i32) -> Option<usize> {
 }
 
 impl World {
+    /// The material row for `id`. Unknown ids read as AIR; `set_block` refuses
+    /// to store them, so a cell never holds an id outside `self.mats`.
+    /// Validate and append one declaration atomically. A bad source, a
+    /// duplicate name, or a full byte-id table leaves both vectors untouched.
+    pub fn declare_matter(&mut self, source: &str) -> Result<u16, crate::declare::DeclareError> {
+        let declared = crate::declare::declare(source)?;
+        if crate::declare::is_builtin_name(&declared.name)
+            || self.declarations.iter().any(|old| old.name == declared.name)
+        {
+            return Err(crate::declare::DeclareError::DuplicateName(declared.name));
+        }
+        if self.mats.len() >= crate::blocks::MAX_MATERIALS {
+            return Err(crate::declare::DeclareError::TableFull);
+        }
+        let id = self.mats.len() as u16;
+        let row = declared.to_mat();
+        self.mats.push(row);
+        self.declarations.push(declared);
+        Ok(id)
+    }
+
+    #[inline]
+    pub fn mat(&self, id: u16) -> Mat {
+        *crate::blocks::mat(&self.mats, id)
+    }
+
+    #[inline]
+    pub fn row_glow(&self, id: u16, data: u8) -> u8 {
+        crate::blocks::row_glow(&self.mats, id, data)
+    }
+
+    /// Read the explicit V5 soil state. Non-soil and non-resident cells read
+    /// as zero; callers must also check the block when testing fertility.
+    #[inline]
+    pub fn get_soil(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        if y < 0 || y >= WORLD_H {
+            return (0, 0);
+        }
+        let cx = x.div_euclid(CHUNK);
+        let cy = y.div_euclid(CHUNK);
+        let cz = z.div_euclid(CHUNK);
+        let Some(c) = self.chunk(cx, cy, cz) else { return (0, 0) };
+        let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
+        (c.soil_fertility[i], c.soil_moisture[i])
+    }
+
+    /// Change soil state without touching the cell's `data` byte. Returns
+    /// false for non-soil matter or a cell outside the resident world.
+    pub fn set_soil(&mut self, x: i32, y: i32, z: i32, fertility: u8, moisture: u8) -> bool {
+        if y < 0 || y >= WORLD_H || !matches!(self.get_block(x, y, z), DIRT | GRASS) {
+            return false;
+        }
+        let cx = x.div_euclid(CHUNK);
+        let cy = y.div_euclid(CHUNK);
+        let cz = z.div_euclid(CHUNK);
+        let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
+        let Some(c) = self.chunk_mut(cx, cy, cz) else { return false };
+        if c.soil_fertility[i] == fertility && c.soil_moisture[i] == moisture {
+            return true;
+        }
+        c.soil_fertility[i] = fertility;
+        c.soil_moisture[i] = moisture;
+        let s = slot_of(cx, cy, cz).unwrap();
+        self.modified[s] = true;
+        true
+    }
+
+    #[inline]
+    pub fn draw_face(&self, self_id: u16, neighbor_id: u16) -> bool {
+        crate::blocks::draw_face(&self.mats, self_id, neighbor_id)
+    }
+
+    #[inline]
+    pub fn light_transmits(&self, id: u16) -> bool {
+        crate::blocks::light_transmits(&self.mats, id)
+    }
+
+    #[inline]
+    pub fn block_default_temp(&self, id: u16) -> i16 {
+        block_default_temp(&self.mats, id)
+    }
+
+    /// Full deterministic resident-state hash. Declaration source is folded
+    /// semantically (through its canonical source), after the legacy resident
+    /// fields and the V5 soil arrays. The soil fold is intentional: fertility
+    /// and moisture are state, not a rendering detail. Declaration tables add
+    /// a domain-separated fold when present.
+    pub fn state_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let fold = |h: &mut u64, v: u64| {
+            *h = mix64(*h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        };
+        fold(&mut h, self.seed ^ 0x5354_4154_45);
+        fold(&mut h, self.tick);
+        for c in self.chunks.iter().flatten() {
+            for i in 0..CHUNK_VOL {
+                fold(&mut h, c.blocks[i] as u64);
+                fold(&mut h, c.light[i] as u64);
+                fold(&mut h, c.glow[i] as u64);
+                fold(&mut h, (c.temp[i] as u16) as u64);
+                fold(&mut h, c.temp_residual[i].to_bits());
+                fold(&mut h, c.latent[i].to_bits());
+                fold(&mut h, c.fuel[i].to_bits());
+                fold(&mut h, c.data[i] as u64);
+                fold(&mut h, c.soil_fertility[i] as u64);
+                fold(&mut h, c.soil_moisture[i] as u64);
+            }
+            for word in c.shaped {
+                fold(&mut h, word);
+            }
+        }
+        if !self.declarations.is_empty() {
+            fold(&mut h, 0x4445_434c_4152_4554); // "DECLARET"
+            fold(&mut h, self.declarations.len() as u64);
+            for declaration in &self.declarations {
+                let source = declaration.canonical_source();
+                fold(&mut h, source.len() as u64);
+                for &byte in source.as_bytes() {
+                    fold(&mut h, byte as u64);
+                }
+            }
+        }
+        h
+    }
+
     pub fn new(seed: u64) -> Self {
         let n = (WCX * WCZ * WCY) as usize;
         let mut w = World {
             seed,
+            mats: crate::blocks::builtin_mats(),
+            declarations: Vec::new(),
             tick: 0,
             chunks: (0..n).map(|_| None).collect(),
             dirty: vec![false; n],
@@ -251,7 +407,7 @@ impl World {
                 if self.chunks[s].is_some() {
                     return None;
                 }
-                c.find_emitters();
+                c.find_emitters(&self.mats);
                 self.chunks[s] = Some(c);
                 Some(y)
             })
@@ -359,7 +515,7 @@ impl World {
         }
         // An unknown kind is refused outright: the cell is only written once its
         // kind is known to the tables below (and everywhere else it can appear).
-        if (id as usize) >= BLOCK_COUNT {
+        if (id as usize) >= self.mats.len() || (id as usize) >= MAX_MATERIALS {
             return AIR;
         }
         let cx = x.div_euclid(CHUNK);
@@ -373,17 +529,21 @@ impl World {
             None => return AIR,
         };
         let idx = lidx(lx as usize, ly as usize, lz as usize);
-        let old = {
+        let (old, old_glow, new_glow) = {
             let chunk = match self.chunks[s].as_mut() {
                 Some(c) => c,
                 None => return AIR,
             };
             let old = chunk.blocks[idx];
+            // Emitter membership follows the actual light reading, including
+            // information rows whose `data` byte—not `emissive`—is the source.
+            // A block write resets data, so the new row starts quiet.
+            let old_glow = crate::blocks::row_glow(&self.mats, old, chunk.data[idx]);
+            let new_glow = crate::blocks::row_glow(&self.mats, id, 0);
             chunk.blocks[idx] = id;
-            let (lit, lights) = (MATS[old as usize].emissive > 0, MATS[id as usize].emissive > 0);
-            if lit && !lights {
+            if old_glow > 0 && new_glow == 0 {
                 chunk.emitters.retain(|&i| i != idx as u16);
-            } else if lights && !lit {
+            } else if old_glow == 0 && new_glow > 0 && !chunk.emitters.contains(&(idx as u16)) {
                 chunk.emitters.push(idx as u16);
             }
             // Whatever a law moves or remakes takes nature's shape again.
@@ -391,11 +551,14 @@ impl World {
             // What was there does not carry over: neither age, nor the pressure
             // of a flow, nor its temperature.
             chunk.data[idx] = 0;
-            chunk.temp[idx] = block_default_temp(id);
+            let (fertility, moisture) = default_soil(self.seed, x, y, z, id);
+            chunk.soil_fertility[idx] = fertility;
+            chunk.soil_moisture[idx] = moisture;
+            chunk.temp[idx] = block_default_temp(&self.mats, id);
             chunk.temp_residual[idx] = 0.0;
             chunk.latent[idx] = 0.0;
             chunk.fuel[idx] = 0.0;
-            old
+            (old, old_glow, new_glow)
         };
         self.modified[s] = true;
         if self.note_shade(x, y, z) {
@@ -419,7 +582,7 @@ impl World {
                 }
             }
         }
-        if MATS[old as usize].opaque != MATS[id as usize].opaque {
+        if self.mat(old).opaque != self.mat(id).opaque {
             // daylight below, and what spreads sideways from it
             for below in 0..cy {
                 self.mark_dirty(cx, below, cz);
@@ -432,10 +595,10 @@ impl World {
         }
         // Firelight carries further than a mesh reads. Information rows carry
         // only on/off glow and participate through the tracked emitter set.
-        let fire = MATS[old as usize].emissive.max(MATS[id as usize].emissive);
+        let fire = old_glow.max(new_glow);
         let reach = if fire > 0 {
             fire
-        } else if light_transmits(old) != light_transmits(id) {
+        } else if self.light_transmits(old) != self.light_transmits(id) {
             let near = neighbors6(x, y, z).into_iter().chain([(x, y, z)]);
             near.map(|(x, y, z)| self.sky_glow(x, y, z).1).max().unwrap_or(0)
         } else {
@@ -585,10 +748,6 @@ impl World {
         (self.arrival.0 - 11, self.arrival.1 - 10)
     }
 
-    fn moisture(&self, x: i32, z: i32) -> f32 {
-        fbm2(self.seed ^ 0x3333, x as f32 * 0.027, z as f32 * 0.027, 3, 2.0, 0.5)
-    }
-
     /// Low groves where the trees are broadleaf rather than spruce.
     pub fn broadleaf(&self, x: i32, z: i32) -> bool {
         fbm2(self.seed ^ 0x3b3b, x as f32 * 0.04, z as f32 * 0.04, 2, 2.0, 0.5) > 0.60
@@ -695,7 +854,9 @@ impl World {
         best
     }
 
-    /// The tree rooted at this column, if any: one candidate per 4×4 cell.
+    /// The composed tree rooted at this column, if any. V6 worldgen retains
+    /// only the seven arrival trees (D15); all other adult voxels must come
+    /// from a seed growing through the simulation, not from generation.
     pub fn tree_at(&self, x: i32, z: i32) -> Option<Tree> {
         // The first entry of VIEW below is the one `great_tree` names.
         let (ax, az) = self.arrival;
@@ -710,38 +871,40 @@ impl World {
                 return (h > SEA + 1 && h < 76).then_some(Tree { ground: h, height, broad: false });
             }
         }
-        let (cx, cz) = (x.div_euclid(4), z.div_euclid(4));
-        let roll = hash3(self.seed ^ 0x9999, cx, 0, cz);
-        if x != cx * 4 + (roll % 3) as i32 || z != cz * 4 + (roll >> 8) as i32 % 3 {
-            return None;
-        }
-        // A clearing at the arrival, open towards the valley.
-        let (dx, dz) = (x - ax, z - az);
-        let wedge = if dx < 0 { 5 - dz / 2 } else { 9 - dz };
-        if dx * dx + dz * dz < 110 || (dz < 0 && dz > -52 && dx.abs() < wedge) {
-            return None;
-        }
-        let density = smooth(0.34, 0.50, self.moisture(x, z)) * 0.92 + 0.06;
-        if ((roll >> 16) & 0xffff) as f32 / 65535.0 > density {
-            return None;
-        }
-        let h = self.height_at(x, z);
-        if h <= SEA + 1 {
-            return None;
-        }
-        let steep = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-            .iter()
-            .any(|&(dx, dz)| h - self.height_at(x + dx, z + dz) >= 4);
-        if steep {
-            return None;
-        }
-        let broad = self.broadleaf(x, z);
-        let vary = (roll >> 40) as i32 & 0xff;
-        let height = if broad { 4 + vary % 3 } else { 6 + vary % 6 };
-        Some(Tree { ground: h, height, broad })
+        None
     }
 
-    /// Stamp every tree whose crown can reach this chunk, each exactly once.
+    /// Species and size for a tree grown from a seed at `(x, y, z)`. The root
+    /// is one cell above its soil, so the shape routines can use the same
+    /// ground-relative coordinates as composed worldgen trees. This is a
+    /// deterministic game calibration, not a claim about a real species.
+    pub(crate) fn seed_tree(&self, x: i32, y: i32, z: i32) -> Tree {
+        let roll = hash3(self.seed ^ 0x6e6e_6e6e, x, y, z);
+        let broad = roll & 1 == 0;
+        let vary = ((roll >> 8) & 0xff) as i32;
+        let height = if broad { 4 + vary % 3 } else { 6 + vary % 6 };
+        Tree { ground: y - 1, height, broad }
+    }
+
+    /// Material cells for a grown tree, in deterministic trunk-then-crown
+    /// order. Worldgen uses the callback forms below without allocating; the
+    /// simulation collects this small plan to preflight and commit it atomically.
+    pub(crate) fn tree_shape(&self, x: i32, y: i32, z: i32, t: Tree) -> Vec<(i32, i32, i32, u16)> {
+        let mut cells = Vec::new();
+        if t.broad {
+            Self::broadleaf_cells(self.seed, x, t.ground, z, t.height, |cx, cy, cz, id| {
+                cells.push((cx, cy, cz, id));
+            });
+        } else {
+            Self::spruce_cells(self.seed, x, t.ground, z, t.height, |cx, cy, cz, id| {
+                cells.push((cx, cy, cz, id));
+            });
+        }
+        debug_assert!(cells.iter().any(|&(cx, cy, cz, id)| (cx, cy, cz) == (x, y, z) && id == LOG));
+        cells
+    }
+
+    /// Stamp every composed tree whose crown can reach this chunk, each once.
     fn grow_trees(&self, chunk: &mut Chunk, cx: i32, cy: i32, cz: i32, roots: &[(i32, i32, Tree)]) {
         let base = (cx * CHUNK, cy * CHUNK, cz * CHUNK);
         for &(x, z, t) in roots {
@@ -749,24 +912,36 @@ impl World {
                 continue;
             }
             if t.broad {
-                self.stamp_broadleaf(chunk, base, x, t.ground, z, t.height);
+                Self::broadleaf_cells(self.seed, x, t.ground, z, t.height, |x, y, z, id| {
+                    put(chunk, base, x, y, z, id);
+                });
             } else {
-                self.stamp_spruce(chunk, base, x, t.ground, z, t.height);
+                Self::spruce_cells(self.seed, x, t.ground, z, t.height, |x, y, z, id| {
+                    put(chunk, base, x, y, z, id);
+                });
             }
         }
     }
 
     /// Tiers of boughs that narrow to a spire, around a trunk that stops well
-    /// inside the crown so it never pokes out of the top.
-    fn stamp_spruce(&self, chunk: &mut Chunk, base: (i32, i32, i32), x: i32, g: i32, z: i32, th: i32) {
+    /// inside the crown so it never pokes out of the top. The callback lets
+    /// worldgen write one chunk and the V6 law preflight the same complete shape.
+    pub(crate) fn spruce_cells(
+        seed: u64,
+        x: i32,
+        g: i32,
+        z: i32,
+        th: i32,
+        mut emit: impl FnMut(i32, i32, i32, u16),
+    ) {
         for i in 1..=th - 4 {
-            put(chunk, base, x, g + i, z, LOG);
+            emit(x, g + i, z, LOG);
         }
         if th >= 15 {
             // a flared foot for the great one
             for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
                 for i in -1..=1 {
-                    put(chunk, base, x + dx, g + i, z + dz, LOG);
+                    emit(x + dx, g + i, z + dz, LOG);
                 }
             }
         }
@@ -793,23 +968,30 @@ impl World {
             for dz in -ri..=ri {
                 for dx in -ri..=ri {
                     let spread = if th >= 15 { 2.0 } else { 0.8 };
-                    let ragged = (hash01(self.seed ^ 0x99b0, x + dx, g + i, z + dz) - 0.5) * spread;
-                    let gap = t < 0.8 && hash01(self.seed ^ 0x99b1, x + dx, g + i, z + dz) < open;
+                    let ragged = (hash01(seed ^ 0x99b0, x + dx, g + i, z + dz) - 0.5) * spread;
+                    let gap = t < 0.8 && hash01(seed ^ 0x99b1, x + dx, g + i, z + dz) < open;
                     if (dx, dz) != (0, 0) && !gap && ((dx * dx + dz * dz) as f32).sqrt() <= r + ragged {
-                        put(chunk, base, x + dx, g + i, z + dz, LEAVES);
+                        emit(x + dx, g + i, z + dz, LEAVES);
                     }
                 }
             }
         }
         for i in (th - 3).max(1)..=th + 2 {
-            put(chunk, base, x, g + i, z, LEAVES);
+            emit(x, g + i, z, LEAVES);
         }
     }
 
-    /// A short trunk inside a round, ragged crown.
-    fn stamp_broadleaf(&self, chunk: &mut Chunk, base: (i32, i32, i32), x: i32, g: i32, z: i32, th: i32) {
+    /// A short trunk inside a round, ragged crown, shared by worldgen and V6.
+    pub(crate) fn broadleaf_cells(
+        seed: u64,
+        x: i32,
+        g: i32,
+        z: i32,
+        th: i32,
+        mut emit: impl FnMut(i32, i32, i32, u16),
+    ) {
         for i in 1..=th {
-            put(chunk, base, x, g + i, z, LOG);
+            emit(x, g + i, z, LOG);
         }
         for dy in -1i32..=2 {
             for dz in -3i32..=3 {
@@ -817,8 +999,8 @@ impl World {
                     let v = dy as f32 - 0.5;
                     let d = (dx * dx + dz * dz) as f32 / 7.3 + v * v / 2.6;
                     let y = g + th + dy;
-                    if d <= 1.0 && hash01(self.seed ^ 0x99c0, x + dx, y, z + dz) < 0.82 {
-                        put(chunk, base, x + dx, y, z + dz, LEAVES);
+                    if d <= 1.0 && hash01(seed ^ 0x99c0, x + dx, y, z + dz) < 0.82 {
+                        emit(x + dx, y, z + dz, LEAVES);
                     }
                 }
             }
@@ -881,7 +1063,12 @@ impl World {
                             let x = base_x + lx as i32;
                             let y = base_y + ly as i32;
                             let z = base_z + lz as i32;
-                            c.blocks[lidx(lx, ly, lz)] = self.column_block(x, y, z, h, low);
+                            let i = lidx(lx, ly, lz);
+                            let id = self.column_block(x, y, z, h, low);
+                            c.blocks[i] = id;
+                            let (fertility, moisture) = default_soil(self.seed, x, y, z, id);
+                            c.soil_fertility[i] = fertility;
+                            c.soil_moisture[i] = moisture;
                         }
                     }
                 }
@@ -894,7 +1081,7 @@ impl World {
                             let i = lidx(lx as usize, ly as usize, lz as usize);
                             if c.blocks[i] == AIR && y < 12 && hash01(self.seed ^ 0xaaaa, x, y, z) < 0.02 {
                                 c.blocks[i] = LAVA;
-                                c.temp[i] = block_default_temp(LAVA);
+                                c.temp[i] = block_default_temp(&self.mats, LAVA);
                             }
                         }
                     }
@@ -976,7 +1163,7 @@ impl World {
             let (gx, gz) = ((x + 16 - APRON) / 16, (z + 16 - APRON) / 16);
             let (lx, lz) = ((x + 16 - APRON) % 16, (z + 16 - APRON) % 16);
             match columns[gz * 3 + gx][(y / CHUNK) as usize] {
-                Some(c) => MATS[c.blocks[lidx(lx, (y % CHUNK) as usize, lz)] as usize].opaque,
+                Some(c) => self.mat(c.blocks[lidx(lx, (y % CHUNK) as usize, lz)]).opaque,
                 None => true,
             }
         };
@@ -1074,7 +1261,7 @@ impl World {
             let n = n as i32;
             let corner = [n % 3 - 1, n / 9 - 1, n / 3 % 3 - 1].map(|d| R + d * CHUNK);
             for &i in &c.emitters {
-                let e = crate::blocks::row_glow(c.blocks[i as usize], c.data[i as usize]);
+                let e = self.row_glow(c.blocks[i as usize], c.data[i as usize]);
                 let i = i as i32;
                 let p = [corner[0] + i % 16, corner[1] + i / 256, corner[2] + i / 16 % 16];
                 if away(p) < e as i32 {
@@ -1096,7 +1283,7 @@ impl World {
         let transmits = |p: [i32; 3]| {
             let [x, y, z] = p.map(|v| (v - R + CHUNK) as usize);
             match near[(y / 16) * 9 + (z / 16) * 3 + x / 16] {
-                Some(c) => light_transmits(c.blocks[lidx(x % 16, y % 16, z % 16)]),
+                Some(c) => self.light_transmits(c.blocks[lidx(x % 16, y % 16, z % 16)]),
                 None => cy * CHUNK + (p[1] - R) >= 0,
             }
         };
@@ -1176,14 +1363,86 @@ fn put(chunk: &mut Chunk, base: (i32, i32, i32), x: i32, y: i32, z: i32, id: u16
 }
 
 #[inline]
-pub fn block_default_temp(id: u16) -> i16 {
+pub fn block_default_temp(mats: &[Mat], id: u16) -> i16 {
     // The row's spawn temperature (D19): sources spawn at their source
     // temperature; steam spawns at 400 K, above its condense point, so it
     // lives a while before it cools and falls back. 0 means ambient.
-    let spawn = MATS[id as usize].spawn_k;
+    let spawn = crate::blocks::mat(mats, id).spawn_k;
     if spawn > 0 {
         spawn
     } else {
         AMBIENT_K
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::{BUILTIN_MATS, KIND_SOLID, STONE};
+
+    /// V1 gate (PLAN-VISION-20.md): the material table is world-owned state,
+    /// not a process-global static, while built-in rows stay identical.
+    #[test]
+    fn worlds_own_their_material_tables_and_refuse_unknown_ids() {
+        let mut a = World::new(12345);
+        let mut b = World::new(12345);
+        let (x, z) = a.arrival;
+        let y = WORLD_H - 4;
+
+        assert_eq!(a.mats.len(), BUILTIN_MATS.len());
+        assert_eq!(b.mats.len(), BUILTIN_MATS.len());
+        assert_eq!(a.mats[STONE as usize].hardness, b.mats[STONE as usize].hardness);
+
+        let mut extra = b.mats[STONE as usize];
+        extra.hardness = 123;
+        b.mats.push(extra);
+        let new_id = BUILTIN_MATS.len() as u16;
+        assert_eq!(a.mats.len(), BUILTIN_MATS.len());
+        assert_eq!(b.mats.len(), BUILTIN_MATS.len() + 1);
+        assert_eq!(BUILTIN_MATS.len(), crate::blocks::BLOCK_COUNT);
+        assert_eq!(b.mat(new_id).hardness, 123);
+        assert_eq!(b.mat(new_id).kind, KIND_SOLID);
+
+        // Built-in rows are untouched; each world accepts only its own table.
+        assert_eq!(a.set_block(x, y, z, new_id), AIR);
+        assert_eq!(a.get_block(x, y, z), AIR);
+        assert_eq!(b.set_block(x, y, z, new_id), AIR);
+        assert_eq!(b.get_block(x, y, z), new_id);
+        assert_eq!(a.get_block(x, y, z), AIR);
+    }
+    #[test]
+    fn declaration_registration_is_atomic_and_bounded() {
+        let mut w = World::new(12345);
+        let source = "name = registered-solid\nkind = solid\nsolid = true\nopaque = true\n";
+        let id = w.declare_matter(source).unwrap();
+        assert_eq!(id as usize, BUILTIN_MATS.len());
+        assert_eq!(w.declarations.len(), 1);
+        assert_eq!(w.declarations[0].name, "registered-solid");
+
+        let before = (w.mats.len(), w.declarations.len());
+        assert!(matches!(
+            w.declare_matter(source),
+            Err(crate::declare::DeclareError::DuplicateName(_))
+        ));
+        assert!(w.declare_matter("name = bad\nkind = plasma\n").is_err());
+        assert!(w.declare_matter("name = bad\nkind = solid\nhardness = 256\n").is_err());
+        assert!(matches!(
+            w.declare_matter("name = stone\nkind = solid\n"),
+            Err(crate::declare::DeclareError::DuplicateName(_))
+        ));
+        assert_eq!((w.mats.len(), w.declarations.len()), before);
+
+        while w.mats.len() < crate::blocks::MAX_MATERIALS {
+            let n = w.mats.len();
+            w.declare_matter(&format!("name = row-{n}\nkind = solid\n")).unwrap();
+        }
+        let before = (w.mats.len(), w.declarations.len());
+        assert_eq!(w.mats.len(), crate::blocks::MAX_MATERIALS);
+        assert!(matches!(
+            w.declare_matter("name = overflow\nkind = solid\n"),
+            Err(crate::declare::DeclareError::TableFull)
+        ));
+        assert_eq!((w.mats.len(), w.declarations.len()), before);
+    }
+
 }

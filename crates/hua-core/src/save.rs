@@ -1,25 +1,39 @@
-// Save = seed + tick + player + the deltas of modified chunks. The world is
-// regenerated from the seed; only what the player changed is stored.
-//
-// Two record shapes share one header. The dense record (12-byte coords, then
-// all 4096 cells) is what HUA3 wrote and is read here unchanged. The sparse
-// record stores only the cells that differ from the land the seed generates —
-// a hand-built tunnel is a handful of cells, not a full chunk — with a dense
-// fallback when a quarter of the chunk moved. Sparse records carry a magic
-// in place of cx, so the two shapes can never be mistaken for one another.
+//! Save = seed + tick + player + declarations + the deltas of modified chunks.
+//! The world is regenerated from the seed; only what the player changed is stored.
+//!
+//! HUA3 is the legacy format: a 40-byte header followed by dense or sparse chunk
+//! records. HUA4 is used when a world has declared material rows. It keeps the
+//! HUA3 header fields and chunk count, then adds a declaration count, a
+//! length-delimited canonical declaration section, and an integrity digest.
+//! HUA5 is used only when explicit V5 soil state differs from deterministic
+//! generation; it retains the HUA4 declaration layout and adds sparse soil
+//! records. Ordinary built-in-only and declared saves therefore remain
+//! byte-for-byte HUA3/HUA4. All readers are supported, and every record is
+//! validated before the destination world changes.
 
-use crate::blocks::BLOCK_COUNT;
-use crate::world::{lidx, Chunk, Pristine, Tree, World, CHUNK, CHUNK_VOL, WCX, WCZ, WORLD_H};
+use crate::blocks::{BLOCK_COUNT, Mat, MAX_MATERIALS, DIRT, GRASS};
+use crate::declare::{declare, Declared};
+use crate::world::{default_soil, lidx, Chunk, Pristine, Tree, World, CHUNK, CHUNK_VOL, WCX, WCZ, WORLD_H};
 use std::collections::BTreeMap;
 
 // HUA3: the landforms changed, so deltas saved against older worldgen are void.
 const MAGIC: &[u8; 4] = b"HUA3";
+/// HUA4 adds declarations; its common fields retain the HUA3 offsets.
+const DECLARED_MAGIC: &[u8; 4] = b"HUA4";
+/// HUA5 adds explicit sparse soil state only when it differs from generation.
+/// Its common header and declaration section retain the HUA4 layout.
+const SOIL_MAGIC: &[u8; 4] = b"HUA5";
 const HEADER: usize = 40;
+/// HUA4 header: common fields through byte 35, chunk count at 36, declaration
+/// count at 40, section length (u64) at 44, section digest (u64) at 52.
+const DECLARED_HEADER: usize = 60;
 /// A dense record: coordinates, then every cell.
 const RECORD: usize = 12 + CHUNK_VOL * 2;
 /// Sparse records begin with this in place of cx. cx is an i32, so the word is
 /// far outside the world and reads as a tag, never as a coordinate.
 const SPARSE: i32 = 0x5341_5250; // "SARP"
+/// A HUA5-only record: index, fertility and moisture for changed soil cells.
+const SOIL_SPARSE: i32 = 0x534f_4952; // "SOIR"
 /// Above this many changed cells a chunk writes dense; below it, sparse.
 const SPARSE_MAX: usize = 1024;
 
@@ -29,10 +43,147 @@ const AGE: u16 = 0x1f00;
 const AWAKE: u16 = 0x2000;
 const HAND: u16 = 0x8000;
 
+type CellRecord = (i32, i32, i32, Vec<(u16, u16)>);
+type SoilRecord = (i32, i32, i32, Vec<(u16, u8, u8)>);
+
+#[inline]
+fn i32_at(bytes: &[u8], at: usize) -> Option<i32> {
+    let b = bytes.get(at..at.checked_add(4)?)?;
+    Some(i32::from_le_bytes(b.try_into().ok()?))
+}
+
+#[inline]
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    let b = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(b.try_into().ok()?))
+}
+
+#[inline]
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    let b = bytes.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes(b.try_into().ok()?))
+}
+
+/// A small deterministic integrity digest for the declaration section. This is
+/// a corruption check, not authentication: a hostile writer can recompute it.
+/// The state hash remains the replay/tamper evidence for a sealed session.
+fn declaration_digest(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Encode declarations in id order. Each record is a u64 source length followed
+/// by canonical UTF-8 source. Canonical source makes save/load/hash independent
+/// of the original whitespace, comments, key order, or omitted defaults.
+fn encode_declarations(declarations: &[Declared]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for declaration in declarations {
+        let source = declaration.canonical_source();
+        out.extend_from_slice(&(source.len() as u64).to_le_bytes());
+        out.extend_from_slice(source.as_bytes());
+    }
+    out
+}
+
+/// Parse and validate a declaration section without touching a world. The
+/// section digest has already been checked by the caller. Requiring canonical
+/// source also makes a semantically valid but differently formatted edit fail
+/// closed instead of silently changing the declaration's persisted meaning.
+fn parse_declarations(
+    bytes: &[u8],
+    start: usize,
+    section_len: usize,
+    count: usize,
+) -> Option<(Vec<Declared>, Vec<Mat>)> {
+    if count > MAX_MATERIALS - BLOCK_COUNT {
+        return None;
+    }
+    let end = start.checked_add(section_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let section = &bytes[start..end];
+    let mut pos = 0usize;
+    let mut declarations: Vec<Declared> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = u64_at(section, pos)?;
+        pos = pos.checked_add(8)?;
+        let len = usize::try_from(len).ok()?;
+        let source_end = pos.checked_add(len)?;
+        let source_bytes = section.get(pos..source_end)?;
+        pos = source_end;
+        let source = std::str::from_utf8(source_bytes).ok()?;
+        let declaration = declare(source).ok()?;
+        if source != declaration.canonical_source().as_str() {
+            return None;
+        }
+        if crate::declare::is_builtin_name(&declaration.name)
+            || declarations.iter().any(|old| old.name == declaration.name)
+        {
+            return None;
+        }
+        declarations.push(declaration);
+    }
+    if pos != section.len() {
+        return None;
+    }
+    let mut mats = crate::blocks::builtin_mats();
+    for declaration in &declarations {
+        mats.push(declaration.to_mat());
+    }
+    if mats.len() != BLOCK_COUNT + count {
+        return None;
+    }
+    Some((declarations, mats))
+}
+
+#[inline]
+fn known_cell(cell: u16, mats_len: usize) -> bool {
+    let id = (cell & 0xff) as usize;
+    id < mats_len && id < MAX_MATERIALS
+}
+
 impl World {
     pub fn save(&mut self) -> Vec<u8> {
+        // A row without its declaration cannot be reconstructed on load. Do
+        // not emit a save that silently loses that row; normal worlds always
+        // satisfy this invariant through `declare_matter`.
+        if self.mats.len() != BLOCK_COUNT + self.declarations.len() {
+            return Vec::new();
+        }
+        let has_declarations = !self.declarations.is_empty();
+        let mut modified: Vec<(i32, i32, i32)> = Vec::new();
+        for (s, m) in self.modified.iter().enumerate() {
+            if *m && self.chunks[s].is_some() {
+                modified.push(self.slot_coords(s));
+            }
+        }
+        // Legacy formats remain byte-for-byte sufficient while soil agrees
+        // with the seed. A changed moisture/fertility value needs HUA5; never
+        // hide that state in the plant/information `data` byte.
+        let soil_aware = modified.iter().any(|&(cx, cy, cz)| {
+            let Some(s) = slot_index(cx, cy, cz) else { return false };
+            let Some(c) = self.chunks[s].as_ref() else { return false };
+            (0..CHUNK_VOL).any(|i| {
+                let x = cx * CHUNK + (i % CHUNK as usize) as i32;
+                let y = cy * CHUNK + (i / (CHUNK as usize * CHUNK as usize)) as i32;
+                let z = cz * CHUNK + (i / CHUNK as usize % CHUNK as usize) as i32;
+                let (fertility, moisture) = default_soil(self.seed, x, y, z, c.blocks[i]);
+                c.soil_fertility[i] != fertility || c.soil_moisture[i] != moisture
+            })
+        });
         let mut out = Vec::with_capacity(64 + 8192 * 16);
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(if soil_aware {
+            SOIL_MAGIC
+        } else if has_declarations {
+            DECLARED_MAGIC
+        } else {
+            MAGIC
+        });
         out.extend_from_slice(&(self.seed as u32).to_le_bytes());
         out.extend_from_slice(&self.tick.to_le_bytes());
         out.extend_from_slice(&self.px.to_le_bytes());
@@ -40,13 +191,6 @@ impl World {
         out.extend_from_slice(&self.spawn.0.to_le_bytes());
         out.extend_from_slice(&self.spawn.1.to_le_bytes());
         out.extend_from_slice(&self.spawn.2.to_le_bytes());
-
-        let mut modified: Vec<(i32, i32, i32)> = Vec::new();
-        for (s, m) in self.modified.iter().enumerate() {
-            if *m && self.chunks[s].is_some() {
-                modified.push(self.slot_coords(s));
-            }
-        }
         // What is falling, flowing or burning must still be doing so on return.
         let mut awake: BTreeMap<usize, [u64; CHUNK_VOL / 64]> = BTreeMap::new();
         for &(x, y, z) in self.queued.iter().chain(self.hot.iter()) {
@@ -56,12 +200,19 @@ impl World {
             }
         }
 
-        // Records are counted as written: a chunk that diffs empty against
-        // the land is not written at all.
+        // The chunk count keeps its HUA3 offset in both formats.
         let records_at = out.len();
+        out.extend_from_slice(&[0u8; 4]);
+        if soil_aware || has_declarations {
+            let section = encode_declarations(&self.declarations);
+            out.extend_from_slice(&(self.declarations.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(section.len() as u64).to_le_bytes());
+            out.extend_from_slice(&declaration_digest(&section).to_le_bytes());
+            out.extend_from_slice(&section);
+        }
+
         let mut gen_ctx: ((i32, i32), [[i32; 18]; 18], Vec<(i32, i32, Tree)>) =
             ((i32::MIN, i32::MIN), [[0; 18]; 18], Vec::new());
-        out.extend_from_slice(&[0u8; 4]);
         let mut written = 0u32;
         for (cx, cy, cz) in modified {
             let woke = slot_index(cx, cy, cz).and_then(|s| awake.get(&s));
@@ -95,35 +246,59 @@ impl World {
             let c = self.chunk(cx, cy, cz).unwrap();
             let pristine = self.pristine[s].as_ref().unwrap();
             let mut diffs: Vec<(u16, u16)> = Vec::new();
+            let mut soil_diffs: Vec<(u16, u8, u8)> = Vec::new();
             for i in 0..CHUNK_VOL {
                 let cell = cell_at(i, c);
                 let pure = pristine.blocks[i] | ((pristine.data[i] as u16) << 8 & AGE);
                 if cell != pure {
                     diffs.push((i as u16, cell));
                 }
+                let x = cx * CHUNK + (i % CHUNK as usize) as i32;
+                let y = cy * CHUNK + (i / (CHUNK as usize * CHUNK as usize)) as i32;
+                let z = cz * CHUNK + (i / CHUNK as usize % CHUNK as usize) as i32;
+                let (default_fertility, default_moisture) = default_soil(self.seed, x, y, z, c.blocks[i]);
+                if c.soil_fertility[i] != default_fertility || c.soil_moisture[i] != default_moisture {
+                    soil_diffs.push((i as u16, c.soil_fertility[i], c.soil_moisture[i]));
+                }
             }
-            if diffs.is_empty() {
+            if diffs.is_empty() && soil_diffs.is_empty() {
                 // Changed and changed back: the land itself is the save.
                 continue;
             }
-            if diffs.len() <= SPARSE_MAX {
+            if !soil_diffs.is_empty() && !soil_aware {
+                return Vec::new(); // never silently discard non-default soil
+            }
+            if !diffs.is_empty() {
                 written += 1;
-                out.extend_from_slice(&SPARSE.to_le_bytes());
-                out.extend_from_slice(&cx.to_le_bytes());
-                out.extend_from_slice(&cy.to_le_bytes());
-                out.extend_from_slice(&cz.to_le_bytes());
-                out.extend_from_slice(&(diffs.len() as u16).to_le_bytes());
-                for (i, cell) in diffs {
-                    out.extend_from_slice(&i.to_le_bytes());
-                    out.extend_from_slice(&cell.to_le_bytes());
+                if diffs.len() <= SPARSE_MAX {
+                    out.extend_from_slice(&SPARSE.to_le_bytes());
+                    out.extend_from_slice(&cx.to_le_bytes());
+                    out.extend_from_slice(&cy.to_le_bytes());
+                    out.extend_from_slice(&cz.to_le_bytes());
+                    out.extend_from_slice(&(diffs.len() as u16).to_le_bytes());
+                    for (i, cell) in diffs {
+                        out.extend_from_slice(&i.to_le_bytes());
+                        out.extend_from_slice(&cell.to_le_bytes());
+                    }
+                } else {
+                    out.extend_from_slice(&cx.to_le_bytes());
+                    out.extend_from_slice(&cy.to_le_bytes());
+                    out.extend_from_slice(&cz.to_le_bytes());
+                    for i in 0..CHUNK_VOL {
+                        out.extend_from_slice(&cell_at(i, c).to_le_bytes());
+                    }
                 }
-            } else {
+            }
+            if !soil_diffs.is_empty() {
                 written += 1;
+                out.extend_from_slice(&SOIL_SPARSE.to_le_bytes());
                 out.extend_from_slice(&cx.to_le_bytes());
                 out.extend_from_slice(&cy.to_le_bytes());
                 out.extend_from_slice(&cz.to_le_bytes());
-                for i in 0..CHUNK_VOL {
-                    out.extend_from_slice(&cell_at(i, c).to_le_bytes());
+                out.extend_from_slice(&(soil_diffs.len() as u16).to_le_bytes());
+                for (i, fertility, moisture) in soil_diffs {
+                    out.extend_from_slice(&i.to_le_bytes());
+                    out.extend_from_slice(&[fertility, moisture]);
                 }
             }
         }
@@ -146,76 +321,188 @@ impl World {
     }
 
     /// Load a save. Returns true on success; a save that does not read whole
-    /// leaves the world as it was.
+    /// leaves the world as it was. HUA3 loads with the built-in table and
+    /// regenerated default soil; HUA4 reconstructs its declarations; HUA5 also
+    /// restores explicit soil records. Every cell id is validated against the
+    /// reconstructed table before any destination state is changed.
     pub fn load(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < HEADER || &bytes[0..4] != MAGIC {
+        if bytes.len() < HEADER {
             return false;
         }
-        let word = |b: &[u8], at: usize| i32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let count = word(bytes, 36) as u32 as usize;
-        // Parse and validate every record before touching the world. A torn
-        // or alien save leaves the world as it was.
-        let mut pos = HEADER;
-        let mut records: Vec<(i32, i32, i32, Vec<(u16, u16)>)> = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            if pos + 4 > bytes.len() {
+        let is_hua3 = &bytes[..4] == MAGIC;
+        let is_hua4 = &bytes[..4] == DECLARED_MAGIC;
+        let is_hua5 = &bytes[..4] == SOIL_MAGIC;
+        if !is_hua3 && !is_hua4 && !is_hua5
+            || ((is_hua4 || is_hua5) && bytes.len() < DECLARED_HEADER)
+        {
+            return false;
+        }
+
+        let record_count = match u32_at(bytes, 36) {
+            Some(count) => count as usize,
+            None => return false,
+        };
+        // Parse declarations and all chunk records into local state first.
+        // Nothing below this point mutates `self` until every check passes.
+        let (declarations, mats, mut pos) = if is_hua4 || is_hua5 {
+            let declaration_count = match u32_at(bytes, 40) {
+                Some(count) => count as usize,
+                None => return false,
+            };
+            let section_len = match u64_at(bytes, 44).and_then(|n| usize::try_from(n).ok()) {
+                Some(len) => len,
+                None => return false,
+            };
+            let expected_digest = match u64_at(bytes, 52) {
+                Some(digest) => digest,
+                None => return false,
+            };
+            let section_end = match DECLARED_HEADER.checked_add(section_len) {
+                Some(end) if end <= bytes.len() => end,
+                _ => return false,
+            };
+            let section = &bytes[DECLARED_HEADER..section_end];
+            if declaration_digest(section) != expected_digest {
                 return false;
             }
-            if word(bytes, pos) == SPARSE {
-                if pos + 18 > bytes.len() {
+            let (declarations, mats) = match parse_declarations(bytes, DECLARED_HEADER, section_len, declaration_count) {
+                Some(parsed) => parsed,
+                None => return false,
+            };
+            (declarations, mats, section_end)
+        } else {
+            (Vec::new(), crate::blocks::builtin_mats(), HEADER)
+        };
+
+        let mut records: Vec<CellRecord> = Vec::with_capacity(record_count.min(4096));
+        let mut soil_records: Vec<SoilRecord> = Vec::new();
+        for _ in 0..record_count {
+            let tag = match i32_at(bytes, pos) {
+                Some(tag) => tag,
+                None => return false,
+            };
+            if tag == SOIL_SPARSE {
+                if !is_hua5 {
                     return false;
                 }
-                let (cx, cy, cz) = (word(bytes, pos + 4), word(bytes, pos + 8), word(bytes, pos + 12));
-                let n = u16::from_le_bytes(bytes[pos + 16..pos + 18].try_into().unwrap()) as usize;
-                if n == 0 || n > CHUNK_VOL || pos + 18 + n * 4 > bytes.len() {
+                let Some(header_end) = pos.checked_add(18) else { return false };
+                if header_end > bytes.len() {
                     return false;
                 }
+                let (cx, cy, cz) = match (i32_at(bytes, pos + 4), i32_at(bytes, pos + 8), i32_at(bytes, pos + 12)) {
+                    (Some(cx), Some(cy), Some(cz)) => (cx, cy, cz),
+                    _ => return false,
+                };
+                let n = u16::from_le_bytes([bytes[pos + 16], bytes[pos + 17]]) as usize;
+                if n == 0 || n > CHUNK_VOL {
+                    return false;
+                }
+                let record_end = match header_end.checked_add(n.checked_mul(4).unwrap_or(usize::MAX)) {
+                    Some(end) if end <= bytes.len() => end,
+                    _ => return false,
+                };
+                let mut soil = Vec::with_capacity(n);
+                for k in 0..n {
+                    let at = header_end + k * 4;
+                    let i = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                    if i as usize >= CHUNK_VOL {
+                        return false;
+                    }
+                    soil.push((i, bytes[at + 2], bytes[at + 3]));
+                }
+                pos = record_end;
+                soil_records.push((cx, cy, cz, soil));
+            } else if tag == SPARSE {
+                let Some(header_end) = pos.checked_add(18) else { return false };
+                if header_end > bytes.len() {
+                    return false;
+                }
+                let (cx, cy, cz) = match (i32_at(bytes, pos + 4), i32_at(bytes, pos + 8), i32_at(bytes, pos + 12)) {
+                    (Some(cx), Some(cy), Some(cz)) => (cx, cy, cz),
+                    _ => return false,
+                };
+                let n = u16::from_le_bytes([bytes[pos + 16], bytes[pos + 17]]) as usize;
+                if n == 0 || n > CHUNK_VOL {
+                    return false;
+                }
+                let record_end = match header_end.checked_add(n.checked_mul(4).unwrap_or(usize::MAX)) {
+                    Some(end) if end <= bytes.len() => end,
+                    _ => return false,
+                };
                 let mut cells = Vec::with_capacity(n);
                 for k in 0..n {
-                    let at = pos + 18 + k * 4;
-                    let i = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
-                    let cell = u16::from_le_bytes(bytes[at + 2..at + 4].try_into().unwrap());
-                    if i as usize >= CHUNK_VOL || (cell & 0xff) as usize >= BLOCK_COUNT {
+                    let at = header_end + k * 4;
+                    let i = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                    let cell = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
+                    if i as usize >= CHUNK_VOL || !known_cell(cell, mats.len()) {
                         return false;
                     }
                     cells.push((i, cell));
                 }
-                pos += 18 + n * 4;
+                pos = record_end;
                 records.push((cx, cy, cz, cells));
             } else {
-                if pos + RECORD > bytes.len() {
-                    return false;
-                }
-                let (cx, cy, cz) = (word(bytes, pos), word(bytes, pos + 4), word(bytes, pos + 8));
+                let record_end = match pos.checked_add(RECORD) {
+                    Some(end) if end <= bytes.len() => end,
+                    _ => return false,
+                };
+                let (cx, cy, cz) = match (i32_at(bytes, pos), i32_at(bytes, pos + 4), i32_at(bytes, pos + 8)) {
+                    (Some(cx), Some(cy), Some(cz)) => (cx, cy, cz),
+                    _ => return false,
+                };
                 let cells: Vec<(u16, u16)> = (12..RECORD)
                     .step_by(2)
                     .map(|at| {
-                        let cell = u16::from_le_bytes(bytes[pos + at..pos + at + 2].try_into().unwrap());
+                        let cell = u16::from_le_bytes([bytes[pos + at], bytes[pos + at + 1]]);
                         (((at - 12) / 2) as u16, cell)
                     })
                     .collect();
-                if cells.iter().any(|&(_, cell)| (cell & 0xff) as usize >= BLOCK_COUNT) {
+                if cells.iter().any(|&(_, cell)| !known_cell(cell, mats.len())) {
                     return false;
                 }
-                pos += RECORD;
+                pos = record_end;
                 records.push((cx, cy, cz, cells));
             }
         }
+        // HUA4/HUA5 are length-delimited end to end; HUA3 retains its
+        // historical tolerance of trailing bytes for existing saves.
+        if (is_hua4 || is_hua5) && pos != bytes.len() {
+            return false;
+        }
+
         // The player and spawn must lie inside the world: respawning at a torn
         // header's y of two billion leaves the player fall-less in the sky.
-        let (px, pz) = (word(bytes, 16), word(bytes, 20));
-        let spawn = (word(bytes, 24), word(bytes, 28), word(bytes, 32));
+        let seed = match u32_at(bytes, 4) {
+            Some(seed) => seed as u64,
+            None => return false,
+        };
+        let tick = match u64_at(bytes, 8) {
+            Some(tick) => tick,
+            None => return false,
+        };
+        let (px, pz) = match (i32_at(bytes, 16), i32_at(bytes, 20)) {
+            (Some(px), Some(pz)) => (px, pz),
+            _ => return false,
+        };
+        let spawn = match (i32_at(bytes, 24), i32_at(bytes, 28), i32_at(bytes, 32)) {
+            (Some(x), Some(y), Some(z)) => (x, y, z),
+            _ => return false,
+        };
         let (bx, bz) = (WCX * CHUNK / 2, WCZ * CHUNK / 2);
         let inside = |x: i32, z: i32, xlim: i32, zlim: i32| x >= -xlim && x < xlim && z >= -zlim && z < zlim;
         if !inside(px, pz, bx, bz) || !inside(spawn.0, spawn.2, bx, bz) || !(0..WORLD_H).contains(&spawn.1) {
             return false;
         }
 
-        self.seed = word(bytes, 4) as u32 as u64;
-        self.tick = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        // All validation is complete. Commit the reconstructed table and header
+        // together, then regenerate and apply the validated records.
+        self.seed = seed;
+        self.tick = tick;
         self.px = px;
         self.pz = pz;
         self.spawn = spawn;
+        self.mats = mats;
+        self.declarations = declarations;
         for s in 0..self.chunks.len() {
             self.chunks[s] = None;
             self.modified[s] = false;
@@ -226,6 +513,12 @@ impl World {
         }
         self.queued.clear();
         self.hot.clear();
+        self.pending_info.clear();
+        self.events.clear();
+        // The ledger belongs to the previous world's history. HUA saves do not
+        // carry it, and retaining it would mix two seeds and two thermal
+        // histories into one conservation account.
+        self.ledger = crate::ledger::Ledger::ZERO;
         self.shape_land();
 
         for (cx, cy, cz, cells) in records {
@@ -245,7 +538,7 @@ impl World {
                 c.blocks[i] = cell & 0xff;
                 c.data[i] = ((cell & AGE) >> 8) as u8;
                 c.shaped[i / 64] |= ((cell & HAND != 0) as u64) << (i % 64);
-                c.temp[i] = crate::world::block_default_temp(c.blocks[i]);
+                c.temp[i] = crate::world::block_default_temp(&self.mats, c.blocks[i]);
                 c.temp_residual[i] = 0.0;
                 c.latent[i] = 0.0;
                 c.fuel[i] = 0.0;
@@ -254,9 +547,38 @@ impl World {
                     self.enqueue(cx * CHUNK + lx, cy * CHUNK + ly, cz * CHUNK + lz);
                 }
             }
+            // Rebuild the deterministic soil baseline after the final block
+            // ids are known. HUA5 soil records are applied below as an overlay;
+            // legacy HUA3/HUA4 saves therefore load with fresh default soil.
+            for i in 0..CHUNK_VOL {
+                let x = cx * CHUNK + (i % CHUNK as usize) as i32;
+                let y = cy * CHUNK + (i / (CHUNK as usize * CHUNK as usize)) as i32;
+                let z = cz * CHUNK + (i / CHUNK as usize % CHUNK as usize) as i32;
+                let (fertility, moisture) = default_soil(self.seed, x, y, z, c.blocks[i]);
+                c.soil_fertility[i] = fertility;
+                c.soil_moisture[i] = moisture;
+            }
             // A sparse record may name a cell twice; the later write is the
             // world's truth, and its bit already landed above.
-            c.find_emitters();
+            c.find_emitters(&self.mats);
+            self.chunks[s] = Some(c);
+            self.modified[s] = true;
+        }
+        for (cx, cy, cz, soil) in soil_records {
+            let Some(s) = slot_index(cx, cy, cz) else { continue };
+            self.ensure_chunk(cx, cy, cz);
+            let mut c = self.chunks[s].take().unwrap();
+            for (i, fertility, moisture) in soil {
+                let i = i as usize;
+                // Soil state is meaningful only on the two soil rows. The
+                // plant gate checks the row too, so a malformed record can
+                // never turn stone into fertile ground.
+                if matches!(c.blocks[i], DIRT | GRASS) {
+                    c.soil_fertility[i] = fertility;
+                    c.soil_moisture[i] = moisture;
+                }
+            }
+            c.find_emitters(&self.mats);
             self.chunks[s] = Some(c);
             self.modified[s] = true;
         }
@@ -284,4 +606,233 @@ fn slot_index(cx: i32, cy: i32, cz: i32) -> Option<usize> {
     let lz = (cz + wcz / 2) as usize;
     let ly = cy as usize;
     Some((lz * wcx as usize + lx) * wcy as usize + ly)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::{AIR, STONE};
+
+    const SKY: i32 = 80;
+
+    /// A fixed residency fixture makes the resident-set-dependent full-state
+    /// hash comparable after a save/load, without changing that hash's public
+    /// residency semantics.
+    fn fixture(seed: u64) -> World {
+        let mut w = World::new(seed);
+        for s in 0..w.chunks.len() {
+            w.chunks[s] = None;
+            w.modified[s] = false;
+            w.dirty[s] = false;
+            w.stale[s] = false;
+            w.relit[s] = false;
+            w.pristine[s] = None;
+        }
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        w.compute_light_all();
+        w
+    }
+
+    fn settle(w: &mut World) {
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                for cy in 0..crate::world::WCY {
+                    if w.chunk(cx, cy, cz).is_some() {
+                        w.relight(cx, cy, cz);
+                    }
+                }
+            }
+        }
+    }
+
+    fn align_residency(w: &mut World) {
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        settle(w);
+    }
+
+    #[test]
+    fn declared_rows_round_trip_save_and_full_state_hash() {
+        let mut a = fixture(12345);
+        let id = a.declare_matter(
+            "name = roundtrip-row\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\nconductivity = 60\nheat_capacity = 128\n",
+        ).unwrap();
+        a.set_block(0, SKY, 0, id);
+        settle(&mut a);
+        let hash = a.state_hash();
+        let bytes = a.save();
+        assert_eq!(&bytes[..4], b"HUA4");
+
+        let mut b = World::new(12345);
+        assert!(b.load(&bytes), "the declared HUA4 save must load");
+        align_residency(&mut b);
+        assert_eq!(b.get_block(0, SKY, 0), id);
+        assert_eq!(b.declarations, a.declarations);
+        assert_eq!(b.mats.len(), a.mats.len());
+        assert_eq!(b.state_hash(), hash, "declaration and resident state must survive exactly");
+        assert_eq!(b.save(), bytes, "a loaded declaration save is stable");
+    }
+
+    #[test]
+    fn tampered_declarations_and_unknown_ids_leave_the_destination_untouched() {
+        let mut a = fixture(12345);
+        let id = a.declare_matter(
+            "name = tamper-row\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\n",
+        ).unwrap();
+        a.set_block(0, SKY, 0, id);
+        let bytes = a.save();
+
+        let mut destination = fixture(999);
+        destination.set_block(1, SKY, 1, STONE);
+        let before = (destination.mats.len(), destination.declarations.len(), destination.state_hash());
+
+        let mut tampered = bytes.clone();
+        let needle = b"hardness = 90";
+        let at = tampered.windows(needle.len()).position(|w| w == needle).unwrap();
+        tampered[at + needle.len() - 1] = b'1'; // 90 -> 91, same length, stale digest
+        assert!(!destination.load(&tampered));
+        assert_eq!(destination.get_block(1, SKY, 1), STONE);
+        assert_eq!((destination.mats.len(), destination.declarations.len(), destination.state_hash()), before);
+
+        // A valid declaration section does not make an undeclared cell id valid.
+        let section_len = u64_at(&bytes, 44).unwrap() as usize;
+        let records_at = DECLARED_HEADER + section_len;
+        let first_cell = if i32_at(&bytes, records_at) == Some(SPARSE) {
+            records_at + 18 + 2
+        } else {
+            records_at + 12
+        };
+        let mut unknown = bytes.clone();
+        unknown[first_cell] = (id + 1) as u8;
+        assert!(!destination.load(&unknown));
+        assert_eq!(destination.get_block(1, SKY, 1), STONE);
+        assert_eq!((destination.mats.len(), destination.declarations.len(), destination.state_hash()), before);
+    }
+
+    #[test]
+    fn the_last_byte_id_survives_save_load_and_mesh_encoding() {
+        let mut w = fixture(12345);
+        while w.mats.len() < MAX_MATERIALS {
+            let n = w.mats.len();
+            w.declare_matter(&format!(
+                "name = boundary-{n}\nkind = solid\nsolid = true\nopaque = true\n"
+            )).unwrap();
+        }
+        assert_eq!(w.mats.len(), MAX_MATERIALS);
+        let id = (MAX_MATERIALS - 1) as u16;
+        assert_eq!(id, 255);
+        w.set_block(0, SKY, 0, id);
+        let bytes = w.save();
+        assert_eq!(&bytes[..4], b"HUA4");
+
+        let mut loaded = World::new(12345);
+        assert!(loaded.load(&bytes));
+        assert_eq!(loaded.get_block(0, SKY, 0), id);
+        let mesh = crate::mesh::mesh_chunk(&loaded, 0, SKY / CHUNK, 0);
+        let solid_vertices = u32::from_le_bytes(mesh[0..4].try_into().unwrap()) as usize;
+        assert!(solid_vertices > 0);
+        assert!((0..solid_vertices).any(|i| mesh[24 + i * crate::mesh::VERTEX_STRIDE + 11] == 255));
+    }
+
+    #[test]
+    fn soil_state_round_trips_in_hua5_and_legacy_saves_use_declared_defaults() {
+        let mut a = fixture(12345);
+        a.set_block(0, SKY, 0, DIRT);
+        assert!(a.set_soil(0, SKY, 0, 201, 77));
+        settle(&mut a);
+        let bytes = a.save();
+        assert_eq!(&bytes[..4], b"HUA5", "changed soil must not be silently lost in HUA3/HUA4");
+        let hash = a.state_hash();
+        let mut b = World::new(12345);
+        assert!(b.load(&bytes), "the soil-aware save must load");
+        align_residency(&mut b);
+        assert_eq!(b.get_soil(0, SKY, 0), (201, 77));
+        assert_eq!(b.state_hash(), hash, "soil is part of the complete resident state");
+
+        let mut legacy = fixture(12345);
+        legacy.set_block(0, SKY, 0, DIRT);
+        let old_bytes = legacy.save();
+        assert_eq!(&old_bytes[..4], b"HUA3");
+        let mut old_loaded = World::new(12345);
+        assert!(old_loaded.load(&old_bytes));
+        assert_eq!(old_loaded.get_soil(0, SKY, 0), default_soil(12345, 0, SKY, 0, DIRT));
+
+        // A moisture-only delta has no cell record at all; HUA5 must still
+        // carry the chunk through its soil record.
+        let mut only = fixture(12345);
+        let mut at = None;
+        'soil: for y in 1..WORLD_H {
+            for x in -16..16 {
+                for z in -16..16 {
+                    if matches!(only.get_block(x, y, z), DIRT | GRASS) {
+                        at = Some((x, y, z));
+                        break 'soil;
+                    }
+                }
+            }
+        }
+        let (x, y, z) = at.expect("the fixture contains natural soil");
+        let (fertility, moisture) = only.get_soil(x, y, z);
+        assert!(only.set_soil(x, y, z, fertility, moisture.saturating_sub(1)));
+        let only_bytes = only.save();
+        assert_eq!(&only_bytes[..4], b"HUA5");
+        let mut only_loaded = World::new(12345);
+        assert!(only_loaded.load(&only_bytes));
+        assert_eq!(only_loaded.get_soil(x, y, z), (fertility, moisture.saturating_sub(1)));
+
+        // HUA5 retains the HUA4 declaration section when both are present.
+        let mut declared = fixture(12345);
+        declared.declare_matter("name = soil-declared-row\nkind = solid\nsolid = true\n").unwrap();
+        declared.set_block(0, SKY, 0, DIRT);
+        assert!(declared.set_soil(0, SKY, 0, 202, 78));
+        let declared_bytes = declared.save();
+        assert_eq!(&declared_bytes[..4], b"HUA5");
+        let mut declared_loaded = World::new(12345);
+        assert!(declared_loaded.load(&declared_bytes));
+        assert_eq!(declared_loaded.declarations.len(), 1);
+        assert_eq!(declared_loaded.get_soil(0, SKY, 0), (202, 78));
+    }
+
+    #[test]
+    fn old_hua3_still_loads_and_replaces_a_declared_table() {
+        let mut old = fixture(12345);
+        old.set_block(0, SKY, 0, STONE);
+        let bytes = old.save();
+        assert_eq!(&bytes[..4], b"HUA3");
+
+        let mut destination = fixture(999);
+        destination.declare_matter("name = temporary\nkind = solid\n").unwrap();
+        assert!(destination.load(&bytes));
+        assert!(destination.declarations.is_empty());
+        assert_eq!(destination.mats.len(), BLOCK_COUNT);
+        assert_eq!(destination.get_block(0, SKY, 0), STONE);
+        assert_eq!(destination.get_block(1, SKY, 1), AIR);
+    }
+
+    #[test]
+    fn a_successful_load_starts_a_fresh_ledger_and_a_failed_load_preserves_it() {
+        let mut source = fixture(12345);
+        source.set_block(0, SKY, 0, STONE);
+        let bytes = source.save();
+        let mut destination = fixture(999);
+        destination
+            .ledger
+            .book_energy(crate::ledger::Books::OPEN, 12.0, Some("load regression"))
+            .unwrap();
+        let before = destination.ledger;
+
+        assert!(!destination.load(&[]));
+        assert_eq!(destination.ledger, before, "a rejected load is atomic");
+        assert!(destination.load(&bytes));
+        assert_eq!(destination.ledger, crate::ledger::Ledger::ZERO,
+            "a loaded world must not inherit the previous world's account");
+    }
 }

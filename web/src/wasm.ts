@@ -11,8 +11,18 @@ interface Exports {
   hua_alloc(n: number): number;
   hua_free(p: number, n: number): void;
   hua_world_new(seed: number): number;
+  hua_world_free(w: number): void;
+  hua_declare_matter(w: number, ptr: number, len: number): number;
+  hua_world_declaration_count(w: number): number;
+  hua_world_declaration_source(w: number, index: number, ptr: number, cap: number): number;
+  hua_world_block_count(w: number): number;
+  hua_world_block_flags(w: number, ptr: number, n: number): void;
+  hua_world_material_rows(w: number, out: number, cap: number): number;
+  hua_world_material_physics_rows(w: number, out: number, cap: number): number;
   hua_world_set_player(w: number, x: number, z: number): void;
   hua_get_block(w: number, x: number, y: number, z: number): number;
+  hua_get_soil(w: number, x: number, y: number, z: number, out: number): number;
+  hua_set_soil(w: number, x: number, y: number, z: number, fertility: number, moisture: number): number;
   hua_get_light(w: number, x: number, y: number, z: number): number;
   hua_get_temp(w: number, x: number, y: number, z: number): number;
   hua_tod(w: number): number;
@@ -82,6 +92,14 @@ export class HuaKernel {
     this.seed = seed >>> 0;
   }
 
+  /** Allocate a non-null WASM buffer, or fail before a caller writes at null. */
+  private alloc(n: number): number {
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error(`invalid WASM allocation size: ${n}`);
+    const ptr = this.ex.hua_alloc(n);
+    if (ptr === 0) throw new Error(`WASM allocation failed (${n} bytes)`);
+    return ptr;
+  }
+
   static async load(url: string, seed: number): Promise<HuaKernel> {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`fetch ${url}: HTTP ${res.status}`);
@@ -92,6 +110,11 @@ export class HuaKernel {
     k.w = ex.hua_world_new(seed);
     if (k.w === 0) throw new Error('hua_world_new returned null');
     k.events = ex.hua_alloc(MAX_EVENTS * 24);
+    if (k.events === 0) {
+      ex.hua_world_free(k.w);
+      k.w = 0;
+      throw new Error('WASM event-buffer allocation failed');
+    }
     return k;
   }
 
@@ -112,6 +135,55 @@ export class HuaKernel {
   }
 
   // ------------------------------------------------------------ world
+  /** Register a definition-language row. The return value is the new id, or
+   *  a negative ABI error; no row is added on an error. */
+  declareMatter(source: string): number {
+    const bytes = new TextEncoder().encode(source);
+    // Keep a non-null pointer even for empty input: the ABI's null-pointer
+    // error (-1) must not hide the validator's invalid-declaration error (-3).
+    const cap = Math.max(1, bytes.length);
+    const ptr = this.alloc(cap);
+    try {
+      this.heap.u8.set(bytes, ptr);
+      return this.ex.hua_declare_matter(this.w, ptr, bytes.length);
+    } finally {
+      this.ex.hua_free(ptr, cap);
+    }
+  }
+
+  declarationCount(): number {
+    return this.ex.hua_world_declaration_count(this.w);
+  }
+
+  /** Canonical source for one declaration, or null for an invalid index/ABI failure. */
+  declarationSource(index: number): string | null {
+    const needed = this.ex.hua_world_declaration_source(this.w, index, 0, 0);
+    if (needed < 0) return null;
+    if (needed === 0) return '';
+    const ptr = this.alloc(needed);
+    try {
+      const written = this.ex.hua_world_declaration_source(this.w, index, ptr, needed);
+      if (written !== needed) return null;
+      return new TextDecoder().decode(this.heap.u8.subarray(ptr, ptr + needed));
+    } finally {
+      this.ex.hua_free(ptr, needed);
+    }
+  }
+
+  declarations(): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < this.declarationCount(); i++) {
+      const source = this.declarationSource(i);
+      if (source === null) throw new Error(`could not read declaration ${i}`);
+      out.push(source);
+    }
+    return out;
+  }
+
+  blockCount(): number {
+    return this.ex.hua_world_block_count(this.w);
+  }
+
   getBlock(x: number, y: number, z: number): number {
     return this.ex.hua_get_block(this.w, x | 0, y | 0, z | 0);
   }
@@ -138,7 +210,7 @@ export class HuaKernel {
     this.ex.hua_tick(this.w, n);
   }
 
-  /** Full resident-state hash (blocks, light, glow, temps, data, seed, tick). */
+  /** Full resident-state hash, including the canonical declaration table when present. */
   stateHash(): bigint {
     return BigInt.asUintN(64, this.ex.hua_state_hash(this.w));
   }
@@ -156,26 +228,37 @@ export class HuaKernel {
   // ------------------------------------------------------------ persistence
   save(): Uint8Array {
     let cap = 1 << 22;
-    let ptr = this.ex.hua_alloc(cap);
-    let need = this.ex.hua_save(this.w, ptr, cap);
-    if (need > cap) {
-      this.ex.hua_free(ptr, cap);
-      cap = need;
-      ptr = this.ex.hua_alloc(cap);
-      need = this.ex.hua_save(this.w, ptr, cap);
+    let ptr = 0;
+    try {
+      ptr = this.alloc(cap);
+      let need = this.ex.hua_save(this.w, ptr, cap);
+      if (need > cap) {
+        this.ex.hua_free(ptr, cap);
+        ptr = 0;
+        cap = need;
+        ptr = this.alloc(cap);
+        need = this.ex.hua_save(this.w, ptr, cap);
+      }
+      // Zero is the kernel's empty/invalid serialization result, not a valid
+      // HUA file. A second short result must never be sliced as a valid save.
+      if (need === 0 || need > cap) throw new Error(`WASM save failed (required ${need} bytes, capacity ${cap})`);
+      return this.heap.u8.slice(ptr, ptr + need);
+    } finally {
+      if (ptr !== 0) this.ex.hua_free(ptr, cap);
     }
-    const out = this.heap.u8.slice(ptr, ptr + need);
-    this.ex.hua_free(ptr, cap);
-    return out;
   }
 
   load(bytes: Uint8Array): boolean {
-    const ptr = this.ex.hua_alloc(bytes.length);
-    this.heap.u8.set(bytes, ptr);
-    const ok = this.ex.hua_load(this.w, ptr, bytes.length);
-    this.ex.hua_free(ptr, bytes.length);
-    // The save header carries the seed at byte 4 (see save.rs).
-    if (ok) this.seed = new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true);
-    return ok !== 0;
+    if (bytes.length === 0) return false;
+    const ptr = this.alloc(bytes.length);
+    try {
+      this.heap.u8.set(bytes, ptr);
+      const ok = this.ex.hua_load(this.w, ptr, bytes.length);
+      // The save header carries the seed at byte 4 (see save.rs).
+      if (ok) this.seed = new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true);
+      return ok !== 0;
+    } finally {
+      this.ex.hua_free(ptr, bytes.length);
+    }
   }
 }

@@ -4,15 +4,16 @@
 //! list of `KIND_*` processors, and numeric constants. The language has no
 //! loops, no expressions and no engine access. A declaration either validates
 //! into a [`Declared`] row or is refused with a reason; nothing is partially
-//! applied. Declared rows are not yet placed in the world's table (that is the
-//! next rung); this module only decides what a declaration means.
+//! applied. `World::declare_matter` is the boundary that registers a validated
+//! row; this module only decides what a declaration means and converts it to a
+//! behavior row.
 //!
 //! Format: one `key = value` per line. `#` starts a comment. Unknown keys and
 //! duplicate keys are refused. Required keys: `name`, `kind`.
 
 use crate::blocks::{
     KIND_COUNTER, KIND_DISPLAY, KIND_FIRE, KIND_GAS, KIND_GATE, KIND_LAMP, KIND_LATCH, KIND_LIQUID,
-    KIND_NOT, KIND_REGISTER, KIND_SIGNAL, KIND_SOLID,
+    KIND_NOT, KIND_REGISTER, KIND_SIGNAL, KIND_SOLID, Mat, PhysicalMat,
 };
 
 /// A validated declaration.
@@ -46,6 +47,10 @@ pub enum DeclareError {
     BadValue(&'static str),
     /// The name is empty or contains characters outside letters, digits, `-` and `_`.
     BadName,
+    /// A declaration with this name is already registered in the world.
+    DuplicateName(String),
+    /// The byte-id material table is full; nothing was appended.
+    TableFull,
 }
 
 /// The kind names the language accepts, mapped to the fixed processors.
@@ -153,6 +158,100 @@ pub fn declare(source: &str) -> Result<Declared, DeclareError> {
     })
 }
 
+/// Whether a name is already owned by the built-in material namespace.
+///
+/// `Mat` deliberately has no display-name field (D19); these are declaration
+/// namespace reservations, not new behavior data. The stable id names are
+/// included alongside the single-token names used by the client palette, so a
+/// new row cannot make a built-in name ambiguous.
+pub fn is_builtin_name(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "air", "void", "stone", "dirt", "soil", "grass", "turf", "sand",
+        "water", "log", "wood", "leaves", "coal", "iron", "gold", "planks",
+        "cobble", "brick", "glass", "ice", "lava", "fire", "steam", "gravel",
+        "bedrock", "tallgrass", "seed", "plant1", "plant2", "ash", "snow",
+        "signal", "pulse", "lamp", "gate", "latch", "counter", "not",
+        "inverter", "display", "register",
+    ];
+    NAMES.contains(&name)
+}
+
+/// The fixed processor name for a `KIND_*` value.
+pub fn kind_name(kind: u8) -> Option<&'static str> {
+    Some(match kind {
+        KIND_SOLID => "solid",
+        KIND_LIQUID => "liquid",
+        KIND_GAS => "gas",
+        KIND_FIRE => "fire",
+        KIND_SIGNAL => "signal",
+        KIND_LAMP => "lamp",
+        KIND_GATE => "gate",
+        KIND_LATCH => "latch",
+        KIND_COUNTER => "counter",
+        KIND_NOT => "not",
+        KIND_DISPLAY => "display",
+        KIND_REGISTER => "register",
+        _ => return None,
+    })
+}
+
+impl Declared {
+    /// Canonical, explicitly-valued source for persistence and hashing. All
+    /// fields are written, so loading cannot depend on parser defaults or on
+    /// the formatting of the original authoring text.
+    pub fn canonical_source(&self) -> String {
+        let kind = kind_name(self.kind).expect("Declared kind is validated");
+        format!(
+            "name = {}\nkind = {}\nsolid = {}\nopaque = {}\nhardness = {}\nconductivity = {}\nheat_capacity = {}\nemissive = {}\nflammable = {}\n",
+            self.name,
+            kind,
+            self.solid,
+            self.opaque,
+            self.hardness,
+            self.conductivity,
+            self.heat_capacity,
+            self.emissive,
+            self.flammable,
+        )
+    }
+
+    /// Convert validated author data into the ordinary behavior row used by
+    /// every processor. No SI value is invented here: all six physical
+    /// quantities remain `Unknown`, so the heat solver refuses an exchange
+    /// rather than silently assigning a convenient bulk material. Gameplay
+    /// constants are declaration defaults/author input, not measurements.
+    /// Transition, source and growth targets stay unset until a later
+    /// declaration language explicitly supplies them.
+    pub fn to_mat(&self) -> Mat {
+        let liquid = self.kind == KIND_LIQUID;
+        Mat {
+            solid: self.solid,
+            opaque: self.opaque,
+            blend: matches!(self.kind, KIND_LIQUID | KIND_GAS | KIND_FIRE | KIND_LAMP),
+            liquid,
+            kind: self.kind,
+            flammable: self.flammable,
+            emissive: self.emissive,
+            hardness: self.hardness,
+            conductivity: self.conductivity,
+            heat_capacity: self.heat_capacity,
+            melt: 0,
+            melt_to: 0,
+            boil: 0,
+            boil_to: 0,
+            freeze: 0,
+            freeze_to: 0,
+            source_k: 0,
+            spawn_k: 0,
+            flow_period: if liquid { 1 } else { 0 },
+            spread: if liquid { 6 } else { 0 },
+            gravity: false,
+            plant: false,
+            physical: PhysicalMat::unknown(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,4 +334,42 @@ mod tests {
         let d = declare("# a row\n\nname = x # inline\nkind = gas\n").unwrap();
         assert_eq!((d.name.as_str(), d.kind), ("x", KIND_GAS));
     }
+    #[test]
+    fn a_registered_row_does_not_invent_si_physics() {
+        let d = declare("name = unknown-bulk\nkind = solid\nsolid = true\nopaque = true\n").unwrap();
+        let m = d.to_mat();
+        let quantities = [
+            m.physical.density_kg_m3,
+            m.physical.specific_heat_j_kg_k,
+            m.physical.thermal_conductivity_w_m_k,
+            m.physical.emissivity,
+            m.physical.latent_fusion_j_kg,
+            m.physical.latent_vaporisation_j_kg,
+        ];
+        for q in quantities {
+            assert!(matches!(q.prov(), crate::physics::Prov::Unknown));
+            assert!(q.value().is_nan());
+        }
+        assert_eq!(m.kind, KIND_SOLID);
+        assert!(m.solid && m.opaque);
+        assert_eq!((m.melt, m.boil, m.freeze, m.source_k), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn built_in_names_are_reserved_by_the_declaration_namespace() {
+        for name in ["air", "stone", "water", "wood", "pulse", "inverter", "register"] {
+            assert!(is_builtin_name(name), "{name} must not become ambiguous");
+        }
+        assert!(!is_builtin_name("basalt-slab"));
+    }
+
+    #[test]
+    fn canonical_source_preserves_the_validated_row() {
+        let original = declare("# author formatting\nkind = solid\nname = canonical-row\nhardness = 90\n").unwrap();
+        let canonical = original.canonical_source();
+        assert_eq!(declare(&canonical).unwrap(), original);
+        assert!(canonical.contains("solid = true"));
+        assert!(canonical.contains("heat_capacity = 128"));
+    }
+
 }

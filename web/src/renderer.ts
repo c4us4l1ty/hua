@@ -3,7 +3,7 @@
 // The kernel says what to draw and how it is lit (view.rs); this issues the calls.
 
 import { HuaKernel, TUFT_STRIDE, VERTEX_STRIDE } from './wasm';
-import { MATTER } from './matter';
+import { MATTER, type Matter } from './matter';
 import { Particles } from './particles';
 import { Player, RayHit } from './player';
 import { GpuTimer } from './gpu-timer';
@@ -119,6 +119,7 @@ export class Renderer {
   private sky: Program;
   private line: Program;
   private spark: Program;
+  private albedoTexture: WebGLTexture;
   private screenVao: WebGLVertexArrayObject;
   private lineVao: WebGLVertexArrayObject;
   private particleVao: WebGLVertexArrayObject;
@@ -158,6 +159,19 @@ export class Renderer {
     this.sky = new Program(gl, glsl.SCREEN_VS, glsl.SKY_FS);
     this.line = new Program(gl, glsl.LINE_VS, glsl.LINE_FS);
     this.spark = new Program(gl, glsl.PARTICLE_VS, glsl.PARTICLE_FS);
+
+    // Albedo is a 256-texel table, not a compile-time uniform array. This keeps
+    // every byte-id (including declared id 255) renderable on small GPUs.
+    const albedoTexture = gl.createTexture();
+    if (!albedoTexture) throw new Error('albedo texture');
+    this.albedoTexture = albedoTexture;
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, albedoTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
 
     const vao = (): WebGLVertexArrayObject => {
       const v = gl.createVertexArray();
@@ -229,14 +243,13 @@ export class Renderer {
     gl.bindTexture(gl.TEXTURE_2D, grainTex);
     gl.bindSampler(2, smooth);
 
-    // Samplers and colours never change.
-    const albedo = new Float32Array(MATTER.flatMap((m) => m.color.map((v) => v / 255)));
+    // Samplers are fixed; the albedo texels are refreshed by refreshMatter.
     for (const p of [this.surface, this.cutout]) {
       p.use();
       gl.uniform1i(p.at('u_grain'), 0);
       gl.uniform1i(p.at('u_sprites'), 1);
       gl.uniform1i(p.at('u_ripple'), 2);
-      gl.uniform3fv(p.at('u_albedo'), albedo);
+      gl.uniform1i(p.at('u_albedo'), 4);
     }
     this.land.use();
     gl.uniform1i(this.land.at('u_ripple'), 2);
@@ -246,6 +259,23 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.BACK);
     this.buildFar();
+    this.refreshMatter(MATTER);
+  }
+
+  /** Upload the world's current presentation colours, including declarations. */
+  refreshMatter(rows: readonly Matter[]): void {
+    const gl = this.gl;
+    const pixels = new Uint8Array(256 * 4);
+    for (let id = 0; id < 256; id++) {
+      const color = rows[id]?.color ?? [180, 180, 180];
+      pixels[id * 4] = color[0];
+      pixels[id * 4 + 1] = color[1];
+      pixels[id * 4 + 2] = color[2];
+      pixels[id * 4 + 3] = 255;
+    }
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.albedoTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
   }
 
   /** Cap the drawing buffer by device-pixel ratio and by total pixel count. */

@@ -80,3 +80,119 @@ export const CAUSES: { glyph: string; text: string }[] = [
 
 /** What the player can bring into being, in palette order. */
 export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18, 31, 32, 33, 34];
+
+/** The small part of the kernel ABI needed to rebuild this world's client table. */
+export interface DeclarationKernel {
+  blockCount(): number;
+  declarationCount(): number;
+  declarationSource(index: number): string | null;
+  declareMatter(source: string): number;
+}
+
+/** A declaration and the presentation metadata derived from its validated row. */
+export interface DeclaredMatter {
+  id: number;
+  /** Canonical source returned by the kernel, not the author's formatting. */
+  source: string;
+  name: string;
+  kind: string;
+  matter: Matter;
+}
+
+function sourceField(source: string, key: string): string {
+  for (const raw of source.split('\n')) {
+    const line = raw.split('#', 1)[0].trim();
+    const at = line.indexOf('=');
+    if (at >= 0 && line.slice(0, at).trim() === key) return line.slice(at + 1).trim();
+  }
+  return '';
+}
+
+/**
+ * Presentation is deliberately separate from simulation data. The declaration
+ * language has no colour or glyph fields, so declared rows use a common Forge
+ * glyph and a fixed kind colour. These are client labels, not physical claims;
+ * the kernel remains the authority for the row and its Unknown SI quantities.
+ */
+function declaredMatter(id: number, source: string): DeclaredMatter {
+  const name = sourceField(source, 'name') || `declared-${id}`;
+  const kind = sourceField(source, 'kind') || 'solid';
+  const phase: Phase = kind === 'liquid' ? 'water' : kind === 'fire' || kind === 'lamp' ? 'fire' : 'none';
+  const color: [number, number, number] = kind === 'liquid' ? [31, 60, 80]
+    : kind === 'gas' ? [190, 200, 210]
+      : kind === 'fire' ? [210, 90, 45]
+        : kind === 'lamp' ? [220, 180, 80]
+          : kind === 'solid' ? [142, 134, 122]
+            : [100, 110, 120];
+  return {
+    id,
+    source,
+    name,
+    kind,
+    matter: {
+      glyph: '造',
+      name,
+      color,
+      phase,
+      law: `declared ${kind} row; author-supplied gameplay constants; SI quantities Unknown`,
+    },
+  };
+}
+
+/**
+ * A world's client-side matter table. Built-in rows and the asks palette stay
+ * immutable; declarations append in kernel id order and are rebuilt atomically
+ * from canonical ABI sources after a declare or a save load.
+ */
+export class MatterTable {
+  private table: Matter[] = MATTER.slice();
+  private declared: DeclaredMatter[] = [];
+
+  at(id: number): Matter | undefined {
+    return this.table[id];
+  }
+
+  rows(): readonly Matter[] {
+    return this.table;
+  }
+
+  get palette(): number[] {
+    return [...PALETTE, ...this.declared.map((d) => d.id)];
+  }
+
+  declarations(): readonly DeclaredMatter[] {
+    return this.declared;
+  }
+
+  declaredIds(): number[] {
+    return this.declared.map((d) => d.id);
+  }
+
+  /** Replace the table only after every canonical row has been read successfully. */
+  sync(kernel: DeclarationKernel): void {
+    const count = kernel.declarationCount();
+    if (!Number.isInteger(count) || count < 0) throw new Error('invalid declaration count');
+    const rows = MATTER.slice();
+    const declared: DeclaredMatter[] = [];
+    for (let i = 0; i < count; i++) {
+      const source = kernel.declarationSource(i);
+      if (source === null) throw new Error(`could not read declaration ${i}`);
+      const id = MATTER.length + i;
+      const row = declaredMatter(id, source);
+      rows.push(row.matter);
+      declared.push(row);
+    }
+    if (kernel.blockCount() !== rows.length) {
+      throw new Error(`world table has ${kernel.blockCount()} rows but ${rows.length} client rows`);
+    }
+    this.table = rows;
+    this.declared = declared;
+  }
+
+  /** Route authoring through the kernel validator; a refusal changes nothing. */
+  declare(kernel: DeclarationKernel, source: string): number {
+    const id = kernel.declareMatter(source);
+    if (id >= 0) this.sync(kernel);
+    return id;
+  }
+}

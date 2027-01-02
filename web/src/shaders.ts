@@ -1,11 +1,7 @@
-import { MATTER } from './matter';
-
 // GLSL. One light, one air: a low warm sun with shadows baked into the meshes,
 // cool light from the sky, and a haze that turns distance blue. Lighting and
 // haze are settled per vertex, so each pixel pays for little more than one
 // texture read.
-
-const MATTER_COUNT = MATTER.length;
 
 const HEAD = `#version 300 es
 precision highp float;
@@ -92,7 +88,12 @@ uniform vec3 u_chunk;
 uniform vec3 u_right;
 uniform vec3 u_up;
 uniform float u_time;
-uniform vec3 u_albedo[${MATTER_COUNT}];
+// A 256x1 texel table avoids a compile-time material count and the GPU's
+// uniform-vector limit. The renderer refreshes it when declarations arrive.
+uniform highp sampler2D u_albedo;
+vec3 matterAlbedo(int m) {
+  return texelFetch(u_albedo, ivec2(clamp(m, 0, 255), 0), 0).rgb;
+}
 ${AIR}
 out vec3 v_world;
 out mediump vec3 v_normal;
@@ -150,7 +151,7 @@ void main() {
     p.y += 0.025 * sin(u_time * 1.3 + p.x * 1.7 + p.z * 1.1);
   }
 
-  vec3 albedo = u_albedo[m];
+  vec3 albedo = matterAlbedo(m);
   vec3 top = albedo;
   vec3 side = albedo;
   vec3 light;
@@ -178,7 +179,7 @@ void main() {
   } else {
     // ---- ground and built things
     // Turf is grass where level and earth or rock where the land is steep.
-    if (m == 3) side = kind == 9 ? u_albedo[2] : mix(u_albedo[2], u_albedo[1], 0.75);
+    if (m == 3) side = kind == 9 ? matterAlbedo(2) : mix(matterAlbedo(2), matterAlbedo(1), 0.75);
     float direct = max(dot(n, u_sun), 0.0);
     light = u_sunColor * direct * lit + ambient(n.y) * (0.38 + 0.62 * sky) * (0.45 + 0.55 * ao) + warm;
     if (m == 16) light = vec3(1.35);
@@ -191,7 +192,7 @@ void main() {
   v_uv = uv;
   if (kind == 5) {
     // water mixes its own mirror per pixel
-    v_top = u_albedo[m] * (ambient(1.0) + u_sunColor * 0.4 * lit) + warm;
+    v_top = matterAlbedo(m) * (ambient(1.0) + u_sunColor * 0.4 * lit) + warm;
     v_side = vec3(lit);
   } else if (kind == 4) {
     v_top = vec3(h.a);

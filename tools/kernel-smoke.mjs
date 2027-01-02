@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 const wasm = readFileSync(new URL('../web/public/hua_core.wasm', import.meta.url));
 const { instance } = await WebAssembly.instantiate(wasm, {});
 const ex = instance.exports;
+const u64 = (v) => BigInt.asUintN(64, v);
 const mem = () => ex.memory.buffer;
 
 let fail = 0;
@@ -20,6 +21,10 @@ ok('closure exports present (hua_material_rows/hua_set_temp)',
   typeof ex.hua_material_rows === 'function' && typeof ex.hua_set_temp === 'function' && ex.hua_material_stride() === 24);
 ok('scroll exports present (hua_state_hash/hua_player_state_hash)',
   typeof ex.hua_state_hash === 'function' && typeof ex.hua_player_state_hash === 'function');
+ok('declaration export present (hua_declare_matter)', typeof ex.hua_declare_matter === 'function');
+ok('world material exports present',
+  typeof ex.hua_world_block_count === 'function' && typeof ex.hua_world_material_rows === 'function' &&
+  typeof ex.hua_world_material_physics_rows === 'function' && typeof ex.hua_world_block_flags === 'function');
 
 // Fixtures build around the origin, which need not be near where the player
 // arrives, so its columns are made resident. Platforms stand at SKY, above any
@@ -33,6 +38,58 @@ function newWorld(seed) {
 }
 function platform(w, x, z, y, id = 1, r = 3) {
   for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) ex.hua_set_block(w, x + dx, y, z + dz, id);
+}
+function declare(w, source) {
+  const bytes = new TextEncoder().encode(source);
+  const p = ex.hua_alloc(bytes.length);
+  new Uint8Array(mem(), p, bytes.length).set(bytes);
+  const id = ex.hua_declare_matter(w, p, bytes.length);
+  ex.hua_free(p, bytes.length);
+  return id;
+}
+function saveBytes(w) {
+  const need = ex.hua_save(w, 0, 0);
+  const p = ex.hua_alloc(need);
+  ex.hua_save(w, p, need);
+  const bytes = new Uint8Array(mem(), p, need).slice();
+  ex.hua_free(p, need);
+  return bytes;
+}
+function loadBytes(w, bytes) {
+  const p = ex.hua_alloc(bytes.length);
+  new Uint8Array(mem(), p, bytes.length).set(bytes);
+  const done = ex.hua_load(w, p, bytes.length);
+  ex.hua_free(p, bytes.length);
+  return done;
+}
+function findBytes(bytes, needle) {
+  outer: for (let i = 0; i + needle.length <= bytes.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (bytes[i + j] !== needle[j]) continue outer;
+    return i;
+  }
+  return -1;
+}
+// World::new makes the arrival columns resident; newWorld also makes the origin
+// columns resident. Re-establish that exact set after a load before comparing
+// the resident-set-dependent full-state hash.
+function alignWorld(w) {
+  const columns = new Set();
+  for (let cz = -1; cz <= 1; cz++) for (let cx = -1; cx <= 1; cx++) columns.add(`${cx},${cz}`);
+  const p = ex.hua_alloc(12);
+  ex.hua_spawn(w, p);
+  const spawn = new Int32Array(mem(), p, 3).slice();
+  ex.hua_free(p, 12);
+  const ax = Math.floor(spawn[0] / 16), az = Math.floor(spawn[2] / 16);
+  for (let cz = -1; cz <= 1; cz++) for (let cx = -1; cx <= 1; cx++) columns.add(`${ax + cx},${az + cz}`);
+  for (const column of columns) {
+    const [cx, cz] = column.split(',').map(Number);
+    for (let cy = 0; cy < 6; cy++) ex.hua_ensure_chunk(w, cx, cy, cz);
+  }
+  // Settle in the same order on both sides of the round trip.
+  for (const column of columns) {
+    const [cx, cz] = column.split(',').map(Number);
+    for (let cy = 0; cy < 6; cy++) ex.hua_relight(w, cx, cy, cz);
+  }
 }
 // Mesh layout (mesh.rs): 24-byte header, 20-byte vertices, 12-byte grass tufts.
 function horizonValues(dv, offset) {
@@ -60,6 +117,82 @@ function meshOf(w, cx, cy, cz) {
   ok('air neither', flags[0] === 0);
   ok('water liquid, not solid', (flags[5] & 8) !== 0 && (flags[5] & 1) === 0);
   ok('glass blend, not opaque', (flags[14] & 4) !== 0 && (flags[14] & 2) === 0);
+}
+
+// Negative signed lengths must not become huge unsigned slice lengths.
+{
+  const p = ex.hua_alloc(64);
+  new Uint8Array(mem(), p, 64).fill(0xa5);
+  ex.hua_block_flags(p, -1);
+  const bytes = new Uint8Array(mem(), p, 64).slice();
+  ex.hua_free(p, 64);
+  ok('negative flag-buffer length writes nothing', bytes.every((b) => b === 0xa5));
+}
+
+// Declaration is a real world-table operation, not a parser-only fixture.
+{
+  const wd = newWorld(12345);
+  const source = 'name = abi-solid\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\n';
+  const id = declare(wd, source);
+  ok(`declared id = ${id}`, id === 35);
+  ex.hua_set_block(wd, 0, SKY, 0, id);
+  ok('declared row can be placed and read back', ex.hua_get_block(wd, 0, SKY, 0) === id);
+  ok('world block count includes declaration', ex.hua_world_block_count(wd) === 36);
+  const rowPtr = ex.hua_alloc(36 * 24 * 4);
+  const rowCount = ex.hua_world_material_rows(wd, rowPtr, 36 * 24 * 4);
+  const rows = new Int32Array(mem(), rowPtr, rowCount * 24).slice();
+  ex.hua_free(rowPtr, 36 * 24 * 4);
+  ok('world material rows include declared row', rowCount === 36 && rows[35 * 24] === 35 && rows[35 * 24 + 1] === 1);
+  const physicsPtr = ex.hua_alloc(36 * 12 * 8);
+  const physicsCount = ex.hua_world_material_physics_rows(wd, physicsPtr, 36 * 12 * 8);
+  const physics = new Float64Array(mem(), physicsPtr, physicsCount * 12).slice();
+  ex.hua_free(physicsPtr, 36 * 12 * 8);
+  ok('declared SI readings stay Unknown', physicsCount === 36 && Number.isNaN(physics[35 * 12]) && physics[35 * 12 + 2] === 4);
+  ok('duplicate declaration refused', declare(wd, source) === -4);
+  ok('built-in declaration name refused', declare(wd, 'name = stone\nkind = solid\n') === -4);
+  ok('bad declaration refused', declare(wd, 'name = bad\nkind = plasma\n') === -3);
+
+  // Canonical declaration reads are the client's source of truth. Querying a
+  // short buffer must report the required size without writing a prefix.
+  const canonical = 'name = abi-solid\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\n'
+    + 'conductivity = 0\nheat_capacity = 128\nemissive = 0\nflammable = 0\n';
+  const canonicalBytes = new TextEncoder().encode(canonical);
+  ok('world declaration count excludes built-ins', ex.hua_world_declaration_count(wd) === 1);
+  const needed = ex.hua_world_declaration_source(wd, 0, 0, 0);
+  ok('declaration source size query', needed === canonicalBytes.length);
+  const shortPtr = ex.hua_alloc(4);
+  new Uint8Array(mem(), shortPtr, 4).fill(0xa5);
+  const shortResult = ex.hua_world_declaration_source(wd, 0, shortPtr, 4);
+  const shortBytes = new Uint8Array(mem(), shortPtr, 4).slice();
+  ex.hua_free(shortPtr, 4);
+  ok('short declaration buffer writes nothing', shortResult === needed && shortBytes.every((b) => b === 0xa5));
+  const sourcePtr = ex.hua_alloc(needed);
+  const written = ex.hua_world_declaration_source(wd, 0, sourcePtr, needed);
+  const actualSource = new TextDecoder().decode(new Uint8Array(mem(), sourcePtr, needed).slice());
+  ex.hua_free(sourcePtr, needed);
+  ok('canonical declaration source round-trip', written === needed && actualSource === canonical);
+  ok('invalid declaration index refused', ex.hua_world_declaration_source(wd, 99, 0, 0) === -1);
+
+  alignWorld(wd);
+  const sealedHash = u64(ex.hua_state_hash(wd));
+  const sealed = saveBytes(wd);
+  ok('declared save uses HUA4', String.fromCharCode(...sealed.slice(0, 4)) === 'HUA4');
+  const restored = newWorld(12345);
+  ok('declared save loads', loadBytes(restored, sealed) === 1);
+  alignWorld(restored);
+  ok('declared cell and table survive load', ex.hua_get_block(restored, 0, SKY, 0) === id
+    && ex.hua_world_block_count(restored) === 36);
+  ok('declared save/load preserves full state hash', u64(ex.hua_state_hash(restored)) === sealedHash);
+  const tampered = sealed.slice();
+  const at = findBytes(tampered, new TextEncoder().encode('hardness = 90'));
+  ok('declaration fixture is present', at >= 0);
+  if (at >= 0) tampered[at + 'hardness = 90'.length - 1] = '1'.charCodeAt(0);
+  const beforeCount = ex.hua_world_block_count(restored);
+  ok('tampered declaration is refused atomically', loadBytes(restored, tampered) === 0
+    && ex.hua_world_block_count(restored) === beforeCount
+    && ex.hua_get_block(restored, 0, SKY, 0) === id);
+  ex.hua_world_free(restored);
+  ex.hua_world_free(wd);
 }
 
 // Determinism: same seed -> same hash of resident world; different seed differs.
@@ -279,6 +412,29 @@ ex.hua_world_free(w);
   for (let i = 0; i < 120; i++) ex.hua_tick(wn, 1);
   ok('seed without soil/water does not grow', ex.hua_get_block(wn, 4, ny + 4, 4) === 22);
   ex.hua_world_free(wn);
+}
+
+// V5 soil is explicit ABI state and persists through the soil-aware save.
+{
+  const ws = newWorld(7);
+  const sy = 60;
+  ex.hua_set_block(ws, 5, sy, 5, 2); // dirt
+  ok('V5 soil ABI writes fertility and moisture', ex.hua_set_soil(ws, 5, sy, 5, 201, 77) === 1);
+  const soil = ex.hua_alloc(2);
+  ok('V5 soil ABI reads back', ex.hua_get_soil(ws, 5, sy, 5, soil) === 1
+    && new Uint8Array(mem(), soil, 2)[0] === 201 && new Uint8Array(mem(), soil, 2)[1] === 77);
+  ex.hua_free(soil, 2);
+  const bytes = saveBytes(ws);
+  ok('changed soil uses HUA5', String.fromCharCode(...bytes.slice(0, 4)) === 'HUA5');
+  const wl = newWorld(7);
+  ok('HUA5 soil save loads', loadBytes(wl, bytes) === 1);
+  const restored = ex.hua_alloc(2);
+  ex.hua_get_soil(wl, 5, sy, 5, restored);
+  ok('HUA5 restores exact soil state', new Uint8Array(mem(), restored, 2)[0] === 201
+    && new Uint8Array(mem(), restored, 2)[1] === 77);
+  ex.hua_free(restored, 2);
+  ex.hua_world_free(ws);
+  ex.hua_world_free(wl);
 }
 
 // Nothing from nothing: a cell that moved must not undergo its old contents' laws,
@@ -604,10 +760,13 @@ ex.hua_world_free(w);
   platform(w, 0, 0, SKY, 2);
   ex.hua_set_block(w, 0, SKY + 1, 0, 22);
   ex.hua_tick(w, 400);
-  ok('a seed grows with nobody near', [21, 23, 24].includes(ex.hua_get_block(w, 0, SKY + 1, 0)));
+  ok('a seed grows into a tree with nobody near', ex.hua_get_block(w, 0, SKY + 1, 0) === 6);
+  // Mature wood does not fall when its soil is dug. Put a sapling back to
+  // pin the pre-existing support rule without confusing it with a tree trunk.
+  ex.hua_set_block(w, 0, SKY + 1, 0, 21);
   ex.hua_set_block(w, 0, SKY, 0, 0);
   ex.hua_tick(w, 2);
-  ok('grass goes with the ground dug from under it', ex.hua_get_block(w, 0, SKY + 1, 0) === 0);
+  ok('a sapling goes with the ground dug from under it', ex.hua_get_block(w, 0, SKY + 1, 0) === 0);
   ex.hua_world_free(w);
 }
 

@@ -22,7 +22,7 @@ From the brief, made concrete:
 | **Matter** | Blocks with composition, phase, structure, properties. | Stone, water, wood, ore, sand. |
 | **Energy** | Heat + light stored per block, transferred by conduction and radiation. | Lava heats stone; fire heats air. |
 | **Interactions** | Adjacency rules: reactions, forces, dependencies, constraints, and pulse transduction. | Fire + wood → burn; water + lava → steam + stone; fire + signal → a level that thins as it travels. |
-| **Life** | Growth and replication under conditions (light, water, soil). | Seeds become plants; plants spread. |
+| **Life** | Growth and replication under conditions (light, water, fertile soil, viable temperature), with explicit per-cell moisture and mature-plant competition. | Seeds become plants; growth absorbs neighbouring water or spends soil moisture; plants spread only through the same gate. |
 | **Information** | *Third pass built.* `SIGNAL` carries a level 0..15 in `data[]`, `GATE` counts two pulses, `LAMP` answers one; fire and lava are the sources (15); `闩` LATCH is a rising-edge one-bit memory (D33); `计` COUNTER is a two-bit rising-edge counter whose high bit divides a full input cycle by four and holds between edges (D42). The level and the count are state, saved and hashed. Registers beyond two bits, branching composition and automation are not built yet. | A latch holds its bit between pulses and drives a lamp chain; a counter divides the pulse rate by four. |
 | **Time** | A fixed integer tick; causality is the tick order. | Deterministic replay. |
 
@@ -96,7 +96,7 @@ Each rule is a function of a block and its 6 (or 26) neighbours.
 | **Fire death** | Fire with no fuel, or adjacent to water | Extinguishes; may leave smoke/ember. |
 | **Information** | Adjacent pulse source, line, gate or lamp | A pulse feeds 15 at a source, thins one cell; a gate opens at two; a lamp lights on one. |
 | **Cooling** | Hot block adjacent to cold/space | Loses heat; lava → stone/obsidian. |
-| **Growth** | Seed on soil, with water and light, after N ticks | Grows a plant; may spread a seed. |
+| **Growth** | Seed on fertile DIRT/GRASS, with water or stored moisture, effective light and 273–323 K, after N ticks | Grows a plant; absorbs adjacent WATER or spends soil moisture; may spread a seed through the same gate. Bare stone is sterile. |
 
 **The design principle:** you do not create a forest. You create a condition under which forests
 grow. An outcome that fails to emerge is a bug in the kit, not a missing asset.

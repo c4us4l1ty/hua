@@ -35,16 +35,16 @@ No rung may be skipped; a rung is not "done" until its gate passes.
 | Rung | What it adds | Gate (falsifiable) |
 | --- | --- | --- |
 | **H0 — Boot** | Project scaffold; wasm loads; a flat test world renders; a debug overlay shows fps + tick. | Page renders a chunk at ≥ 30 fps in the preview; wasm is the state source. |
-| **H1 — Terrain** | Procedural worldgen: heightmap, stone/dirt/sand, water, caves, ores, trees. | A fresh seed produces a varied world; the same seed reproduces it exactly. |
+| **H1 — Terrain** | Procedural worldgen: heightmap, stone/dirt/sand, water, caves, ores, and the seven composed arrival spruces; other adult trees grow from seeds. | A fresh seed produces a varied world; the same seed reproduces it exactly. |
 | **H2 — Body** | First-person controller: walk, jump, gravity, AABB collision, mouse look. | The player can walk, jump, and not fall through the floor. |
 | **H3 — Hand** | Raycast break/place, hotbar inventory, block highlight. | Mine a block → it enters the hotbar; place it → it appears in the world. |
 | **H4 — Meshing** | Chunked, face-culled, AO-baked meshing; one draw call per chunk; frustum culling. | Frame time within budget at the target render distance. |
 | **H5 — Elements** | Fire, water flow, lava, heat diffusion, phase change, gravity. | The P1/P2 tests above pass. |
 | **H6 — Light** | Sun + block light, day/night cycle, sky, fog. | Night is dark; lava and fire emit light; the sun moves. |
-| **H7 — Life** | Plant growth under light + water + soil; spread. | A seed planted in the right conditions grows; in the wrong ones it does not. |
+| **H7 — Life** | Plant growth under effective light + water/stored moisture + fertile soil + viable temperature; mature-plant competition, spread, and seed → sapling → complete tree growth. | A seed planted in the right conditions grows a trunk-and-canopy tree and depletes neighbouring water; dry, dark, hot/cold, or bare-stone plots do not grow. |
 | **H8 — Persistence** | Save/load (seed + chunk deltas) to IndexedDB; player state. | P5 passes. |
 | **H9 — Polish** | Particles, procedural audio, mobile touch controls, menus, settings. | Playable on a phone-sized viewport; a first-time player can start without instructions. |
-| **H10 — Sparse saves** | A save stores only the cells that differ from the land the seed grows; the dense record remains as fallback and for backward compatibility. | A built-upon world (~50 touched chunks) saves in kilobytes through IndexedDB and reads back whole after a reload. Measured: 2,390 bytes where dense wrote 402,036. |
+| **H10 — Sparse saves** | A save stores only the cells that differ from the land the seed grows; explicit non-default soil has sparse HUA5 records, while the dense record remains as fallback and for backward compatibility. | A built-upon world (~50 touched chunks) saves in kilobytes through IndexedDB and reads back whole after a reload. Measured: 2,390 bytes where dense wrote 402,036. |
 
 **H0–H4 are Day 1. H5–H7 are Day 2. H8–H9 are Day 3. H10 followed when the save audit demanded it.** See [`BUILD-PLAN.md`](BUILD-PLAN.md).
 

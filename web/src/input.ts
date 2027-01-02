@@ -54,7 +54,7 @@ export class InputManager {
   private moveStartX = 0;
   private moveStartY = 0;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, private palette: () => readonly number[] = () => PALETTE) {
     this.canvas = canvas;
     this.stickKnob = document.getElementById('stick-knob');
 
@@ -188,7 +188,8 @@ export class InputManager {
   }
 
   selectSlot(i: number): void {
-    const n = PALETTE.length;
+    const n = this.palette().length;
+    if (n === 0) return;
     this.currentSlot = ((i % n) + n) % n;
     this.onSelectSlot(this.currentSlot);
   }

@@ -5,8 +5,11 @@
 
 use crate::physics::{Quantity, Source};
 
-/// Number of block ids. Ids are `0..BLOCK_COUNT`.
+/// Number of built-in block ids. Declared rows append after these.
 pub const BLOCK_COUNT: usize = 35;
+/// The byte representation used by mesh vertices, events and HUA cell records
+/// caps the whole table at 256 rows (ids 0..=255).
+pub const MAX_MATERIALS: usize = 256;
 
 // ---------------------------------------------------------------- block ids
 pub const AIR: u16 = 0;
@@ -431,7 +434,9 @@ const LATENT_BASALT_FUSION: Quantity =
 const LATENT_SILICA_FUSION: Quantity =
     Quantity::assumed_static(1.5e5, "J kg^-1", 5.0e4, "silica-fusion-enthalpy-game-approximation");
 
-pub static MATS: [Mat; BLOCK_COUNT] = [
+/// The built-in rows. Every `World` starts with a copy of this table in
+/// `World::mats` (V1); declared rows append to that copy, never to this static.
+pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
     // air
     m(false, false, false, false, KIND_SOLID, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(air_physical()),
@@ -545,17 +550,25 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-register-approximation")),
 ];
 
+/// A fresh world's material table: the built-in rows, owned by the world.
+/// Declared rows append to this copy (V2+); the static table never changes.
+pub fn builtin_mats() -> Vec<Mat> {
+    BUILTIN_MATS.to_vec()
+}
+
+/// Look up a row in a world's material table. An out-of-range id is refused by
+/// `World::set_block` before it can be stored; reading AIR is always safe.
 #[inline]
-pub fn mat(id: u16) -> &'static Mat {
-    &MATS[id as usize]
+pub fn mat(mats: &[Mat], id: u16) -> &Mat {
+    mats.get(id as usize).unwrap_or(&BUILTIN_MATS[AIR as usize])
 }
 
 /// A row's light-emission reading for one cell. Information rows are not
 /// material firelight: their `data` byte is the pulse level (0 = quiet, nonzero
 /// = lit); anything else uses the row's declared static emissive level.
 #[inline]
-pub fn row_glow(id: u16, data: u8) -> u8 {
-    let m = &MATS[id as usize];
+pub fn row_glow(mats: &[Mat], id: u16, data: u8) -> u8 {
+    let m = mat(mats, id);
     match m.kind {
         KIND_SIGNAL => u8::from(data != 0) * 4,
         KIND_GATE => u8::from(data != 0) * 7,
@@ -575,11 +588,11 @@ pub fn row_glow(id: u16, data: u8) -> u8 {
 
 /// Should the face between `self` and `neighbour` be drawn?
 #[inline]
-pub fn draw_face(self_id: u16, neighbor_id: u16) -> bool {
+pub fn draw_face(mats: &[Mat], self_id: u16, neighbor_id: u16) -> bool {
     if neighbor_id == self_id {
         return false;
     }
-    !MATS[neighbor_id as usize].opaque
+    !mat(mats, neighbor_id).opaque
 }
 
 /// Matter that nature shapes or grows. The mesher rounds it into landforms and
@@ -591,8 +604,8 @@ pub fn is_natural(id: u16) -> bool {
 
 /// Does light pass through this block (with the standard 1-per-step decay)?
 #[inline]
-pub fn light_transmits(id: u16) -> bool {
-    !MATS[id as usize].opaque
+pub fn light_transmits(mats: &[Mat], id: u16) -> bool {
+    !mat(mats, id).opaque
 }
 
 #[cfg(test)]
@@ -602,7 +615,7 @@ mod tests {
 
     #[test]
     fn every_row_has_explicit_si_provenance() {
-        for (id, row) in MATS.iter().enumerate() {
+        for (id, row) in BUILTIN_MATS.iter().enumerate() {
             let quantities = [
                 row.physical.density_kg_m3,
                 row.physical.specific_heat_j_kg_k,
@@ -644,7 +657,7 @@ mod tests {
         // typed in from memory — and the latent vapour enthalpy is derived at
         // the valley's T_sat. The fusion enthalpy stays Assumed by honesty:
         // the cited method has no solid phase, so no number is invented.
-        let w = &MATS[WATER as usize].physical;
+        let w = &BUILTIN_MATS[WATER as usize].physical;
         assert_eq!(w.density_kg_m3.value(), 998.2071504679437);
         assert_eq!(w.specific_heat_j_kg_k.value(), 4184.0509245230505);
         assert_eq!(w.thermal_conductivity_w_m_k.value(), 5.980123555234505e-1);
@@ -664,7 +677,7 @@ mod tests {
         // D40: steam's density/cp/k are derived from the cited EOS where the
         // row actually lives (400 K / 1 atm); the ice Ih density follows the
         // quoted CRC convention band (quoted, not re-derived).
-        let steam = &MATS[STEAM as usize].physical;
+        let steam = &BUILTIN_MATS[STEAM as usize].physical;
         assert_eq!(steam.density_kg_m3.value(), 0.5549439034904987);
         assert_eq!(steam.specific_heat_j_kg_k.value(), 2009.2902478486992);
         assert_eq!(steam.thermal_conductivity_w_m_k.value(), 2.683028972628991e-2);
@@ -672,13 +685,13 @@ mod tests {
             assert!(matches!(q.prov(), Prov::Derived { .. }), "steam must carry the cited derivation");
         }
         assert!(matches!(steam.emissivity.prov(), Prov::Unknown));
-        assert_eq!(MATS[ICE as usize].physical.density_kg_m3.value(), 916.7);
-        assert!(matches!(MATS[ICE as usize].physical.density_kg_m3.prov(), Prov::Assumed { .. }));
+        assert_eq!(BUILTIN_MATS[ICE as usize].physical.density_kg_m3.value(), 916.7);
+        assert!(matches!(BUILTIN_MATS[ICE as usize].physical.density_kg_m3.prov(), Prov::Assumed { .. }));
     }
 
     #[test]
     fn every_declared_transition_declares_its_latent_heat() {
-        for (id, row) in MATS.iter().enumerate() {
+        for (id, row) in BUILTIN_MATS.iter().enumerate() {
             if row.melt > 0 && row.melt_to != 0 {
                 let q = row.physical.latent_fusion_j_kg;
                 assert!(!matches!(q.prov(), Prov::Unknown), "row {id} melt without latent fusion");
@@ -703,14 +716,14 @@ mod tests {
 
     #[test]
     fn water_ice_and_steam_carry_the_standard_latent_values() {
-        let w = &MATS[WATER as usize].physical;
+        let w = &BUILTIN_MATS[WATER as usize].physical;
         assert_eq!(w.latent_fusion_j_kg.value(), 3.34e5);
         assert_eq!(w.latent_vaporisation_j_kg.value(), 2.2695248e6);
-        assert_eq!(MATS[ICE as usize].physical.latent_fusion_j_kg.value(), 3.34e5);
-        assert_eq!(MATS[STEAM as usize].physical.latent_vaporisation_j_kg.value(), 2.2695248e6);
+        assert_eq!(BUILTIN_MATS[ICE as usize].physical.latent_fusion_j_kg.value(), 3.34e5);
+        assert_eq!(BUILTIN_MATS[STEAM as usize].physical.latent_vaporisation_j_kg.value(), 2.2695248e6);
         // Rows without transitions carry Unknown latents, not invented numbers.
-        assert!(matches!(MATS[GLASS as usize].physical.latent_fusion_j_kg.prov(), Prov::Unknown));
-        assert!(matches!(MATS[STONE as usize].physical.latent_vaporisation_j_kg.prov(), Prov::Unknown));
+        assert!(matches!(BUILTIN_MATS[GLASS as usize].physical.latent_fusion_j_kg.prov(), Prov::Unknown));
+        assert!(matches!(BUILTIN_MATS[STONE as usize].physical.latent_vaporisation_j_kg.prov(), Prov::Unknown));
     }
 
     #[test]
@@ -720,11 +733,11 @@ mod tests {
         // this world until a source revision is pinned and recorded. The
         // guard is global on purpose: an Assumed row silently relabelled as a
         // measurement is exactly the failure this test exists to catch.
-        let water = &MATS[WATER as usize].physical;
+        let water = &BUILTIN_MATS[WATER as usize].physical;
         assert!(matches!(water.density_kg_m3.prov(), Prov::Derived { .. }));
         assert!(matches!(water.specific_heat_j_kg_k.prov(), Prov::Derived { .. }));
         assert!(matches!(water.thermal_conductivity_w_m_k.prov(), Prov::Derived { .. }));
-        for (id, row) in MATS.iter().enumerate() {
+        for (id, row) in BUILTIN_MATS.iter().enumerate() {
             let quantities = [
                 row.physical.density_kg_m3,
                 row.physical.specific_heat_j_kg_k,
@@ -742,29 +755,29 @@ mod tests {
                 }
             }
         }
-        assert!(matches!(MATS[AIR as usize].physical.emissivity.prov(), Prov::Unknown));
-        assert!(matches!(MATS[FIRE as usize].physical.emissivity.prov(), Prov::Unknown));
-        assert!(matches!(MATS[STEAM as usize].physical.emissivity.prov(), Prov::Unknown));
+        assert!(matches!(BUILTIN_MATS[AIR as usize].physical.emissivity.prov(), Prov::Unknown));
+        assert!(matches!(BUILTIN_MATS[FIRE as usize].physical.emissivity.prov(), Prov::Unknown));
+        assert!(matches!(BUILTIN_MATS[STEAM as usize].physical.emissivity.prov(), Prov::Unknown));
     }
 
     #[test]
     fn legacy_heat_calibration_is_unchanged() {
-        assert_eq!(MATS[WATER as usize].conductivity, 80);
-        assert_eq!(MATS[WATER as usize].heat_capacity, 255);
-        assert_eq!(MATS[STONE as usize].conductivity, 60);
-        assert_eq!(MATS[STONE as usize].heat_capacity, 128);
+        assert_eq!(BUILTIN_MATS[WATER as usize].conductivity, 80);
+        assert_eq!(BUILTIN_MATS[WATER as usize].heat_capacity, 255);
+        assert_eq!(BUILTIN_MATS[STONE as usize].conductivity, 60);
+        assert_eq!(BUILTIN_MATS[STONE as usize].heat_capacity, 128);
     }
 
     #[test]
     fn conductivity_ordering_is_physical_for_the_declared_bulk_values() {
-        let k = |id| MATS[id as usize].physical.thermal_conductivity_w_m_k.value();
+        let k = |id| BUILTIN_MATS[id as usize].physical.thermal_conductivity_w_m_k.value();
         assert!(k(IRON) > k(STONE));
         assert!(k(STONE) > k(LOG));
         assert!(k(LOG) > k(AIR));
         let water_alpha = thermal_diffusivity(
-            MATS[WATER as usize].physical.thermal_conductivity_w_m_k.value(),
-            MATS[WATER as usize].physical.density_kg_m3.value(),
-            MATS[WATER as usize].physical.specific_heat_j_kg_k.value(),
+            BUILTIN_MATS[WATER as usize].physical.thermal_conductivity_w_m_k.value(),
+            BUILTIN_MATS[WATER as usize].physical.density_kg_m3.value(),
+            BUILTIN_MATS[WATER as usize].physical.specific_heat_j_kg_k.value(),
         );
         assert!(water_alpha > 0.0 && water_alpha.is_finite());
     }
@@ -772,29 +785,29 @@ mod tests {
     #[test]
     fn information_rows_are_data_transducers_not_static_glow() {
         for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT, REGISTER] {
-            let row = &MATS[id as usize];
+            let row = &BUILTIN_MATS[id as usize];
             assert_eq!(row.emissive, 0);
-            assert_eq!(row_glow(id, 0), 0);
+            assert_eq!(row_glow(&BUILTIN_MATS, id, 0), 0);
         }
-        assert!(row_glow(SIGNAL, 1) > 0);
-        assert!(row_glow(GATE, 1) > 0);
-        assert!(row_glow(LAMP, 1) > 0);
-        assert!(row_glow(LATCH, 1) > 0);
-        assert!(row_glow(COUNTER, 2) > 0);
-        assert!(row_glow(NOT, 1) > 0);
-        assert_eq!(row_glow(NOT, 0), 0, "a dark inverter does not glow");
-        assert!(MATS[NOT as usize].kind == KIND_NOT);
-        assert!(MATS[SIGNAL as usize].kind == KIND_SIGNAL);
-        assert!(MATS[LAMP as usize].kind == KIND_LAMP);
-        assert!(MATS[GATE as usize].kind == KIND_GATE);
-        assert!(MATS[LATCH as usize].kind == KIND_LATCH);
-        assert!(MATS[COUNTER as usize].kind == KIND_COUNTER);
+        assert!(row_glow(&BUILTIN_MATS, SIGNAL, 1) > 0);
+        assert!(row_glow(&BUILTIN_MATS, GATE, 1) > 0);
+        assert!(row_glow(&BUILTIN_MATS, LAMP, 1) > 0);
+        assert!(row_glow(&BUILTIN_MATS, LATCH, 1) > 0);
+        assert!(row_glow(&BUILTIN_MATS, COUNTER, 2) > 0);
+        assert!(row_glow(&BUILTIN_MATS, NOT, 1) > 0);
+        assert_eq!(row_glow(&BUILTIN_MATS, NOT, 0), 0, "a dark inverter does not glow");
+        assert!(BUILTIN_MATS[NOT as usize].kind == KIND_NOT);
+        assert!(BUILTIN_MATS[SIGNAL as usize].kind == KIND_SIGNAL);
+        assert!(BUILTIN_MATS[LAMP as usize].kind == KIND_LAMP);
+        assert!(BUILTIN_MATS[GATE as usize].kind == KIND_GATE);
+        assert!(BUILTIN_MATS[LATCH as usize].kind == KIND_LATCH);
+        assert!(BUILTIN_MATS[COUNTER as usize].kind == KIND_COUNTER);
         // The latch remembers in bit 0 only; glow follows the remembered bit.
-        assert_eq!(row_glow(LATCH, 0b010), 0, "edge memory alone does not glow");
-        assert!(row_glow(LATCH, 0b001) > 0, "the remembered bit glows");
+        assert_eq!(row_glow(&BUILTIN_MATS, LATCH, 0b010), 0, "edge memory alone does not glow");
+        assert!(row_glow(&BUILTIN_MATS, LATCH, 0b001) > 0, "the remembered bit glows");
         // The counter's edge memory (bit 3) never glows; its high count bit does.
-        assert_eq!(row_glow(COUNTER, 0b1000), 0, "edge memory alone does not glow");
-        assert_eq!(row_glow(COUNTER, 0b0001), 0, "a lone count bit does not glow");
-        assert!(row_glow(COUNTER, 0b0010) > 0, "the high count bit (the divider's output) glows");
+        assert_eq!(row_glow(&BUILTIN_MATS, COUNTER, 0b1000), 0, "edge memory alone does not glow");
+        assert_eq!(row_glow(&BUILTIN_MATS, COUNTER, 0b0001), 0, "a lone count bit does not glow");
+        assert!(row_glow(&BUILTIN_MATS, COUNTER, 0b0010) > 0, "the high count bit (the divider's output) glows");
     }
 }

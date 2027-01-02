@@ -7,9 +7,11 @@
 //! length-delimited canonical declaration section, and an integrity digest.
 //! HUA5 is used only when explicit V5 soil state differs from deterministic
 //! generation; it retains the HUA4 declaration layout and adds sparse soil
-//! records. Ordinary built-in-only and declared saves therefore remain
-//! byte-for-byte HUA3/HUA4. All readers are supported, and every record is
-//! validated before the destination world changes.
+//! records. HUA6 additionally persists V7/V8 auxiliary face/age state when it
+//! differs from the zero default. Ordinary built-in-only and declared saves
+//! therefore remain byte-for-byte HUA3/HUA4/HUA5 as appropriate. All readers
+//! are supported, and every record is validated before the destination world
+//! changes.
 
 use crate::blocks::{BLOCK_COUNT, Mat, MAX_MATERIALS, DIRT, GRASS};
 use crate::declare::{declare, Declared};
@@ -23,6 +25,8 @@ const DECLARED_MAGIC: &[u8; 4] = b"HUA4";
 /// HUA5 adds explicit sparse soil state only when it differs from generation.
 /// Its common header and declaration section retain the HUA4 layout.
 const SOIL_MAGIC: &[u8; 4] = b"HUA5";
+/// HUA6 adds sparse V7/V8 auxiliary state (face masks and organic ages).
+const AUX_MAGIC: &[u8; 4] = b"HUA6";
 const HEADER: usize = 40;
 /// HUA4 header: common fields through byte 35, chunk count at 36, declaration
 /// count at 40, section length (u64) at 44, section digest (u64) at 52.
@@ -34,6 +38,8 @@ const RECORD: usize = 12 + CHUNK_VOL * 2;
 const SPARSE: i32 = 0x5341_5250; // "SARP"
 /// A HUA5-only record: index, fertility and moisture for changed soil cells.
 const SOIL_SPARSE: i32 = 0x534f_4952; // "SOIR"
+/// A HUA6-only record: index and auxiliary value for changed cells.
+const AUX_SPARSE: i32 = 0x4155_5850; // "AUXP"
 /// Above this many changed cells a chunk writes dense; below it, sparse.
 const SPARSE_MAX: usize = 1024;
 
@@ -45,6 +51,7 @@ const HAND: u16 = 0x8000;
 
 type CellRecord = (i32, i32, i32, Vec<(u16, u16)>);
 type SoilRecord = (i32, i32, i32, Vec<(u16, u8, u8)>);
+type AuxRecord = (i32, i32, i32, Vec<(u16, u16)>);
 
 #[inline]
 fn i32_at(bytes: &[u8], at: usize) -> Option<i32> {
@@ -176,8 +183,14 @@ impl World {
                 c.soil_fertility[i] != fertility || c.soil_moisture[i] != moisture
             })
         });
+        let aux_aware = modified.iter().any(|&(cx, cy, cz)| {
+            let Some(s) = slot_index(cx, cy, cz) else { return false };
+            self.chunks[s].as_ref().is_some_and(|c| c.aux.iter().any(|&v| v != 0))
+        });
         let mut out = Vec::with_capacity(64 + 8192 * 16);
-        out.extend_from_slice(if soil_aware {
+        out.extend_from_slice(if aux_aware {
+            AUX_MAGIC
+        } else if soil_aware {
             SOIL_MAGIC
         } else if has_declarations {
             DECLARED_MAGIC
@@ -203,7 +216,7 @@ impl World {
         // The chunk count keeps its HUA3 offset in both formats.
         let records_at = out.len();
         out.extend_from_slice(&[0u8; 4]);
-        if soil_aware || has_declarations {
+        if soil_aware || aux_aware || has_declarations {
             let section = encode_declarations(&self.declarations);
             out.extend_from_slice(&(self.declarations.len() as u32).to_le_bytes());
             out.extend_from_slice(&(section.len() as u64).to_le_bytes());
@@ -247,6 +260,7 @@ impl World {
             let pristine = self.pristine[s].as_ref().unwrap();
             let mut diffs: Vec<(u16, u16)> = Vec::new();
             let mut soil_diffs: Vec<(u16, u8, u8)> = Vec::new();
+            let mut aux_diffs: Vec<(u16, u16)> = Vec::new();
             for i in 0..CHUNK_VOL {
                 let cell = cell_at(i, c);
                 let pure = pristine.blocks[i] | ((pristine.data[i] as u16) << 8 & AGE);
@@ -260,13 +274,19 @@ impl World {
                 if c.soil_fertility[i] != default_fertility || c.soil_moisture[i] != default_moisture {
                     soil_diffs.push((i as u16, c.soil_fertility[i], c.soil_moisture[i]));
                 }
+                if c.aux[i] != 0 {
+                    aux_diffs.push((i as u16, c.aux[i]));
+                }
             }
-            if diffs.is_empty() && soil_diffs.is_empty() {
+            if diffs.is_empty() && soil_diffs.is_empty() && aux_diffs.is_empty() {
                 // Changed and changed back: the land itself is the save.
                 continue;
             }
             if !soil_diffs.is_empty() && !soil_aware {
                 return Vec::new(); // never silently discard non-default soil
+            }
+            if !aux_diffs.is_empty() && !aux_aware {
+                return Vec::new(); // never silently discard face/age state
             }
             if !diffs.is_empty() {
                 written += 1;
@@ -301,6 +321,18 @@ impl World {
                     out.extend_from_slice(&[fertility, moisture]);
                 }
             }
+            if !aux_diffs.is_empty() {
+                written += 1;
+                out.extend_from_slice(&AUX_SPARSE.to_le_bytes());
+                out.extend_from_slice(&cx.to_le_bytes());
+                out.extend_from_slice(&cy.to_le_bytes());
+                out.extend_from_slice(&cz.to_le_bytes());
+                out.extend_from_slice(&(aux_diffs.len() as u16).to_le_bytes());
+                for (i, value) in aux_diffs {
+                    out.extend_from_slice(&i.to_le_bytes());
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
         }
         out[records_at..records_at + 4].copy_from_slice(&written.to_le_bytes());
         out
@@ -332,8 +364,9 @@ impl World {
         let is_hua3 = &bytes[..4] == MAGIC;
         let is_hua4 = &bytes[..4] == DECLARED_MAGIC;
         let is_hua5 = &bytes[..4] == SOIL_MAGIC;
-        if !is_hua3 && !is_hua4 && !is_hua5
-            || ((is_hua4 || is_hua5) && bytes.len() < DECLARED_HEADER)
+        let is_hua6 = &bytes[..4] == AUX_MAGIC;
+        if !is_hua3 && !is_hua4 && !is_hua5 && !is_hua6
+            || ((is_hua4 || is_hua5 || is_hua6) && bytes.len() < DECLARED_HEADER)
         {
             return false;
         }
@@ -344,7 +377,7 @@ impl World {
         };
         // Parse declarations and all chunk records into local state first.
         // Nothing below this point mutates `self` until every check passes.
-        let (declarations, mats, mut pos) = if is_hua4 || is_hua5 {
+        let (declarations, mats, mut pos) = if is_hua4 || is_hua5 || is_hua6 {
             let declaration_count = match u32_at(bytes, 40) {
                 Some(count) => count as usize,
                 None => return false,
@@ -376,13 +409,14 @@ impl World {
 
         let mut records: Vec<CellRecord> = Vec::with_capacity(record_count.min(4096));
         let mut soil_records: Vec<SoilRecord> = Vec::new();
+        let mut aux_records: Vec<AuxRecord> = Vec::new();
         for _ in 0..record_count {
             let tag = match i32_at(bytes, pos) {
                 Some(tag) => tag,
                 None => return false,
             };
             if tag == SOIL_SPARSE {
-                if !is_hua5 {
+                if !is_hua5 && !is_hua6 {
                     return false;
                 }
                 let Some(header_end) = pos.checked_add(18) else { return false };
@@ -412,6 +446,38 @@ impl World {
                 }
                 pos = record_end;
                 soil_records.push((cx, cy, cz, soil));
+            } else if tag == AUX_SPARSE {
+                if !is_hua6 {
+                    return false;
+                }
+                let Some(header_end) = pos.checked_add(18) else { return false };
+                if header_end > bytes.len() {
+                    return false;
+                }
+                let (cx, cy, cz) = match (i32_at(bytes, pos + 4), i32_at(bytes, pos + 8), i32_at(bytes, pos + 12)) {
+                    (Some(cx), Some(cy), Some(cz)) => (cx, cy, cz),
+                    _ => return false,
+                };
+                let n = u16::from_le_bytes([bytes[pos + 16], bytes[pos + 17]]) as usize;
+                if n == 0 || n > CHUNK_VOL {
+                    return false;
+                }
+                let record_end = match header_end.checked_add(n.checked_mul(4).unwrap_or(usize::MAX)) {
+                    Some(end) if end <= bytes.len() => end,
+                    _ => return false,
+                };
+                let mut aux = Vec::with_capacity(n);
+                for k in 0..n {
+                    let at = header_end + k * 4;
+                    let i = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                    let value = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
+                    if i as usize >= CHUNK_VOL {
+                        return false;
+                    }
+                    aux.push((i, value));
+                }
+                pos = record_end;
+                aux_records.push((cx, cy, cz, aux));
             } else if tag == SPARSE {
                 let Some(header_end) = pos.checked_add(18) else { return false };
                 if header_end > bytes.len() {
@@ -464,9 +530,9 @@ impl World {
                 records.push((cx, cy, cz, cells));
             }
         }
-        // HUA4/HUA5 are length-delimited end to end; HUA3 retains its
+        // HUA4/HUA5/HUA6 are length-delimited end to end; HUA3 retains its
         // historical tolerance of trailing bytes for existing saves.
-        if (is_hua4 || is_hua5) && pos != bytes.len() {
+        if (is_hua4 || is_hua5 || is_hua6) && pos != bytes.len() {
             return false;
         }
 
@@ -513,6 +579,9 @@ impl World {
         }
         self.queued.clear();
         self.hot.clear();
+        for epoch in &mut self.organic_epochs {
+            epoch.clear();
+        }
         self.pending_info.clear();
         self.events.clear();
         // The ledger belongs to the previous world's history. HUA saves do not
@@ -521,6 +590,10 @@ impl World {
         self.ledger = crate::ledger::Ledger::ZERO;
         self.shape_land();
 
+        // Keep the final awake overlay separate from the worklist. A duplicate
+        // chunk record is last-write-wins for cells, so an earlier record must
+        // not leave a cell queued after a later record clears its AWAKE bit.
+        let mut awake_records: BTreeMap<(i32, i32, i32), [u64; CHUNK_VOL / 64]> = BTreeMap::new();
         for (cx, cy, cz, cells) in records {
             // Records from elsewhere in a torn save are skipped whole, awake
             // cells and all, rather than queued at their bogus coordinates.
@@ -529,10 +602,14 @@ impl World {
             // Sparse records patch the generated chunk in place; dense ones
             // replace it whole. They are the same list of cells.
             let mut c = self.chunks[s].take().unwrap();
+            let key = (cx, cy, cz);
             if cells.len() == CHUNK_VOL {
                 // A dense record replaces the chunk whole, as HUA3 loaded it.
                 c.shaped = [0; CHUNK_VOL / 64];
+                c.aux.fill(0);
+                awake_records.insert(key, [0; CHUNK_VOL / 64]);
             }
+            let awake = awake_records.entry(key).or_insert([0; CHUNK_VOL / 64]);
             for (i, cell) in cells {
                 let i = i as usize;
                 c.blocks[i] = cell & 0xff;
@@ -542,9 +619,11 @@ impl World {
                 c.temp_residual[i] = 0.0;
                 c.latent[i] = 0.0;
                 c.fuel[i] = 0.0;
+                let bit = 1u64 << (i % 64);
                 if cell & AWAKE != 0 {
-                    let (lx, ly, lz) = (i as i32 % CHUNK, i as i32 / (CHUNK * CHUNK), i as i32 / CHUNK % CHUNK);
-                    self.enqueue(cx * CHUNK + lx, cy * CHUNK + ly, cz * CHUNK + lz);
+                    awake[i / 64] |= bit;
+                } else {
+                    awake[i / 64] &= !bit;
                 }
             }
             // Rebuild the deterministic soil baseline after the final block
@@ -582,6 +661,33 @@ impl World {
             self.chunks[s] = Some(c);
             self.modified[s] = true;
         }
+        for (cx, cy, cz, aux) in aux_records {
+            let Some(s) = slot_index(cx, cy, cz) else { continue };
+            self.ensure_chunk(cx, cy, cz);
+            let mut c = self.chunks[s].take().unwrap();
+            for (i, value) in aux {
+                c.aux[i as usize] = value;
+            }
+            c.find_emitters(&self.mats);
+            self.chunks[s] = Some(c);
+            self.modified[s] = true;
+        }
+        // Commit the worklist only after every cell record has been applied.
+        // This is the same final-state rule as the block writes above and keeps
+        // duplicate records from resurrecting stale awake cells.
+        self.queued.clear();
+        for ((cx, cy, cz), bits) in awake_records {
+            for i in 0..CHUNK_VOL {
+                if bits[i / 64] >> (i % 64) & 1 == 0 {
+                    continue;
+                }
+                let lx = (i % CHUNK as usize) as i32;
+                let ly = (i / (CHUNK as usize * CHUNK as usize)) as i32;
+                let lz = (i / CHUNK as usize % CHUNK as usize) as i32;
+                self.enqueue(cx * CHUNK + lx, cy * CHUNK + ly, cz * CHUNK + lz);
+            }
+        }
+        self.rebuild_organic_cells();
         for cz in -(crate::world::WCZ / 2)..crate::world::WCZ / 2 {
             for cx in -(crate::world::WCX / 2)..crate::world::WCX / 2 {
                 if (0..crate::world::WCY).any(|cy| slot_index(cx, cy, cz).is_some_and(|s| self.modified[s])) {
@@ -834,5 +940,75 @@ mod tests {
         assert!(destination.load(&bytes));
         assert_eq!(destination.ledger, crate::ledger::Ledger::ZERO,
             "a loaded world must not inherit the previous world's account");
+    }
+
+    #[test]
+    fn v8_faces_and_v7_ages_round_trip_through_hua6() {
+        let mut a = fixture(12345);
+        a.set_block(0, SKY, 0, crate::blocks::LATCH);
+        assert!(a.set_facing(0, SKY, 0, [0, 0, 1]));
+        let faces = a.get_aux(0, SKY, 0);
+        a.set_block(1, SKY, 0, crate::blocks::LOG);
+        assert!(a.set_aux(1, SKY, 0, 0x0203));
+        settle(&mut a);
+        let hash = a.state_hash();
+        let bytes = a.save();
+        assert_eq!(&bytes[..4], b"HUA6", "nonzero auxiliary state needs HUA6");
+
+        let mut b = World::new(12345);
+        assert!(b.load(&bytes), "the HUA6 save must load");
+        align_residency(&mut b);
+        assert_eq!(b.get_aux(0, SKY, 0), faces);
+        assert_eq!(b.info_masks(0, SKY, 0), a.info_masks(0, SKY, 0));
+        assert_eq!(b.get_aux(1, SKY, 0), 0x0203, "the organic age survives");
+        assert_eq!(b.state_hash(), hash, "auxiliary state is part of the full hash");
+        assert_eq!(b.save(), bytes, "a loaded HUA6 save is stable");
+
+        // The load rebuilds the derived phase index, not just the bytes. Make
+        // the next step land on this log's phase and verify both ages advance.
+        let phase = b.organic_phase(1, SKY, 0) as u64;
+        b.tick = phase.wrapping_sub(1);
+        b.step();
+        assert_eq!(b.get_aux(1, SKY, 0), 0x0304, "loaded organic state resumes on its due tick");
+    }
+
+    #[test]
+    fn duplicate_records_leave_the_final_awake_queue() {
+        let mut source = fixture(12345);
+        source.set_block(0, SKY, 0, STONE);
+        let mut bytes = source.save();
+        assert_eq!(&bytes[..4], b"HUA3");
+        let record_at = HEADER;
+        assert_eq!(i32::from_le_bytes(bytes[record_at..record_at + 4].try_into().unwrap()), SPARSE);
+        let n = u16::from_le_bytes([bytes[record_at + 16], bytes[record_at + 17]]) as usize;
+        let record_end = record_at + 18 + n * 4;
+        let mut duplicate = bytes[record_at..record_end].to_vec();
+        for k in 0..n {
+            let at = 18 + k * 4 + 2;
+            let cell = u16::from_le_bytes([duplicate[at], duplicate[at + 1]]) & !AWAKE;
+            duplicate[at..at + 2].copy_from_slice(&cell.to_le_bytes());
+        }
+        bytes.extend_from_slice(&duplicate);
+        let count = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) + 1;
+        bytes[36..40].copy_from_slice(&count.to_le_bytes());
+
+        let mut loaded = World::new(1);
+        assert!(loaded.load(&bytes));
+        assert!(loaded.queued.is_empty(), "an earlier awake record must not survive the final record");
+    }
+
+    #[test]
+    fn data_only_writes_are_included_in_the_next_save() {
+        let mut w = fixture(12345);
+        let s = slot_index(0, 0, 0).unwrap();
+        assert!(!w.modified[s], "the fixture starts with an untouched chunk");
+        let before = w.save();
+        w.set_data(0, 1, 0, 1);
+        assert!(w.modified[s], "a data-only write must dirty the chunk");
+        let bytes = w.save();
+        assert_ne!(bytes, before, "the data delta must not disappear");
+        let mut loaded = World::new(1);
+        assert!(loaded.load(&bytes));
+        assert_eq!(loaded.get_data(0, 1, 0), 1, "the saved data byte survives");
     }
 }

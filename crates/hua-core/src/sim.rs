@@ -7,10 +7,13 @@
 
 use crate::blocks::*;
 use crate::ledger::Books;
-use crate::noise::hash01;
+use crate::noise::{hash01, hash3};
 use crate::world::{neighbors6, World, AMBIENT_K};
 
 const IGNITION_K: i16 = 520;
+/// V7 organic ages advance once per this many simulation ticks. Row periods
+/// count epochs, keeping their declared values in the existing byte budget.
+const ORGANIC_EPOCH_TICKS: u64 = 16;
 /// Ignore only numerical noise; fractional residuals preserve real small fluxes.
 const FLOOR: f64 = 1.0e-9;
 /// Cells inside this ambient band need not drive the warm worklist. Their
@@ -72,6 +75,12 @@ pub mod cause {
     pub const KINDLE: u8 = 4;
     /// Fire used up its fuel.
     pub const SPENT: u8 = 5;
+    /// V7 dead organic matter became ash and returned soil fertility.
+    pub const DECAY: u8 = 9;
+    /// V7 canopy matter became a dispersed seed (one cell for one cell).
+    pub const REPRODUCE: u8 = 10;
+    /// V7 crowding/shade thinned a plant into the decomposition path.
+    pub const THIN: u8 = 11;
     pub const QUENCH: u8 = 6;
     pub const GROW: u8 = 7;
     pub const DISPERSE: u8 = 8;
@@ -194,6 +203,7 @@ impl World {
         let old_glow = self.row_glow(id, old);
         let new_glow = self.row_glow(id, v);
         let mut relit_reach = 0u8;
+        let mut wrote = false;
         if let Some(c) = self.chunk_mut(cx, cy, cz) {
             let i = crate::world::lidx(lx, ly, lz);
             if (old_glow > 0) != (new_glow > 0) {
@@ -209,6 +219,15 @@ impl World {
                 relit_reach = old_glow.max(new_glow);
             }
             c.data[i] = v;
+            wrote = true;
+        }
+        if wrote {
+            // Data is saved state (pulse level, growth age, pressure), not a
+            // transient render hint. Without this mark a data-only simulation
+            // step can change the world while save() omits the whole chunk.
+            if let Some(s) = crate::world::slot_of(cx, cy, cz) {
+                self.modified[s] = true;
+            }
         }
         if relit_reach > 2 {
             self.mark_within(x, y, z, relit_reach as i32);
@@ -488,6 +507,16 @@ impl World {
         // Keep the neighbourhood of the player alive.
         self.enqueue_area(self.px, self.pz, 2);
 
+        // V7 organic life cycles are sparse and deterministic. The derived
+        // resident index avoids a full-grid scan and, unlike a self-enqueue
+        // every tick, keeps long-lived forests out of the hot worklist.
+        let organic_due: Vec<(i32, i32, i32)> = self.organic_epochs[(self.tick % ORGANIC_EPOCH_TICKS) as usize]
+            .iter()
+            .copied()
+            .collect();
+        // Due organic cells are processed after the ordinary pass below. They
+        // are not inserted into the physics worklist merely to advance an age.
+
         let cells: Vec<(i32, i32, i32)> = self.queued.iter().cloned().collect();
         self.queued.clear();
         for (x, y, z) in cells {
@@ -511,6 +540,17 @@ impl World {
             let sk = self.mat(self.get_block(x, y, z)).source_k;
             if sk > 0 {
                 self.hold_source(x, y, z, sk);
+            }
+        }
+
+        // Age and reproduce only after the ordinary thermal/information pass.
+        // This keeps an age-only tick from changing the physics worklist or its
+        // floating-point evaluation order; new matter waits until the next tick.
+        for (x, y, z) in organic_due {
+            let id = self.get_block(x, y, z);
+            let m = self.mat(id);
+            if m.decay_period > 0 || m.seed_period > 0 {
+                self.process_organic(x, y, z, id);
             }
         }
     }
@@ -711,7 +751,9 @@ impl World {
         if self.get_block(x, y, z) != id {
             return;
         }
-        if m.gravity {
+        let carried_seed = m.dispersal_gravity
+            && self.get_aux(x, y, z) & AUX_DISPERSED_SEED != 0;
+        if m.gravity || carried_seed {
             self.process_gravity(x, y, z, id);
             if self.get_block(x, y, z) != id {
                 return;
@@ -719,8 +761,10 @@ impl World {
         }
         if m.plant {
             self.process_plant(x, y, z, id);
+            if self.get_block(x, y, z) != id {
+                return;
+            }
         }
-
         // Ignition by adjacency and temperature.
         if m.flammable > 0 && self.get_temp(x, y, z) >= IGNITION_K {
             if self.adjacent_matches(x, y, z, FIRE) || self.adjacent_matches(x, y, z, LAVA) {
@@ -757,29 +801,42 @@ impl World {
         }
     }
 
-    /// The level `src` delivers to the cell `reader`, with direction: a
-    /// directed inverter outputs only toward its facing, and reads only from
-    /// the side opposite it, so it never hears its own output. Undirected
-    /// cells (no facing) behave as they always have.
-    fn feeds(&self, reader: (i32, i32, i32), src: (i32, i32, i32)) -> u8 {
+    /// Whether a face connects two information participants. Input and output
+    /// masks are independent, so a chain can turn a corner without making a
+    /// primitive read the output it just drove. Environmental heat sources have
+    /// no output mask; undirected rows retain the legacy all-face default.
+    fn connection_allowed(&self, reader: (i32, i32, i32), src: (i32, i32, i32)) -> bool {
         let (rx, ry, rz) = reader;
         let (sx, sy, sz) = src;
-        if self.mat(self.get_block(rx, ry, rz)).kind == KIND_NOT {
-            if let Some(f) = not_facing(self.get_data(rx, ry, rz)) {
-                if (sx, sy, sz) != (rx - f[0], ry - f[1], rz - f[2]) {
-                    return 0;
-                }
+        let rid = self.get_block(rx, ry, rz);
+        if is_information_kind(self.mat(rid).kind) {
+            let (input, _) = self.info_masks(rx, ry, rz);
+            let delta = [sx - rx, sy - ry, sz - rz];
+            if face_bit(delta).is_some_and(|bit| input & bit == 0) {
+                return false;
             }
         }
         let sid = self.get_block(sx, sy, sz);
-        let sd = self.get_data(sx, sy, sz);
-        if self.mat(sid).kind == KIND_NOT {
-            if let Some(f) = not_facing(sd) {
-                if (sx + f[0], sy + f[1], sz + f[2]) != (rx, ry, rz) {
-                    return 0;
-                }
+        if is_information_kind(self.mat(sid).kind) {
+            let (_, output) = self.info_masks(sx, sy, sz);
+            let delta = [rx - sx, ry - sy, rz - sz];
+            if face_bit(delta).is_some_and(|bit| output & bit == 0) {
+                return false;
             }
         }
+        true
+    }
+
+    /// The level `src` delivers to the cell `reader`, after the shared V8 face
+    /// law. A directed source drives only its output faces; a directed reader
+    /// accepts input only on its input faces.
+    fn feeds(&self, reader: (i32, i32, i32), src: (i32, i32, i32)) -> u8 {
+        if !self.connection_allowed(reader, src) {
+            return 0;
+        }
+        let (sx, sy, sz) = src;
+        let sid = self.get_block(sx, sy, sz);
+        let sd = self.get_data(sx, sy, sz);
         self.pulse_input(sid, sd)
     }
 
@@ -884,6 +941,9 @@ impl World {
         if kind == KIND_DISPLAY {
             let mut value = 0u8;
             for (nx, ny, nz) in neighbors6(x, y, z) {
+                if !self.connection_allowed((x, y, z), (nx, ny, nz)) {
+                    continue;
+                }
                 let nid = self.get_block(nx, ny, nz);
                 let nd = self.get_data(nx, ny, nz);
                 let read = match self.mat(nid).kind {
@@ -987,7 +1047,11 @@ impl World {
     fn process_gravity(&mut self, x: i32, y: i32, z: i32, id: u16) {
         let below = self.get_block(x, y - 1, z);
         if below == AIR || below == WATER || below == STEAM || below == LAVA {
+            let carried_aux = self.get_aux(x, y, z) & AUX_DISPERSED_SEED;
             self.set_block(x, y - 1, z, id);
+            if carried_aux != 0 {
+                self.set_aux(x, y - 1, z, carried_aux);
+            }
             self.set_block(x, y, z, below);
             self.enqueue(x, y - 1, z);
             self.enqueue(x, y, z);
@@ -1548,15 +1612,141 @@ impl World {
         }
     }
 
+    /// Return a bounded fertility share to the nearest soil below an organic
+    /// cell. This is a nutrient-state transfer, not creation of a soil block.
+    fn fertilize_below(&mut self, x: i32, y: i32, z: i32, bonus: u8) {
+        if bonus == 0 {
+            return;
+        }
+        for dy in 1..=16 {
+            let sy = y - dy;
+            if sy < 0 {
+                break;
+            }
+            if matches!(self.get_block(x, sy, z), DIRT | GRASS) {
+                let (fertility, moisture) = self.get_soil(x, sy, z);
+                self.set_soil(x, sy, z, fertility.saturating_add(bonus), moisture);
+                return;
+            }
+        }
+    }
+
+    /// One-for-one decomposition: the old organic cell becomes its declared
+    /// ash/matter target, and only the soil index is credited. No bedrock or
+    /// additional matter cell is introduced by this law.
+    fn decompose(&mut self, x: i32, y: i32, z: i32, to: u16, bonus: u8, why: u8) {
+        self.fertilize_below(x, y, z, bonus);
+        self.transform(x, y, z, to, why);
+    }
+
+    /// Disperse one existing canopy leaf as one falling seed. The root must be
+    /// soil-rooted, and the declared fertility cost is paid before the atomic
+    /// leaf-to-seed write. Thus reproduction does not mint a matter cell from
+    /// nothing; subsequent seed gravity only moves that same cell.
+    fn disperse_seed(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool {
+        if !matches!(self.get_block(x, y - 1, z), DIRT | GRASS) {
+            return false;
+        }
+        let m = self.mat(id);
+        if m.seed_period == 0 {
+            return false;
+        }
+        let (fertility, moisture) = self.get_soil(x, y - 1, z);
+        if fertility < m.seed_cost {
+            return false;
+        }
+        let tree = self.seed_tree(x, y, z);
+        let cells = self.tree_shape(x, y, z, tree);
+        let candidates: Vec<(i32, i32, i32)> = cells
+            .into_iter()
+            .filter(|&(cx, cy, cz, cid)| {
+                cid == LEAVES && self.resident(cx, cy, cz) && self.get_block(cx, cy, cz) == LEAVES
+            })
+            .map(|(cx, cy, cz, _)| (cx, cy, cz))
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        // Do not cast through usize: wasm32 would truncate the hash before
+        // the modulo and choose a different leaf than the native target.
+        let start = (hash3(self.seed ^ 0x5345_4544, x, y, z) % candidates.len() as u64) as usize;
+        let (cx, cy, cz) = candidates[start];
+        let next_fertility = fertility - m.seed_cost;
+        if !self.set_soil(x, y - 1, z, next_fertility, moisture) {
+            return false;
+        }
+        self.transform(cx, cy, cz, SEED, cause::REPRODUCE);
+        if self.get_block(cx, cy, cz) != SEED {
+            // The preflight makes this unreachable for a valid resident cell;
+            // restore the soil if a future row makes the write fallible.
+            self.set_soil(x, y - 1, z, fertility, moisture);
+            return false;
+        }
+        self.set_aux(cx, cy, cz, AUX_DISPERSED_SEED);
+        self.enqueue(cx, cy, cz);
+        true
+    }
+
+    /// Advance the two independent organic ages stored in `aux`: low byte for
+    /// decay and high byte for reproduction. A cell is changed only on its due
+    /// tick; ordinary queued reads do not accelerate the life cycle.
+    fn process_organic(&mut self, x: i32, y: i32, z: i32, id: u16) {
+        let m = self.mat(id);
+        let phase = self.organic_phase(x, y, z) as u64;
+        let epoch_due = self.tick % ORGANIC_EPOCH_TICKS == phase;
+        let decay_due = epoch_due && m.decay_period > 0;
+        let seed_due = epoch_due && m.seed_period > 0;
+        if !decay_due && !seed_due {
+            return;
+        }
+        let packed = self.get_aux(x, y, z);
+        let mut decay = packed as u8;
+        let mut reproduction = (packed >> 8) as u8;
+        if decay_due {
+            decay = decay.saturating_add(1);
+        }
+        if seed_due {
+            reproduction = reproduction.saturating_add(1);
+        }
+        if decay_due && decay >= m.decay_period {
+            self.decompose(x, y, z, m.decay_to, m.soil_bonus, cause::DECAY);
+            return;
+        }
+        if seed_due && reproduction >= m.seed_period {
+            if self.disperse_seed(x, y, z, id) {
+                reproduction = 0;
+            } else {
+                // Keep the due age saturated; the next declared period retries
+                // without scanning or retrying on unrelated ticks.
+                reproduction = m.seed_period;
+            }
+        }
+        self.set_aux(x, y, z, (u16::from(reproduction) << 8) | u16::from(decay));
+    }
+
     fn process_plant(&mut self, x: i32, y: i32, z: i32, id: u16) {
         let below = self.get_block(x, y - 1, z);
-        // A grown plant goes when the ground is dug from under it.
+        // A grown plant goes when the ground is dug from under it. V7 keeps
+        // the matter visible as ash rather than silently deleting the cell.
         if id != SEED && below == AIR {
-            self.set_block(x, y, z, AIR);
+            self.decompose(x, y, z, ASH, 1, cause::THIN);
             return;
         }
         if !matches!(id, SEED | PLANT1 | PLANT2 | TALLGRASS) {
             return;
+        }
+        // Crowded or deeply shaded mature stands thin deterministically. The
+        // conversion enters the same ash/nutrient path as decomposition.
+        if matches!(id, PLANT1 | PLANT2 | TALLGRASS) {
+            let competitors = neighbors6(x, y, z)
+                .into_iter()
+                .filter(|&(nx, ny, nz)| matches!(self.get_block(nx, ny, nz), PLANT1 | PLANT2 | TALLGRASS))
+                .count();
+            let shaded = competitors > 0 && self.get_light(x, y, z) < 4;
+            if competitors >= 3 || shaded {
+                self.decompose(x, y, z, ASH, 1, cause::THIN);
+                return;
+            }
         }
         // A young plant stays awake until it is grown, near the player or not.
         self.enqueue(x, y, z);
@@ -3396,6 +3586,229 @@ mod tests {
         let emitters = &w.chunk(0, 5, 0).unwrap().emitters;
         assert_eq!(emitters.iter().filter(|&&i| i == idx).count(), 1,
             "a block replacement must not duplicate an emitter");
+    }
+
+    #[test]
+    fn v8_facing_api_covers_every_information_primitive() {
+        const SKY: i32 = 80;
+        let mut w = directed_room(12001);
+        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT, DISPLAY, REGISTER] {
+            w.set_block(0, SKY, 0, id);
+            assert!(w.set_facing(0, SKY, 0, [1, 0, 0]), "row {id} accepts a facing");
+            assert_eq!(w.facing(0, SKY, 0), Some([1, 0, 0]), "row {id} output face");
+            assert_eq!(
+                w.info_masks(0, SKY, 0),
+                (face_bit([-1, 0, 0]).unwrap(), face_bit([1, 0, 0]).unwrap()),
+                "row {id} back-input/front-output masks"
+            );
+            let input = face_bit([0, 0, 1]).unwrap();
+            let output = face_bit([1, 0, 0]).unwrap();
+            assert!(w.set_info_faces(0, SKY, 0, input, output), "row {id} accepts independent masks");
+            assert_eq!(w.info_masks(0, SKY, 0), (input, output), "row {id} keeps input and output separate");
+            assert!(!w.set_facing(0, SKY, 0, [1, 1, 0]), "non-axis faces are refused");
+            assert!(w.clear_facing(0, SKY, 0));
+            assert_eq!(w.info_masks(0, SKY, 0), (FACE_ALL, FACE_ALL));
+        }
+        w.set_block(0, SKY, 0, STONE);
+        assert!(!w.set_facing(0, SKY, 0, [1, 0, 0]), "matter is not an information primitive");
+    }
+
+    #[test]
+    fn v8_turning_chain_routes_without_feedback_and_dies_with_its_source() {
+        const SKY: i32 = 80;
+        let mut w = directed_room(12002);
+        let bit = |d| face_bit(d).unwrap();
+        // lava -> A east -> B south -> lamp. Each signal has an independent
+        // input and output face, so the turn does not require an undirected wire.
+        w.set_block(-2, SKY, 0, LAVA);
+        w.set_temp(-2, SKY, 0, w.mat(LAVA).spawn_k);
+        w.set_block(-1, SKY, 0, SIGNAL);
+        assert!(w.set_info_faces(-1, SKY, 0, bit([-1, 0, 0]), bit([1, 0, 0])));
+        w.set_block(0, SKY, 0, SIGNAL);
+        assert!(w.set_info_faces(0, SKY, 0, bit([-1, 0, 0]), bit([0, 0, 1])));
+        w.set_block(0, SKY, 1, LAMP);
+        assert!(w.set_facing(0, SKY, 1, [0, 0, 1]));
+        for x in -2..=0 {
+            w.enqueue(x, SKY, 0);
+        }
+        w.enqueue(0, SKY, 1);
+        for _ in 0..40 {
+            w.step();
+        }
+        assert!(w.get_data(-1, SKY, 0) > 0, "the first directed signal receives the source");
+        assert!(w.get_data(0, SKY, 0) > 0, "the turn carries the pulse");
+        assert_eq!(w.get_data(0, SKY, 1), 1, "the turned chain lights its lamp");
+
+        // Removing the environmental source must drain the chain. A feedback
+        // connection would keep it oscillating or alive after this point.
+        w.set_block(-2, SKY, 0, AIR);
+        for x in -2..=0 {
+            w.enqueue(x, SKY, 0);
+        }
+        w.enqueue(0, SKY, 1);
+        for _ in 0..50 {
+            w.step();
+        }
+        assert_eq!(w.get_data(-1, SKY, 0), 0, "no source feedback remains at A");
+        assert_eq!(w.get_data(0, SKY, 0), 0, "no source feedback remains at B");
+        assert_eq!(w.get_data(0, SKY, 1), 0, "the lamp goes dark with the source");
+    }
+
+    #[test]
+    fn v7_decay_is_one_for_one_ash_and_returns_bounded_soil_fertility() {
+        const SKY: i32 = 80;
+        let mut w = v6_tree_fixture(0);
+        w.set_block(0, SKY + 1, 0, LOG);
+        assert!(w.set_soil(0, SKY, 0, 100, 100));
+        let m = w.mat(LOG);
+        let phase = hash3(w.seed ^ 0x564f_5247, 0, SKY + 1, 0) % ORGANIC_EPOCH_TICKS;
+        w.tick = phase;
+        assert!(w.set_aux(0, SKY + 1, 0, u16::from(m.decay_period - 1)));
+        w.process_organic(0, SKY + 1, 0, LOG);
+        assert_eq!(w.get_block(0, SKY + 1, 0), ASH, "one log becomes one ash cell");
+        assert_eq!(w.get_soil(0, SKY, 0), (112, 100), "the declared fertility share is returned");
+        assert_eq!(w.get_aux(0, SKY + 1, 0), 0, "matter replacement resets the old age");
+        assert_ne!(w.get_block(0, SKY + 1, 0), BEDROCK, "decay never creates bedrock");
+    }
+
+    #[test]
+    fn v7_mature_tree_disperses_one_existing_leaf_for_one_seed() {
+        const SKY: i32 = 80;
+        let mut w = v6_tree_fixture(0);
+        for id in [SEED, PLANT1, PLANT2, TALLGRASS] {
+            v6_advance(&mut w, id);
+        }
+        assert_eq!(w.get_block(0, SKY + 1, 0), LOG);
+        let count = |w: &World, wanted| {
+            let mut n = 0;
+            for dz in -6..=6 {
+                for dx in -6..=6 {
+                    for dy in 1..=14 {
+                        n += usize::from(w.get_block(dx, SKY + dy, dz) == wanted);
+                    }
+                }
+            }
+            n
+        };
+        let leaves = count(&w, LEAVES);
+        let seeds = count(&w, SEED);
+        let fertility = w.get_soil(0, SKY, 0).0;
+        let m = w.mat(LOG);
+        let phase = hash3(w.seed ^ 0x564f_5247, 0, SKY + 1, 0) % ORGANIC_EPOCH_TICKS;
+        w.tick = phase;
+        assert!(w.set_aux(0, SKY + 1, 0, u16::from(m.seed_period - 1) << 8));
+        w.process_organic(0, SKY + 1, 0, LOG);
+        assert_eq!(count(&w, LEAVES) + 1, leaves, "one canopy cell is consumed");
+        assert_eq!(count(&w, SEED), seeds + 1, "one seed is dispersed");
+        assert_eq!(w.get_soil(0, SKY, 0).0, fertility - m.seed_cost, "seed dispersal pays fertility");
+    }
+
+    #[test]
+    fn v7_sealed_plot_sustains_bounded_generations_with_accounted_matter() {
+        const GROUND: i32 = 60;
+        const M: usize = 5000;
+        let mut w = World::new(12007);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, 0, cz);
+            }
+        }
+        w.set_player(0, 0);
+        // A side-sealed 13x13 plot with an open sky and enough crown room for
+        // the deterministic tree shapes. No adult tree is stamped here.
+        for dz in -7..=7 {
+            for dx in -7..=7 {
+                for y in GROUND..=90 {
+                    w.set_block(dx, y, dz, AIR);
+                }
+            }
+        }
+        for dz in -6..=6 {
+            for dx in -6..=6 {
+                w.set_block(dx, GROUND, dz, GRASS);
+                assert!(w.set_soil(dx, GROUND, dz, 255, 255));
+                if dx == -6 || dx == 6 || dz == -6 || dz == 6 {
+                    for y in GROUND + 1..=78 {
+                        w.set_block(dx, y, dz, STONE);
+                    }
+                }
+            }
+        }
+        w.set_block(0, GROUND + 1, 0, SEED);
+        w.compute_light_all();
+        assert!(w.get_light(0, GROUND + 1, 0) >= 8, "the plot needs daylight");
+        let bedrock = |w: &World| {
+            let mut n = 0;
+            for dz in -6..=6 {
+                for dx in -6..=6 {
+                    for y in GROUND..=78 {
+                        n += usize::from(w.get_block(dx, y, dz) == BEDROCK);
+                    }
+                }
+            }
+            n
+        };
+        let bedrock_before = bedrock(&w);
+        let mut generations = 0usize;
+        let mut reproductions = 0usize;
+        let mut decays = 0usize;
+        let mut thins = 0usize;
+        let mut unaccounted = 0usize;
+        let mut peak = 0usize;
+        for _ in 0..M {
+            w.step();
+            for e in w.events.drain(..) {
+                let at_plot = (-6..=6).contains(&e.x) && (-6..=6).contains(&e.z)
+                    && (GROUND..=78).contains(&e.y);
+                if !at_plot {
+                    continue;
+                }
+                match e.cause {
+                    cause::REPRODUCE => {
+                        reproductions += 1;
+                        if e.from != LEAVES as u8 || e.to != SEED as u8 {
+                            unaccounted += 1;
+                        }
+                    }
+                    cause::DECAY => {
+                        decays += 1;
+                        if e.to != ASH as u8 {
+                            unaccounted += 1;
+                        }
+                    }
+                    cause::THIN => {
+                        thins += 1;
+                        if e.to != ASH as u8 {
+                            unaccounted += 1;
+                        }
+                    }
+                    cause::GROW if e.from == TALLGRASS as u8 && e.to == LOG as u8 => {
+                        generations += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if w.tick % 16 == 0 {
+                let mut occupied = 0usize;
+                for dz in -6..=6 {
+                    for dx in -6..=6 {
+                        for y in GROUND + 1..=78 {
+                            occupied += usize::from(matches!(
+                                w.get_block(dx, y, dz),
+                                LOG | LEAVES | SEED | PLANT1 | PLANT2 | TALLGRASS | ASH
+                            ));
+                        }
+                    }
+                }
+                peak = peak.max(occupied);
+            }
+        }
+        assert!(generations >= 3, "generations={generations}, reproductions={reproductions}, decays={decays}, thins={thins}");
+        assert!(reproductions >= 3, "the plot must disperse multiple descendant seeds");
+        assert!(decays > 0, "the nutrient loop must include decomposition");
+        assert_eq!(unaccounted, 0, "every V7 event must be a declared one-for-one conversion");
+        assert!(peak <= 600, "plot occupancy grew without a bound: peak={peak}");
+        assert_eq!(bedrock(&w), bedrock_before, "no bedrock was created in the sealed plot");
     }
 
 }

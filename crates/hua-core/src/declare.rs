@@ -247,6 +247,12 @@ impl Declared {
             spread: if liquid { 6 } else { 0 },
             gravity: false,
             plant: false,
+            decay_period: 0,
+            decay_to: 0,
+            soil_bonus: 0,
+            seed_period: 0,
+            seed_cost: 0,
+            dispersal_gravity: false,
             physical: PhysicalMat::unknown(),
         }
     }

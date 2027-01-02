@@ -353,19 +353,22 @@ As built; all GLSL is in `web/src/shaders.ts`.
 ## 11. Persistence
 
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
-- Format `HUA3` for ordinary built-in-only worlds, `HUA4` when declarations are present, and `HUA5`
-  when explicit soil state differs from deterministic generation, stored in IndexedDB (localStorage
-  if that fails). HUA4/HUA5 retain the HUA3 fields and chunk-count offset, then store a declaration
-  count, a u64 canonical declaration-section length, a u64 integrity digest, and length-delimited
-  canonical declaration source before the chunk records. HUA5 adds `SOIL_SPARSE` records containing
-  `(index, fertility, moisture)`; soil-only deltas need no cell record. Old HUA3/HUA4 saves still load;
+- Format `HUA3` for ordinary built-in-only worlds, `HUA4` when declarations are present, `HUA5`
+  when explicit soil state differs from deterministic generation, and `HUA6` when nonzero V7/V8
+  auxiliary state must be persisted, stored in IndexedDB (localStorage if that fails). HUA4/HUA5/HUA6
+  retain the HUA3 fields and chunk-count offset, then store a declaration count, a u64 canonical
+  declaration-section length, a u64 integrity digest, and length-delimited canonical declaration
+  source before the chunk records. HUA5 adds `SOIL_SPARSE` records containing
+  `(index, fertility, moisture)`; HUA6 adds `AUXP` records containing `(index, auxiliary u16)` for
+  organic ages, directed face masks, and dispersed-seed marks. Soil- or aux-only deltas need no cell
+  record. Old HUA3/HUA4/HUA5 saves still load;
   loading them replaces any destination declaration table with the built-ins and regenerates default
   soil. The world is reconstructed by regenerating from the seed and applying deltas, which keeps
   saves small and exact. Declaration records, soil records and every cell id are validated before
   the destination world is changed. V6 deliberately changes the pristine tree baseline: old
   HUA3/HUA4/HUA5 readers still accept saves, but an old sparse delta is applied to the V6 baseline
   and does not recreate procedural adults that V6 removed; dense records restore their stored cells.
-  New saves keep the existing format-selection rules—no HUA6 or HUS migration is required.
+  HUA6 is selected only when auxiliary state is nonzero; HUS1/HUS2 scroll encoding is unchanged.
 - A modified chunk is diffed against the chunk the seed grows. A quarter or less changed (the old
   documentation's threshold is now the implemented 1024-cell cutoff): a sparse record — a tag word
   where the coordinates would sit, the count, then `(index, cell)` pairs at 4 bytes each. More than
@@ -383,9 +386,13 @@ As built; all GLSL is in `web/src/shaders.ts`.
   fresh account; a rejected load leaves the destination account untouched.
 - A save that does not read whole is refused and the world left as it was: cut short, of unknown
   matter, with a bad declaration section/digest, or with its player or spawn outside the world.
-  Setting matter of an unknown kind is refused the same way. HUA4/HUA5 declaration source is canonical,
+  Setting matter of an unknown kind is refused the same way. HUA4/HUA5/HUA6 declaration source is canonical,
   so formatting-only or semantic edits cannot silently change the persisted row. The page sets such
   a save aside before writing a new one, and says so at boot when storage will not answer at all.
+  Malformed face-mask encodings fail closed rather than opening feedback routes. Loading rebuilds the
+  final awake worklist after all
+  cell records, so duplicate records cannot resurrect stale work. Data-only writes mark their chunk
+  modified, ensuring pulse and growth state reaches the next save.
   Saves happen on demand (`E`), when the tab hides or unloads, and automatically every 120 s if the
   world changed since the last one.
 - A save is a reading of the state, not a dump of it — the same principle as odderon's kilobyte saves.

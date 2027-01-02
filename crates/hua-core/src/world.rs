@@ -71,6 +71,11 @@ pub struct Chunk {
     /// state and not part of HUA3 saves, like `temp_residual` and `latent`.
     pub fuel: Vec<f64>,
     pub data: Vec<u8>,
+    /// V7/V8 auxiliary state, interpreted according to the current row:
+    /// information rows pack independent input/output face masks; organic rows
+    /// pack decay and reproduction ages. Zero means the legacy/default state.
+    /// Keeping this separate prevents silent sharing of the plant/data byte.
+    pub aux: Vec<u16>,
     /// V5 soil state is deliberately separate from `data`: plant growth,
     /// dew, liquid pressure and information rows all give `data` its own
     /// declared meaning. Fertility is a relative 0..255 index; moisture is
@@ -94,6 +99,7 @@ impl Chunk {
             latent: vec![0.0; CHUNK_VOL],
             fuel: vec![0.0; CHUNK_VOL],
             data: vec![0; CHUNK_VOL],
+            aux: vec![0; CHUNK_VOL],
             soil_fertility: vec![0; CHUNK_VOL],
             soil_moisture: vec![0; CHUNK_VOL],
             shaped: [0; CHUNK_VOL / 64],
@@ -170,6 +176,10 @@ pub struct World {
     pub shade: Vec<u8>,
     /// Cells that may change next tick (event-driven, not a full-grid tick).
     pub queued: std::collections::BTreeSet<(i32, i32, i32)>,
+    /// Resident organic cells with a declared V7 life-cycle period, partitioned
+    /// by their deterministic 16-tick phase. This derived index is rebuilt from
+    /// block rows after a load; it is not an independent source of matter.
+    pub organic_epochs: [std::collections::BTreeSet<(i32, i32, i32)>; 16],
     /// Information-cell writes decided this tick, committed together at its
     /// end (synchronous evaluation: every reader sees the start-of-tick state).
     pub pending_info: Vec<(i32, i32, i32, u8)>,
@@ -242,6 +252,124 @@ impl World {
         (c.soil_fertility[i], c.soil_moisture[i])
     }
 
+    /// Read the row-interpreted auxiliary byte pair. Non-resident cells have
+    /// the same zero/default state as a newly generated chunk.
+    #[inline]
+    pub fn get_aux(&self, x: i32, y: i32, z: i32) -> u16 {
+        if y < 0 || y >= WORLD_H {
+            return 0;
+        }
+        let cx = x.div_euclid(CHUNK);
+        let cy = y.div_euclid(CHUNK);
+        let cz = z.div_euclid(CHUNK);
+        let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
+        self.chunk(cx, cy, cz).map_or(0, |c| c.aux[i])
+    }
+
+    /// Write auxiliary state without touching the cell's declared `data` byte.
+    /// The caller remains responsible for waking affected processors.
+    pub fn set_aux(&mut self, x: i32, y: i32, z: i32, value: u16) -> bool {
+        if y < 0 || y >= WORLD_H {
+            return false;
+        }
+        let cx = x.div_euclid(CHUNK);
+        let cy = y.div_euclid(CHUNK);
+        let cz = z.div_euclid(CHUNK);
+        let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
+        let Some(c) = self.chunk_mut(cx, cy, cz) else { return false };
+        if c.aux[i] == value {
+            return true;
+        }
+        c.aux[i] = value;
+        if let Some(s) = slot_of(cx, cy, cz) {
+            self.modified[s] = true;
+        }
+        true
+    }
+
+    /// Input and output masks for an information row. The legacy NOT data
+    /// facing is translated only when no explicit V8 mask is present; old saves
+    /// therefore keep their D44 behavior without a migration write.
+    pub fn info_masks(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let packed = self.get_aux(x, y, z);
+        if packed != 0 {
+            return unpack_face_masks(packed);
+        }
+        let id = self.get_block(x, y, z);
+        if self.mat(id).kind == KIND_NOT {
+            if let Some(f) = not_facing(self.get_data(x, y, z)) {
+                let output = face_bit(f).unwrap_or(0);
+                let input = face_bit([-f[0], -f[1], -f[2]]).unwrap_or(0);
+                return (input, output);
+            }
+        }
+        (FACE_ALL, FACE_ALL)
+    }
+
+    /// Set independent input/output faces on any information primitive.
+    /// Masks use `FACINGS` bit order; `FACE_ALL` and zero select all/none.
+    /// Invalid rows, masks, or non-resident cells are refused without a write.
+    pub fn set_info_faces(&mut self, x: i32, y: i32, z: i32, input: u8, output: u8) -> bool {
+        if input > FACE_ALL || output > FACE_ALL || !is_information_kind(self.mat(self.get_block(x, y, z)).kind) {
+            return false;
+        }
+        let id = self.get_block(x, y, z);
+        let kind = self.mat(id).kind;
+        // Keep the legacy NOT data facing coherent when the new masks describe
+        // exactly that convention. Independent masks clear those legacy bits;
+        // the explicit auxiliary masks remain authoritative either way.
+        if kind == KIND_NOT {
+            let output_face = (0..6).find(|i| output == (1u8 << i)).map(|i| FACINGS[i]);
+            let coherent = output_face.is_some_and(|f| {
+                input == face_bit([-f[0], -f[1], -f[2]]).unwrap_or(0)
+            });
+            let code = if coherent {
+                FACINGS.iter().position(|f| Some(*f) == output_face).map_or(0, |i| i as u8 + 1)
+            } else {
+                0
+            };
+            let data = self.get_data(x, y, z);
+            let next = (data & 0xf1) | (code << 1);
+            if next != data {
+                self.set_data(x, y, z, next);
+            }
+        }
+        let packed = pack_face_masks(input, output);
+        if self.get_aux(x, y, z) == packed {
+            return true;
+        }
+        if !self.set_aux(x, y, z, packed) {
+            return false;
+        }
+        self.enqueue(x, y, z);
+        for (nx, ny, nz) in neighbors6(x, y, z) {
+            self.enqueue(nx, ny, nz);
+        }
+        true
+    }
+
+    /// The legacy one-face convention: read from the back and drive toward the
+    /// supplied axis direction. This is available for every information row.
+    pub fn set_facing(&mut self, x: i32, y: i32, z: i32, facing: [i32; 3]) -> bool {
+        let Some(output) = face_bit(facing) else { return false };
+        let Some(input) = face_bit([-facing[0], -facing[1], -facing[2]]) else { return false };
+        self.set_info_faces(x, y, z, input, output)
+    }
+
+    /// Return the single output direction, if the row has one; multi-face and
+    /// undirected rows return None.
+    pub fn facing(&self, x: i32, y: i32, z: i32) -> Option<[i32; 3]> {
+        let (_, output) = self.info_masks(x, y, z);
+        if output == 0 || output & (output - 1) != 0 {
+            return None;
+        }
+        (0..6).find(|i| output == (1u8 << i)).map(|i| FACINGS[i])
+    }
+
+    pub fn clear_facing(&mut self, x: i32, y: i32, z: i32) -> bool {
+        self.set_info_faces(x, y, z, FACE_ALL, FACE_ALL)
+    }
+
     /// Change soil state without touching the cell's `data` byte. Returns
     /// false for non-soil matter or a cell outside the resident world.
     pub fn set_soil(&mut self, x: i32, y: i32, z: i32, fertility: u8, moisture: u8) -> bool {
@@ -303,6 +431,18 @@ impl World {
                 fold(&mut h, c.soil_fertility[i] as u64);
                 fold(&mut h, c.soil_moisture[i] as u64);
             }
+            // Zero auxiliary state is the legacy encoding and adds no fold,
+            // preserving old hashes. Nonzero V7/V8 state is domain-separated
+            // and includes its cell index, so moving state cannot alias.
+            if c.aux.iter().any(|&v| v != 0) {
+                fold(&mut h, 0x4155_5578); // "AUXx"
+                for (i, &value) in c.aux.iter().enumerate() {
+                    if value != 0 {
+                        fold(&mut h, i as u64);
+                        fold(&mut h, u64::from(value));
+                    }
+                }
+            }
             for word in c.shaped {
                 fold(&mut h, word);
             }
@@ -342,6 +482,7 @@ impl World {
             knoll: 0.0,
             shade: Vec::new(),
             queued: std::collections::BTreeSet::new(),
+            organic_epochs: std::array::from_fn(|_| std::collections::BTreeSet::new()),
             pending_info: Vec::new(),
             hot: std::collections::BTreeSet::new(),
             events: Vec::new(),
@@ -391,6 +532,60 @@ impl World {
         slot_of(cx, cy, cz)
     }
 
+    pub(crate) fn organic_phase(&self, x: i32, y: i32, z: i32) -> usize {
+        (hash3(self.seed ^ 0x564f_5247, x, y, z) % 16) as usize
+    }
+
+    fn refresh_organic(&mut self, x: i32, y: i32, z: i32) {
+        let m = self.mat(self.get_block(x, y, z));
+        let at = (x, y, z);
+        let phase = self.organic_phase(x, y, z);
+        if m.decay_period > 0 || m.seed_period > 0 {
+            self.organic_epochs[phase].insert(at);
+        } else {
+            self.organic_epochs[phase].remove(&at);
+        }
+    }
+
+    fn register_chunk_organic(&mut self, cx: i32, cy: i32, cz: i32) {
+        let Some(c) = self.chunk(cx, cy, cz) else { return };
+        let mut found = Vec::new();
+        for (i, &id) in c.blocks.iter().enumerate() {
+            let m = self.mat(id);
+            if m.decay_period > 0 || m.seed_period > 0 {
+                let lx = i % CHUNK as usize;
+                let ly = i / (CHUNK as usize * CHUNK as usize);
+                let lz = i / CHUNK as usize % CHUNK as usize;
+                found.push((cx * CHUNK + lx as i32, cy * CHUNK + ly as i32, cz * CHUNK + lz as i32));
+            }
+        }
+        for at in found {
+            let phase = self.organic_phase(at.0, at.1, at.2);
+            self.organic_epochs[phase].insert(at);
+        }
+    }
+
+    /// Rebuild the derived scheduler index after a load or a batch of direct
+    /// chunk edits. It contains no state that can diverge from block rows.
+    pub(crate) fn rebuild_organic_cells(&mut self) {
+        for epoch in &mut self.organic_epochs {
+            epoch.clear();
+        }
+        for s in 0..self.chunks.len() {
+            if self.chunks[s].is_none() {
+                continue;
+            }
+            let ly = s % WCY as usize;
+            let r = s / WCY as usize;
+            let lx = r % WCX as usize;
+            let lz = r / WCX as usize;
+            let cx = lx as i32 - WCX / 2;
+            let cy = ly as i32;
+            let cz = lz as i32 - WCZ / 2;
+            self.register_chunk_organic(cx, cy, cz);
+        }
+    }
+
     /// Make a chunk resident. The whole column is generated at once and lit from
     /// the top down, because a chunk's daylight depends on everything above it.
     pub fn ensure_chunk(&mut self, cx: i32, cy: i32, cz: i32) {
@@ -412,6 +607,9 @@ impl World {
                 Some(y)
             })
             .collect();
+        for &y in &fresh {
+            self.register_chunk_organic(cx, y as i32, cz);
+        }
         self.shade_column(cx, cz);
         // Daylight now; the rest once the neighbours are here (`settle_light`).
         for &y in fresh.iter().rev() {
@@ -548,9 +746,10 @@ impl World {
             }
             // Whatever a law moves or remakes takes nature's shape again.
             chunk.shaped[idx / 64] &= !(1 << (idx % 64));
-            // What was there does not carry over: neither age, nor the pressure
-            // of a flow, nor its temperature.
+            // What was there does not carry over: neither age, pressure,
+            // V7/V8 auxiliary state, nor temperature.
             chunk.data[idx] = 0;
+            chunk.aux[idx] = 0;
             let (fertility, moisture) = default_soil(self.seed, x, y, z, id);
             chunk.soil_fertility[idx] = fertility;
             chunk.soil_moisture[idx] = moisture;
@@ -561,6 +760,7 @@ impl World {
             (old, old_glow, new_glow)
         };
         self.modified[s] = true;
+        self.refresh_organic(x, y, z);
         if self.note_shade(x, y, z) {
             // Shadows are settled in the mesh and reach east and west.
             for dx in [-CHUNK, CHUNK] {

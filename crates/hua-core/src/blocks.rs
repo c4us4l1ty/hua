@@ -35,6 +35,11 @@ pub const GRAVEL: u16 = 19;
 pub const BEDROCK: u16 = 20;
 pub const TALLGRASS: u16 = 21;
 pub const SEED: u16 = 22;
+
+/// A V7 canopy-dispersed seed is the only seed entitled to fall. This mark
+/// lives in auxiliary state so an ordinary hand-placed seed keeps its legacy
+/// stationary behavior; moving the marked seed carries the mark with it.
+pub const AUX_DISPERSED_SEED: u16 = 0x8000;
 pub const PLANT1: u16 = 23;
 pub const PLANT2: u16 = 24;
 pub const ASH: u16 = 25;
@@ -98,6 +103,51 @@ pub fn not_facing(data: u8) -> Option<[i32; 3]> {
 pub fn not_data(lit: bool, facing: [i32; 3]) -> u8 {
     let code = FACINGS.iter().position(|f| *f == facing).map_or(0, |i| i as u8 + 1);
     (code << 1) | u8::from(lit)
+}
+
+/// All six axis faces, and the explicit empty mask used by the V8 packed
+/// representation. A mask is a bit set in `FACINGS` order.
+pub const FACE_ALL: u8 = 0b0011_1111;
+pub const FACE_NONE_CODE: u8 = 64;
+
+#[inline]
+pub fn is_information_kind(kind: u8) -> bool {
+    (KIND_SIGNAL..=KIND_REGISTER).contains(&kind)
+}
+
+/// Bit for an axis delta, or None for a non-axis/zero vector.
+#[inline]
+pub fn face_bit(delta: [i32; 3]) -> Option<u8> {
+    FACINGS.iter().position(|f| *f == delta).map(|i| 1u8 << i)
+}
+
+/// Pack two six-bit masks into the auxiliary `u16`. Zero is the legacy
+/// all-faces value; 64 is an explicitly empty mask; 1..=63 are literal masks.
+/// Seven bits per mask leave room for those sentinels and keep the representation
+/// deterministic on both native and WASM targets.
+#[inline]
+pub fn pack_face_masks(input: u8, output: u8) -> u16 {
+    let code = |mask: u8| if mask == FACE_ALL { 0 } else if mask == 0 { FACE_NONE_CODE } else { mask };
+    u16::from(code(input)) | (u16::from(code(output)) << 7)
+}
+
+#[inline]
+pub fn unpack_face_masks(packed: u16) -> (u8, u8) {
+    // Bits 14–15 are reserved. A malformed record must not turn into the
+    // zero code's legacy all-faces default on either axis.
+    if packed & 0xc000 != 0 {
+        return (0, 0);
+    }
+    let decode = |code: u8| match code {
+        0 => Some(FACE_ALL),
+        FACE_NONE_CODE => Some(0),
+        1..=63 => Some(code),
+        _ => None,
+    };
+    match (decode((packed & 0x7f) as u8), decode(((packed >> 7) & 0x7f) as u8)) {
+        (Some(input), Some(output)) => (input, output),
+        _ => (0, 0), // malformed state fails closed, never opens a feedback face
+    }
 }
 
 /// SI bulk properties and their provenance. These are data, not permission to
@@ -184,6 +234,21 @@ pub struct Mat {
     pub gravity: bool,
     /// Can grow (plants).
     pub plant: bool,
+    /// V7 organic decay interval in 16-tick epochs; zero disables decay.
+    /// The per-cell age lives in `Chunk::aux`, never in the plant/information
+    /// `data` byte.
+    pub decay_period: u8,
+    /// Matter left when an organic cell finishes decaying (normally ASH).
+    pub decay_to: u16,
+    /// Relative fertility returned to the nearest soil below a decaying cell.
+    pub soil_bonus: u8,
+    /// V7 mature-tree seed dispersal interval in 16-tick epochs; zero disables reproduction.
+    pub seed_period: u8,
+    /// Relative fertility spent from the root soil for each dispersed seed.
+    pub seed_cost: u8,
+    /// May fall only while carrying the V7 dispersed-seed auxiliary mark.
+    /// Ordinary seeds retain their legacy non-gravitational placement behavior.
+    pub dispersal_gravity: bool,
     /// SI bulk properties with provenance. Unknown is preferred to an invented
     /// value; assumed bulk calibrations carry a basis and uncertainty.
     pub physical: PhysicalMat,
@@ -236,6 +301,12 @@ const fn m(
         spread,
         gravity,
         plant,
+        decay_period: 0,
+        decay_to: 0,
+        soil_bonus: 0,
+        seed_period: 0,
+        seed_cost: 0,
+        dispersal_gravity: false,
         physical: PhysicalMat::unknown(),
     }
 }
@@ -243,6 +314,23 @@ const fn m(
 impl Mat {
     const fn with_physical(mut self, physical: PhysicalMat) -> Mat {
         self.physical = physical;
+        self
+    }
+
+    /// Declare the V7 organic life cycle on a built-in row. Declared rows keep
+    /// the zero defaults and therefore cannot accidentally inherit decomposition
+    /// or reproduction merely by being flammable or plant-like.
+    const fn with_organic(mut self, decay_period: u8, decay_to: u16, soil_bonus: u8, seed_period: u8, seed_cost: u8) -> Mat {
+        self.decay_period = decay_period;
+        self.decay_to = decay_to;
+        self.soil_bonus = soil_bonus;
+        self.seed_period = seed_period;
+        self.seed_cost = seed_cost;
+        self
+    }
+
+    const fn with_dispersal_gravity(mut self) -> Mat {
+        self.dispersal_gravity = true;
         self
     }
 }
@@ -455,11 +543,13 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
     // water — boils 373 K to steam, freezes 270 K to ice; spreads 6, every tick
     m(false, false, true, true, KIND_LIQUID, 0, 0, 0, 80, 255, 0, 0, 373, STEAM, 270, ICE, 0, 0, 1, 6, false, false)
         .with_physical(water_physical().with_latent(LATENT_WATER_FUSION, LATENT_WATER_VAPOR)),
-    // log — burns
+    // log — burns; a mature trunk slowly returns its biomass to ash and soil.
     m(true, true, false, false, KIND_SOLID, 90, 0, 60, 40, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_organic(90, ASH, 12, 38, 12)
         .with_physical(assumed_physical(500.0, 1700.0, 0.15, 0.90, "pine-bulk-game-approximation")),
-    // leaves — burns
+    // leaves — burn and decay faster than wood, returning a smaller fertility share.
     m(true, false, false, false, KIND_SOLID, 45, 0, 15, 20, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_organic(45, ASH, 2, 0, 0)
         .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "canopy-bulk-game-approximation")),
     // coal ore
     m(true, true, false, false, KIND_SOLID, 0, 0, 110, 50, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
@@ -503,8 +593,9 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
     // tall grass — grows, burns
     m(false, false, false, false, KIND_SOLID, 30, 0, 5, 10, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true)
         .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "plant-canopy-game-approximation")),
-    // seed — grows
+    // seed — grows and falls when a mature canopy disperses it.
     m(false, false, false, false, KIND_SOLID, 20, 0, 5, 10, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true)
+        .with_dispersal_gravity()
         .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "plant-canopy-game-approximation")),
     // plant stage 1
     m(false, false, false, false, KIND_SOLID, 40, 0, 5, 10, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, true)
@@ -780,6 +871,18 @@ mod tests {
             BUILTIN_MATS[WATER as usize].physical.specific_heat_j_kg_k.value(),
         );
         assert!(water_alpha > 0.0 && water_alpha.is_finite());
+    }
+
+    #[test]
+    fn face_mask_records_round_trip_and_malformed_values_fail_closed() {
+        for input in 0..=FACE_ALL {
+            for output in 0..=FACE_ALL {
+                assert_eq!(unpack_face_masks(pack_face_masks(input, output)), (input, output));
+            }
+        }
+        for malformed in [0x4000, 0x8000, 0xc000, 0x0041, 0x2080] {
+            assert_eq!(unpack_face_masks(malformed), (0, 0), "malformed mask {malformed:#06x}");
+        }
     }
 
     #[test]

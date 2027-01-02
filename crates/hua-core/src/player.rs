@@ -367,11 +367,12 @@ impl Player {
         if block_at(w, at) != id {
             return None;
         }
-        // An inverter set against a face faces away from it: it reads the
-        // block the hand aimed at and drives the far side, so it cannot hear
-        // its own output. The level is settled by the sim on its next look.
-        if w.mat(id).kind == KIND_NOT && n != [0, 0, 0] {
-            w.set_data(at[0], at[1], at[2], not_data(false, n));
+        // Every information primitive set against a face uses the same hand
+        // convention: its back input reads the aimed-at side and its output
+        // drives away from it. NOT also keeps its legacy data-facing bits in
+        // sync; other rows use the explicit auxiliary masks.
+        if is_information_kind(w.mat(id).kind) && n != [0, 0, 0] {
+            w.set_facing(at[0], at[1], at[2], n);
             w.enqueue(at[0], at[1], at[2]);
         }
         Some((at, id))

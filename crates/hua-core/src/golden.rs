@@ -109,6 +109,15 @@ pub fn scenario_hash(seed: u64) -> u64 {
             fold(&mut h, c.soil_fertility[i] as u64);
             fold(&mut h, c.soil_moisture[i] as u64);
         }
+        if c.aux.iter().any(|&v| v != 0) {
+            fold(&mut h, 0x4155_5578); // "AUXx"
+            for (i, &value) in c.aux.iter().enumerate() {
+                if value != 0 {
+                    fold(&mut h, i as u64);
+                    fold(&mut h, u64::from(value));
+                }
+            }
+        }
     }
     h
 }

@@ -76,7 +76,8 @@ primitives are stable, so a declared row is not a moving target.
   exposed the in-place timing limit, which is fixed by synchronous evaluation.
 - P3.4 load done as a serial bus (D51); reversible if the owner prefers a larger cell.
 - P3.7 definition language v0 (D52): a pure, refusing parser for data-only rows (`declare.rs`, 9 native tests). Placing declared rows in the world's table is the next rung.
-- Next: P3.6 plant integration (ENGINE.md §7, items 1–3), then P3.5 device frame rate when a device is available.
+- P3.6 started (D53): granite relabel refused by the no-measurement guard; needs a pinned primary source revision first. No values changed.
+- Next: pin a primary source revision for one batch of Assumed rows, then P3.5 device frame rate when a device is available.
 - Persistence of a running machine (D49): a mid-count machine resumes in a reloaded world and
   agrees with the original tick for tick. Gate met.
 - P3.5 refuted as planned (D48): crafted matter is 0% of the spawn scene's triangles. Re-scoped to

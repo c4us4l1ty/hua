@@ -1019,3 +1019,6 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   unknown kinds, keys and out-of-range values. Gate: native 87/87 (9 new); `npm run gate` EXIT 0;
   golden `5c2f3b7dfaad16b5` and ledger `e54a8d894ee92d78` unchanged. Not done: declared rows in the
   world table; P3.6 sourcing (31 Assumed rows remain); P3.5 device frame rate.
+- Increment 21 (P3.6 sourcing attempt, D53): granite relabel to Measured tried and refused by the
+  no-measurement guard (a source revision must be pinned). Reverted. No values or hashes changed.
+  Gate after revert: `npm run gate` EXIT 0; native 87/87; golden `5c2f3b7dfaad16b5` unchanged.

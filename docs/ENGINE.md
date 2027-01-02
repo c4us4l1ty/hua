@@ -158,6 +158,7 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | **Phase** | block id + temp | Water's vaporisation line is altitude-adjusted (DECISIONS D35): at the declared 1 400 m valley floor it is 368 K, exactly the steam condense pin — one saturation line; at sea level it remains 373 K. Ice and snow melt at 274; stone melts at 1500 and lava sets at 1150 (fusion line, pressure-independent). |
 | **Vapour (V11)** | sparse aligned 8 m cells → exact `u64` water grams | A due, warm liquid row with a declared vapour transition and an `AIR` cell above may transfer one whole voxel into the field. Snapshot advection moves packets +x every 64 ticks and +y every 32 ticks; invalid or unresident destinations leave the packet in place. |
 | **Clouds & rain (V12)** | marked `STEAM` cells + `aux[]` packet phase; cloud countdown in `data[]` | At the steam saturation line, one whole packet condenses into a cloud. After a declared hold it falls one resident air cell per tick; impact leaves one liquid `WATER` voxel, wets soil's separate growth index, or quenches fire. |
+| **Erosion & deposition (V13)** | existing granular block ids; no new sediment field | Strong flowing water entrains one whole sand/gravel/ash cell into a resident downstream air cell, preserving its data, auxiliary state and exact temperature. Weaker flow leaves it in place; ordinary gravity settles it. Bedrock is excluded. |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage; DIRT/GRASS `soil_fertility[]` + `soil_moisture[]` | Given effective light + water + fertile soil + viable temperature, advance `SEED → PLANT1 → PLANT2 → TALLGRASS`; the final gated stage grows `LOG`/`LEAVES`. Mature neighbours shade the light check; growth absorbs adjacent water or spends stored moisture; spread passes the same gate on grass. |
 | **Information** | information rows + `data[]` pulse/result state; `aux[]` directed faces and SELECT/PROGRAM layouts | A live source (fire, lava) feeds the pulse with level 15; a line thins by one cell; a gate opens where two pulses meet it; a lamp lights on one. V9 SELECT chooses A or B by its control face and drives only its output face. V10 PROGRAM evaluates its declaration's eight-entry data table over control/A/B and drives only its output face. State is saved and deterministic. |
@@ -184,6 +185,18 @@ into empty resident air; on impact it becomes one ordinary water voxel. Soil moi
 liquid `WATER` + coarse vapour grams + cloud/rain packets; ordinary steam and soil moisture are outside
 that account. HUA6/HUA7 persist the existing auxiliary records, with malformed or legacy-layout weather
 markers refused atomically. The older dew-film law remains separate.
+
+**V13 sediment scope and provenance.** Erosion is a deterministic whole-cell game law, not a
+continuum shear or sediment-transport solver. `SEDIMENT_SHEAR_THRESHOLD = 3` is an **Assumed**
+calibration: water with a lower flow-pressure index and remaining spread can move one granular row
+into the air immediately beyond it. The row test is `KIND_SOLID && gravity && !plant && hardness <
+255`, covering sand, gravel and ash without giving declared rows hidden behavior; bedrock and other
+unbreakable rows cannot be entrained. Destination and source writes are whole existing block records,
+so HUA saves need no new format and transported cells are conserved. Data, auxiliary state and exact
+thermal state travel with the cell. When flow is too weak or no downstream air remains, no further
+transport occurs and ordinary gravity provides the deposit/settling path. ERODE=15 and DEPOSIT=16
+are disclosed in the Book and laws panel. This is a coarse approximation, not a claim of measured
+erosion physics; no real-browser/device audit is claimed.
 
 V5 soil values are declared game indices, not measurements: fertility is 0..255 (zero is sterile),
 and moisture is 0..255 growth-water units. DIRT and GRASS receive deterministic nonzero defaults;

@@ -1120,3 +1120,27 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   thermodynamic cycle. The weather representation was not separately user-approved. No real-browser,
   device, or real legacy-file audit is claimed; native and real-WASM smoke tests cover the law, ABI
   and persistence paths.
+
+### 2027-01-02 (V13 — erosion and deposition, increment 28)
+- **The increment:** strong flowing water entrains one whole sand, gravel or ash cell into a resident
+  downstream air cell. The law uses the existing solid/gravity/non-plant row properties, excludes
+  bedrock and unbreakable rows, and applies an Assumed shear threshold of 3. Destination-first writes
+  and rollback prevent duplicate ownership; data, auxiliary state and exact temperature travel with
+  the cell. Weak flow or no downstream air stops transport, with ordinary gravity providing settling.
+- **Persistence, ABI and client:** no new sediment field or save header is needed; transported cells
+  use ordinary persistent block records. ERODE=15 and DEPOSIT=16 are disclosed in the Book, asks
+  cause documentation and laws panel. The transport is a declared whole-cell approximation, not a
+  continuum sediment solver.
+- **Gate:** `npm run gate`, `npm run typecheck` and `npm run build` all EXIT 0. Native **149/149**,
+  policy R1–R7, closure **99**, real-WASM vapour smoke **46 checks**, SELECT/PROGRAM, replay including
+  legacy seals, Forge, asks, ledger, performance and native==WASM golden all pass. Tests cover
+  conservation, shear cutoff, bedrock exclusion, repeated bounded transport, gravity settling/deposition,
+  state preservation and save/load.
+- **Hashes and measurements:** golden **`b7d24f8315b18f3b`**, ledger **`df893d89527a6fb8`**, and
+  replay state/player **`10f8592a7d856875`/`f63ccaaf8260ac6f`** are unchanged. Seeded soak
+  **`b73fd23354932397` → `4657b4983eeb7a97`** with **762** witnessed transformations because V13 is
+  live in that fixture. Final tick ×600 measured **110.8 ms**. Rebuilt ignored WASM artifact:
+  **486,324 bytes**, SHA-256 **`224f1903bf48692de2aa711f1ddf974d86b6d9373f6a1ae2ba77021b071729fb`**;
+  `dist/hua_core.wasm` matches.
+- **Honest meter:** no real-browser visual, device, or real-legacy-file audit is claimed. The law is
+  deterministic and tested in native and real WASM, but remains a coarse whole-cell approximation.

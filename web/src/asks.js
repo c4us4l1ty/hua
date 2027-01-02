@@ -7,7 +7,8 @@
 // Block ids and cause ids are the kernel's (blocks.rs / sim.rs `cause`):
 //   AIR 0, STONE 1, DIRT 2, SAND 4, WATER 5, LOG 6, PLANKS 11, GLASS 14,
 //   ICE 15, LAVA 16, FIRE 17, STEAM 18, SEED 22, PLANT1 23, SIGNAL 27, LAMP 28, GATE 29, LATCH 30, COUNTER 31, NOT 32, DISPLAY 33, REGISTER 34, SELECT 35
-//   HEAT 1, MEET 3, KINDLE 4, QUENCH 6, GROW 7, EVAPORATE 12, CONDENSE 13, RAIN 14
+//   HEAT 1, MEET 3, KINDLE 4, QUENCH 6, GROW 7, EVAPORATE 12, CONDENSE 13, RAIN 14,
+//   ERODE 15, DEPOSIT 16
 //
 // Every ask is achievable with the starter matter plus what the natural
 // world provides (lava lakes are the wild heat source; the laws panel says

@@ -92,6 +92,10 @@ pub mod cause {
     /// V12 rain became liquid water on impact; soil moisture remains a
     /// separate gameplay index, not an additional mass transfer.
     pub const RAIN: u8 = 14;
+    /// V13 flowing water removed one granular cell from its bed or bank.
+    pub const ERODE: u8 = 15;
+    /// V13 an entrained granular cell arrived in a resident air cell.
+    pub const DEPOSIT: u8 = 16;
 }
 
 /// One transformation the laws performed. Nothing scripts these: the journal
@@ -1295,6 +1299,74 @@ impl World {
     }
 
     // ------------------------------------------------------------ liquids
+    /// V13 granular rows are the existing solid, gravity-driven, non-plant
+    /// rows (sand, gravel and ash). Declared rows keep their zero defaults and
+    /// therefore cannot accidentally acquire sediment behavior. Bedrock and
+    /// other unbreakable matter are excluded by both row properties.
+    fn granular_row(&self, id: u16) -> bool {
+        let row = self.mat(id);
+        row.kind == KIND_SOLID && row.gravity && !row.plant && row.hardness < 255
+    }
+
+    /// Entrain one whole granular cell into the air immediately downstream of
+    /// a strong water flow. The water stays in place for this step; its ordinary
+    /// flow can then occupy the vacated bank on a later tick. The moved cell
+    /// keeps its data, auxiliary state and exact temperature, and ordinary
+    /// gravity deposits it when the flow no longer entrains it.
+    fn try_erode_sediment(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool {
+        if id != WATER {
+            return false;
+        }
+        let row = self.mat(id);
+        let dist = self.get_data(x, y, z);
+        if row.spread == 0
+            || dist >= row.spread
+            || dist >= crate::world::SEDIMENT_SHEAR_THRESHOLD
+        {
+            return false;
+        }
+        let start = (hash01(self.seed ^ 0xeeee, x, y, z + self.tick as i32) * 4.0) as usize;
+        for k in 0..4 {
+            let d = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)][(start + k) % 4];
+            let nx = x + d.0;
+            let nz = z + d.1;
+            let nid = self.get_block(nx, y, nz);
+            if !self.granular_row(nid) {
+                continue;
+            }
+            let bx = nx + d.0;
+            let bz = nz + d.1;
+            if !self.resident(bx, y, bz) || self.get_block(bx, y, bz) != AIR {
+                continue;
+            }
+            let data = self.get_data(nx, y, nz);
+            let aux = self.get_aux(nx, y, nz);
+            let exact = self.thermal((nx, y, nz)).map(|th| th.temp);
+            // Install the destination before removing the source. If an
+            // unexpected refused write occurs, restore the destination rather
+            // than leaving two owners for one granular cell.
+            let old_destination = self.transform(bx, y, bz, nid, cause::DEPOSIT);
+            if old_destination != AIR || self.get_block(bx, y, bz) != nid {
+                return false;
+            }
+            let old_source = self.transform(nx, y, nz, AIR, cause::ERODE);
+            if old_source != nid || self.get_block(nx, y, nz) != AIR {
+                self.set_block(bx, y, bz, AIR);
+                return false;
+            }
+            self.set_data(bx, y, bz, data);
+            self.set_aux(bx, y, bz, aux);
+            if let Some(exact) = exact {
+                self.store_heat((bx, y, bz), exact);
+            }
+            self.enqueue(x, y, z);
+            self.enqueue(nx, y, nz);
+            self.enqueue(bx, y, bz);
+            return true;
+        }
+        false
+    }
+
     /// One liquid law for every liquid row (D19): the row's `flow_period`
     /// paces it (lava is viscous — it flows every third tick and waits for
     /// its turn), `spread` bounds sideways travel (lava only falls, and
@@ -1328,6 +1400,12 @@ impl World {
                 self.enqueue(nx, ny, nz);
                 return;
             }
+        }
+
+        // V13 erosion is one atomic whole-cell step. A refused move leaves the
+        // ordinary liquid law untouched; a successful move wakes both cells.
+        if self.try_erode_sediment(x, y, z, id) {
+            return;
         }
 
         let dist = self.get_data(x, y, z);
@@ -4474,6 +4552,125 @@ mod tests {
         assert_eq!(unaccounted, 0, "every V7 event must be a declared one-for-one conversion");
         assert!(peak <= 600, "plot occupancy grew without a bound: peak={peak}");
         assert_eq!(bedrock(&w), bedrock_before, "no bedrock was created in the sealed plot");
+    }
+
+    fn sediment_fixture(seed: u64) -> World {
+        const Y: i32 = 80;
+        let mut w = World::new(seed);
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                w.ensure_chunk(cx, Y / crate::world::CHUNK, cz);
+            }
+        }
+        w.set_player(0, 0);
+        // A solid plane makes the +x route the only possible erosion route.
+        for x in -2..=4 {
+            for z in -2..=2 {
+                w.set_block(x, Y, z, STONE);
+            }
+        }
+        w.set_block(0, Y, 0, WATER);
+        w.set_block(1, Y, 0, SAND);
+        w.set_block(2, Y, 0, AIR);
+        w
+    }
+
+    fn sediment_block_count(w: &World, id: u16) -> usize {
+        w.chunks
+            .iter()
+            .flatten()
+            .map(|c| c.blocks.iter().filter(|&&block| block == id).count())
+            .sum()
+    }
+
+    #[test]
+    fn v13_strong_flow_moves_one_granular_cell_and_preserves_save_state() {
+        const Y: i32 = 80;
+        let mut w = sediment_fixture(13001);
+        w.set_data(1, Y, 0, 7);
+        w.set_temp(1, Y, 0, 333);
+        let sand_before = sediment_block_count(&w, SAND);
+        w.tick = 1;
+        w.process_liquid(0, Y, 0, WATER);
+        assert_eq!(w.get_block(0, Y, 0), WATER);
+        assert_eq!(w.get_block(1, Y, 0), AIR, "the bank was carved");
+        assert_eq!(w.get_block(2, Y, 0), SAND, "the cell was transported");
+        assert_eq!(w.get_data(2, Y, 0), 7, "cell data travels with the block");
+        assert_eq!(w.get_temp(2, Y, 0), 333, "thermal state travels too");
+        assert_eq!(sediment_block_count(&w, SAND), sand_before);
+        assert!(w.events.iter().any(|e| e.cause == cause::ERODE));
+        assert!(w.events.iter().any(|e| e.cause == cause::DEPOSIT));
+
+        let bytes = w.save();
+        assert!(!bytes.is_empty());
+        let mut loaded = World::new(13001);
+        assert!(loaded.load(&bytes), "the transported whole-cell state must load");
+        loaded.ensure_chunk(0, Y / crate::world::CHUNK, 0);
+        assert_eq!(loaded.get_block(1, Y, 0), AIR);
+        assert_eq!(loaded.get_block(2, Y, 0), SAND);
+    }
+
+    #[test]
+    fn v13_weak_flow_and_bedrock_do_not_erode_and_transport_is_bounded() {
+        const Y: i32 = 80;
+        let mut w = sediment_fixture(13002);
+        let sand_before = sediment_block_count(&w, SAND);
+        let water_before = sediment_block_count(&w, WATER);
+        w.set_data(0, Y, 0, crate::world::SEDIMENT_SHEAR_THRESHOLD);
+        assert!(!w.try_erode_sediment(0, Y, 0, WATER));
+        assert_eq!(w.get_block(1, Y, 0), SAND);
+        assert_eq!(w.get_block(2, Y, 0), AIR);
+
+        w.set_data(0, Y, 0, 0);
+        w.set_block(1, Y, 0, BEDROCK);
+        assert!(!w.try_erode_sediment(0, Y, 0, WATER));
+        assert_eq!(w.get_block(1, Y, 0), BEDROCK);
+        assert_eq!(w.get_block(2, Y, 0), AIR);
+
+        // Open a longer downstream route. Repeating the same whole-cell law
+        // transports the same sand cell, then stops at the solid wall.
+        w.set_block(1, Y, 0, SAND);
+        w.set_block(3, Y, 0, AIR);
+        w.set_block(4, Y, 0, AIR);
+        w.set_block(5, Y, 0, STONE);
+        for (water_x, sand_x) in [(0, 2), (1, 3), (2, 4)] {
+            assert!(w.try_erode_sediment(water_x, Y, 0, WATER));
+            assert_eq!(w.get_block(sand_x, Y, 0), SAND);
+            w.set_block(water_x + 1, Y, 0, WATER);
+            w.set_block(water_x, Y, 0, AIR);
+            w.set_data(water_x + 1, Y, 0, 1);
+        }
+        assert!(!w.try_erode_sediment(3, Y, 0, WATER));
+        assert_eq!(w.get_block(4, Y, 0), SAND, "the fan remains deposited");
+        assert_eq!(w.get_block(3, Y, 0), WATER);
+        assert_eq!(sediment_block_count(&w, SAND), sand_before);
+        assert_eq!(sediment_block_count(&w, WATER), water_before);
+    }
+
+    #[test]
+    fn v13_entrained_cell_settles_into_a_deposit_without_creating_matter() {
+        const Y: i32 = 80;
+        let mut w = sediment_fixture(13003);
+        let sand_before = sediment_block_count(&w, SAND);
+        let water_before = sediment_block_count(&w, WATER);
+        let bedrock_before = sediment_block_count(&w, BEDROCK);
+        w.set_block(2, Y - 1, 0, AIR);
+        w.set_block(2, Y - 2, 0, STONE);
+        w.tick = 1;
+        assert!(w.try_erode_sediment(0, Y, 0, WATER));
+        assert_eq!(w.get_block(2, Y, 0), SAND);
+
+        // The entrained cell is now an ordinary falling block. One hop into
+        // the open channel and one supported landing make the deposit explicit.
+        w.process_cell(2, Y, 0);
+        assert_eq!(w.get_block(2, Y, 0), AIR);
+        assert_eq!(w.get_block(2, Y - 1, 0), SAND);
+        w.process_cell(2, Y - 1, 0);
+        assert_eq!(w.get_block(2, Y - 1, 0), SAND);
+        assert_eq!(w.get_block(2, Y - 2, 0), STONE);
+        assert_eq!(sediment_block_count(&w, SAND), sand_before);
+        assert_eq!(sediment_block_count(&w, WATER), water_before);
+        assert_eq!(sediment_block_count(&w, BEDROCK), bedrock_before);
     }
 
 }

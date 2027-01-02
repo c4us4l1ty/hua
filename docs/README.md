@@ -22,6 +22,7 @@ and when two documents disagree, [`DECISIONS.md`](DECISIONS.md) decides.
 | 7 | [`BUILD-PLAN.md`](BUILD-PLAN.md) | The toolchain, the Day 1–3 milestones, the increment loop, and the risks. | Process & schedule. |
 | 8 | [`DECISIONS.md`](DECISIONS.md) | The authority table and the register of closed/open contradictions. | Resolves disagreements. |
 | 9 | [`REFERENCE.md`](REFERENCE.md) | Odderon's lessons and other sources. | Provenance of ideas. |
+| 10 | [`PLAN-PHASE-3.md`](PLAN-PHASE-3.md) | The rung ladder for the climb past Phase 2, each rung with a gate. | Next-phase plan of record. |
 
 ## Status
 
@@ -31,7 +32,7 @@ kernel is a physically grounded slice with explicitly recorded discretisation an
 not yet an exact real-world simulator (see [`ENGINE.md`](ENGINE.md) §7).
 
 - Build: `npm ci`, `npm run rust:install`, `npm run build:wasm`, then `npm run dev` or `npm run build`.
-- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (66 native physics,
+- Gates: `npm run typecheck`, `npm run check:policy`, `npm run check:native` (87 native physics,
   material, ledger and simulation tests), `npm run build:wasm`, `npm run check:physics` (physics ABI and
   reference readings), `npm run check:ledger` (conservation account books heat's energy/entropy and
   combustion's chemical potential),

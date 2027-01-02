@@ -3,10 +3,10 @@
 // A block type is one row, never a module. Every behaviour (burning, flowing, falling,
 // melting, glowing) is a *property* read from this table, so a new block is a new row.
 
-use crate::physics::Quantity;
+use crate::physics::{Quantity, Source};
 
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
-pub const BLOCK_COUNT: usize = 32;
+pub const BLOCK_COUNT: usize = 35;
 
 // ---------------------------------------------------------------- block ids
 pub const AIR: u16 = 0;
@@ -41,6 +41,9 @@ pub const LAMP: u16 = 28;
 pub const GATE: u16 = 29;
 pub const LATCH: u16 = 30;
 pub const COUNTER: u16 = 31;
+pub const NOT: u16 = 32;
+pub const DISPLAY: u16 = 33;
+pub const REGISTER: u16 = 34;
 
 /// Simulation dispatch class (`Mat::kind`): which processor a cell runs.
 /// The laws dispatch on this row data, never on the block id (DECISIONS D19).
@@ -58,6 +61,41 @@ pub const KIND_LATCH: u8 = 7;
 /// (bits 0-1); the count's high bit (bit 1) is its output — a half-period
 /// pulse, dividing the input rate by four when read at the boundary.
 pub const KIND_COUNTER: u8 = 8;
+/// An inverter: its output is lit while no pulse reaches it, and dark while
+/// one does. `data` bit 0 is the output; it has no edge memory, it is a level.
+/// The only primitive here whose output is the complement of its input, which
+/// is what makes NOT + GATE complete and an odd loop of inverters a clock.
+pub const KIND_NOT: u8 = 9;
+/// A readout: shows the value of the counter or register beside it as its
+/// brightness (`data` holds the value; `row_glow` is the display coding).
+/// It is not an emitter, so it never feeds a pulse back.
+pub const KIND_DISPLAY: u8 = 10;
+/// A four-bit register: `data` bits 0-3 are the value (0-15, wrapping); bit 4
+/// is previous-input-high (edge memory). A rising edge at its inputs steps the
+/// value; it holds between edges; its most significant bit is its output.
+pub const KIND_REGISTER: u8 = 11;
+
+/// The six directions a directed inverter can face (its output side).
+/// `data` bits 1-3 hold `index + 1` for the facing; 0 means no facing, and
+/// such an inverter is undirected (it reads and drives every neighbour).
+pub const FACINGS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+
+/// The facing an inverter's `data` byte declares, or `None` if it has none.
+#[inline]
+pub fn not_facing(data: u8) -> Option<[i32; 3]> {
+    match (data >> 1) & 7 {
+        0 => None,
+        c => FACINGS.get(c as usize - 1).copied(),
+    }
+}
+
+/// The `data` byte of an inverter with output `lit` and output side `facing`.
+/// A vector that is not one of `FACINGS` yields no facing (undirected).
+#[inline]
+pub fn not_data(lit: bool, facing: [i32; 3]) -> u8 {
+    let code = FACINGS.iter().position(|f| *f == facing).map_or(0, |i| i as u8 + 1);
+    (code << 1) | u8::from(lit)
+}
 
 /// SI bulk properties and their provenance. These are data, not permission to
 /// call an assumed bulk approximation a measurement. The legacy heat fields
@@ -242,6 +280,28 @@ const fn water_physical() -> PhysicalMat {
     }
 }
 
+/// Granite bulk properties, sourced (P3.6, D54). The values are the ones the row
+/// has always used; each lies inside the cited range, and the uncertainty is
+/// half that range. Emissivity has no source and stays assumed.
+const GRANITE_SOURCE: Source = Source {
+    dataset: "matmake-granite-properties (citing Cardarelli 2018; CRC Handbook 97th ed.)",
+    revision: "fetched-2027-01-01",
+};
+
+const fn granite_physical() -> PhysicalMat {
+    PhysicalMat {
+        // Density 2640..2760 kg m^-3.
+        density_kg_m3: Quantity::measured_static(2700.0, "kg m^-3", 60.0, GRANITE_SOURCE),
+        // Specific heat 775..837 J kg^-1 K^-1.
+        specific_heat_j_kg_k: Quantity::measured_static(790.0, "J kg^-1 K^-1", 31.0, GRANITE_SOURCE),
+        // Thermal conductivity 1.2..4.2 W m^-1 K^-1.
+        thermal_conductivity_w_m_k: Quantity::measured_static(2.5, "W m^-1 K^-1", 1.5, GRANITE_SOURCE),
+        emissivity: Quantity::assumed_static(0.90, "dimensionless", 0.05, "granite-emissivity-game-approximation"),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
+    }
+}
+
 const fn assumed_physical(
     density: f64,
     cp: f64,
@@ -377,7 +437,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(air_physical()),
     // stone — melts to lava at 1500 K
     m(true, true, false, false, KIND_SOLID, 0, 0, 90, 60, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(2700.0, 790.0, 2.5, 0.90, "granite-bulk-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
+        .with_physical(granite_physical().with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
     // dirt
     m(true, true, false, false, KIND_SOLID, 0, 0, 40, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1600.0, 800.0, 0.30, 0.90, "dry-soil-bulk-game-approximation")),
@@ -473,6 +533,16 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
     // bit 3 is the previous input-high reading (edge memory, not exposed).
     m(true, false, false, false, KIND_COUNTER, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-counter-approximation")),
+    // inverter — lit while no pulse reaches it; `data` bit 0 is its output.
+    m(true, false, false, false, KIND_NOT, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-inverter-approximation")),
+    // display — a readout; its brightness is the value of the counter or
+    // register beside it (0 dark, 1..=15 at 4..=18).
+    m(true, false, false, false, KIND_DISPLAY, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-display-approximation")),
+    // register — a four-bit counter; its top bit is its output.
+    m(true, false, false, false, KIND_REGISTER, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-register-approximation")),
 ];
 
 #[inline]
@@ -492,6 +562,13 @@ pub fn row_glow(id: u16, data: u8) -> u8 {
         KIND_LAMP => u8::from(data != 0) * 13,
         KIND_LATCH => u8::from(data & 1 != 0) * 7,
         KIND_COUNTER => u8::from(data & 2 != 0) * 7,
+        KIND_NOT => u8::from(data & 1 != 0) * 7,
+        // Display coding: 0 is dark; value v (1..=15) lights at 3 + v.
+        KIND_DISPLAY => match data & 15 {
+            0 => 0,
+            v => 3 + v,
+        },
+        KIND_REGISTER => u8::from(data & 8 != 0) * 13,
         _ => m.emissive,
     }
 }
@@ -657,10 +734,12 @@ mod tests {
                 row.physical.latent_vaporisation_j_kg,
             ];
             for q in quantities {
-                assert!(
-                    !matches!(q.prov(), Prov::Measured { .. }),
-                    "row {id} claims a measurement with no pinned source"
-                );
+                if matches!(q.prov(), Prov::Measured { .. }) {
+                    // D54: a measurement claim needs a pinned source, and only
+                    // the granite row has one so far.
+                    assert_eq!(id, STONE as usize, "row {id} claims a measurement with no pinned source");
+                    assert!(q.source().is_some_and(|s| !s.dataset.is_empty() && !s.revision.is_empty()));
+                }
             }
         }
         assert!(matches!(MATS[AIR as usize].physical.emissivity.prov(), Prov::Unknown));
@@ -692,7 +771,7 @@ mod tests {
 
     #[test]
     fn information_rows_are_data_transducers_not_static_glow() {
-        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER] {
+        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT, REGISTER] {
             let row = &MATS[id as usize];
             assert_eq!(row.emissive, 0);
             assert_eq!(row_glow(id, 0), 0);
@@ -702,6 +781,9 @@ mod tests {
         assert!(row_glow(LAMP, 1) > 0);
         assert!(row_glow(LATCH, 1) > 0);
         assert!(row_glow(COUNTER, 2) > 0);
+        assert!(row_glow(NOT, 1) > 0);
+        assert_eq!(row_glow(NOT, 0), 0, "a dark inverter does not glow");
+        assert!(MATS[NOT as usize].kind == KIND_NOT);
         assert!(MATS[SIGNAL as usize].kind == KIND_SIGNAL);
         assert!(MATS[LAMP as usize].kind == KIND_LAMP);
         assert!(MATS[GATE as usize].kind == KIND_GATE);

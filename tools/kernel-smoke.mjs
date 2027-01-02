@@ -14,7 +14,7 @@ const ok = (name, cond) => {
 
 ok(`chunk_size = 16`, ex.hua_chunk_size() === 16);
 ok(`version = ${ex.hua_version()}`, ex.hua_version() === 1);
-ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 32);
+ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 35);
 ok('golden export present (hua_golden_hash)', typeof ex.hua_golden_hash === 'function');
 ok('closure exports present (hua_material_rows/hua_set_temp)',
   typeof ex.hua_material_rows === 'function' && typeof ex.hua_set_temp === 'function' && ex.hua_material_stride() === 24);

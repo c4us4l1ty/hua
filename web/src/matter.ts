@@ -55,6 +55,9 @@ export const MATTER: Matter[] = [
   m('门', 'gate', 0x405260, 'metal', 'it opens only where two pulses meet'),
   m('闩', 'latch', 0x3a4654, 'metal', 'a rising edge flips it; it holds until the next edge'),
   m('计', 'counter', 0x4a3f54, 'metal', 'a rising edge steps it; its high bit holds for two counts'),
+  m('非', 'inverter', 0x5b6470, 'metal', 'set against a block, it faces away: lit while nothing reaches it from behind'),
+  m('显', 'display', 0x8a6a2e, 'metal', 'shows the counter or register beside it as its brightness'),
+  m('存', 'register', 0x3d5a4a, 'metal', 'counts rising edges to fifteen; loads a nibble from its clock and data faces'),
 ];
 
 export const WATER = 5;
@@ -76,4 +79,4 @@ export const CAUSES: { glyph: string; text: string }[] = [
 ];
 
 /** What the player can bring into being, in palette order. */
-export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18, 31];
+export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18, 31, 32, 33, 34];

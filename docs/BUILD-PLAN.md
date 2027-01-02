@@ -949,3 +949,80 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   smoke addition, or comments. Gate re-run green after the fixes (native
   66/66, golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak
   `287ea1e8ce3afd6c`, closure 95, asks, perf, replay unchanged).
+
+### 2027-01-01 (Phase 3 rung P3.1 — the inverter `非`, increment 15)
+- **The plan:** [`PLAN-PHASE-3.md`](PLAN-PHASE-3.md) sets the rung ladder and the gate for each
+  rung. The vision defines no percentage, so progress is counted in rungs that pass a gate, not
+  in a guessed fraction of the vision.
+- **The rung:** a complement. `KIND_NOT = 9`, block id 32 (`非`), starter matter. Lit while no
+  pulse reaches it. Decision row D43.
+- **What it taught, measured:** the grid is undirected, so an inverter reads its own output
+  through any wire it drives. A lone inverter beside a wire oscillates. A loop of one inverter
+  and three wires settles into a period of 8 ticks. An even loop of two inverters also
+  oscillates, which refutes the parity theory this increment started from. The test that
+  expected it to hold was replaced by the measured behaviour, not weakened. Directed faces (P3.2)
+  are the fix.
+- **Gate:** native 69/69 (`an_inverter_is_lit_until_a_pulse_reaches_it`,
+  `an_inverter_loop_with_three_wires_is_a_clock`,
+  `an_inverter_that_drives_a_wire_it_reads_oscillates`); golden UNCHANGED `5c2f3b7dfaad16b5`;
+  ledger UNCHANGED `e54a8d894ee92d78`; soak UNCHANGED `287ea1e8ce3afd6c`; closure 95; asks
+  green; perf green; replay unchanged; policy R1–R7 green; wasm 321,666 bytes.
+- **Pins moved, deliberately:** `kernel-smoke` block count 32 → 33; the combustion table in
+  `thermo.rs` gained one row (compiler-enforced); the asks-smoke palette mirror gained id 32;
+  glyphs 56 → 57 (regenerated; the diff adds one glyph and changes only the count comment).
+- **Honest meter:** the inverter works only when it drives non-emitting matter. No directed
+  faces, no read-out, no register wider than two bits, and the browser look of the new slot is
+  not checked in this sandbox.
+
+### 2027-01-01 (Phase 3 rung P3.2 — directed faces, increment 16)
+- **The rung:** the fix for D43's finding. An inverter now has a facing, and a facing inverter
+  drives only its front and reads only its back. Set by the hand: the inverter faces the face the
+  player aimed at. Decision row D44.
+- **The gate, met:** a three-inverter chain across wires computes NOT for both inputs; a lone
+  directed inverter that drives a wire it cannot hear stays stable (the D43 pair oscillated
+  undirected); the facing survives the data byte; a hand-placed inverter faces the aimed-at face.
+- **A mistake, kept:** the first chain test used a flame as its input, which burned out by tick
+  ~25. The law was right; the test held its input too briefly. It now uses standing lava.
+- **Gate:** native 73/73 (4 new); golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak
+  `287ea1e8ce3afd6c`, closure 95, asks, perf, replay all UNCHANGED; wasm 322,323 bytes.
+- **Honest meter:** wires are still undirected, and the facing is not drawn on the block.
+
+### 2027-01-01 (Phase 3 rungs P3.3 and P3.4 — the readout and the four-bit register, increments 17-18)
+- **P3.3 (D45):** `显` DISPLAY reads the counter or register beside it and shows its value as
+  brightness (0 dark; 1..15 at 4..18). Gate met: the display equals the counter after every edge
+  of two full cycles.
+- **P3.4 (D46):** `存` REGISTER counts rising edges to fifteen, wraps, holds, and its top bit drives
+  a lamp at eight. Gate met for *count and hold*. **Load is not built** and is recorded as deferred:
+  nothing can yet carry a value into a register from outside.
+- **Gate:** native 75/75; golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak
+  `287ea1e8ce3afd6c`, closure 95, asks, perf, replay all UNCHANGED; glyphs 58; palette 21.
+- **Honest meter:** no load, no device check of the 21-slot palette, readout is brightness not a
+  digit.
+
+### 2027-01-01 (Phase 3 composition — increment 19: information evaluates synchronously, D47)
+- **The machine:** an inverter ring (clock) → two directed inverters (a buffer that carries a
+  one-tick pulse as a wide one) → a four-bit register → a display. No script counts.
+- **The finding:** the machine stalled at one. The cause was the information timing law: cells
+  were processed in place, so a one-tick pulse was missed by the next cell. That was the declared
+  D33 limit, and it was binding for composition.
+- **The fix:** synchronous evaluation. Information writes commit together at the end of each
+  tick's cell pass (`World::pending_info`). Non-information physics is unchanged.
+- **Consequences, pinned:** ring period 16 ticks (was 8); display lags its register by one tick;
+  the clock counts once per period in order. Gate: native 76/76.
+- **Gate:** golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78`, soak `287ea1e8ce3afd6c`,
+  closure 95, replay `6a63a154cf37a4f8` all UNCHANGED; wasm 326,673 bytes.
+- Increment 19 (P3.4 load, D51): serial-bus load of a nibble through the bottom (clock) and top
+  (data) faces. Gate: `a_register_loads_a_nibble_serially_then_counts_and_holds` passes; full
+  `npm run gate` EXIT 0; native 78/78; golden `5c2f3b7dfaad16b5` unchanged. Debug: the lava
+  that appeared to vanish was a liquid falling into air, fixed by a stone clock floor in the test.
+- Increment 20 (P3.7 v0, D52): `declare.rs` parses and validates data-only row declarations; refuses
+  unknown kinds, keys and out-of-range values. Gate: native 87/87 (9 new); `npm run gate` EXIT 0;
+  golden `5c2f3b7dfaad16b5` and ledger `e54a8d894ee92d78` unchanged. Not done: declared rows in the
+  world table; P3.6 sourcing (31 Assumed rows remain); P3.5 device frame rate.
+- Increment 21 (P3.6 sourcing attempt, D53): granite relabel to Measured tried and refused by the
+  no-measurement guard (a source revision must be pinned). Reverted. No values or hashes changed.
+  Gate after revert: `npm run gate` EXIT 0; native 87/87; golden `5c2f3b7dfaad16b5` unchanged.
+- Increment 22 (P3.6 batch 1, D54): granite bulk density, specific heat and conductivity relabelled
+  `Measured` from a pinned secondary source (matmake, citing Cardarelli 2018 and CRC 97th), values
+  unchanged. Guard narrowed to STONE with a pinned source; R1 exemption widened to `Source`. Gate:
+  `npm run gate` EXIT 0; golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78` unchanged.

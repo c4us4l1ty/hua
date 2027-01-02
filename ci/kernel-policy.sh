@@ -45,6 +45,7 @@ hits=$(grep -nE '\.(sin|cos|tan|asin|acos|atan2|sinh|cosh|tanh|exp|exp2|ln|log2|
 # only physics.rs's provenance types sit on the other side of this line.
 hits=$(grep -nE 'crate::physics|physics::' $STATE 2>/dev/null \
   | grep -vE '.*blocks\.rs:[0-9]+:[[:space:]]*use crate::physics::Quantity;' \
+  | grep -vE '.*blocks\.rs:[0-9]+:[[:space:]]*use crate::physics::\{Quantity, Source\};' \
   | grep -vE '.*blocks\.rs:[0-9]+:[[:space:]]*use crate::physics::\{thermal_diffusivity, Prov\};' \
   | grep -vE '^[^:]+:[0-9]+:.*physics::(thermal_diffusivity|sim_exchange_fraction)\(' || true)
 [ -n "$hits" ] && report "R1: read-only physics model referenced from STATE (ENGINE §4)" "$hits"

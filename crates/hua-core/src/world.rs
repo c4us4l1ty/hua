@@ -141,6 +141,9 @@ pub struct World {
     pub shade: Vec<u8>,
     /// Cells that may change next tick (event-driven, not a full-grid tick).
     pub queued: std::collections::BTreeSet<(i32, i32, i32)>,
+    /// Information-cell writes decided this tick, committed together at its
+    /// end (synchronous evaluation: every reader sees the start-of-tick state).
+    pub pending_info: Vec<(i32, i32, i32, u8)>,
     /// Cells whose temperature is above ambient.
     pub hot: std::collections::BTreeSet<(i32, i32, i32)>,
     /// Transformations witnessed near the player, waiting for the client.
@@ -183,6 +186,7 @@ impl World {
             knoll: 0.0,
             shade: Vec::new(),
             queued: std::collections::BTreeSet::new(),
+            pending_info: Vec::new(),
             hot: std::collections::BTreeSet::new(),
             events: Vec::new(),
             ledger: crate::ledger::Ledger::ZERO,

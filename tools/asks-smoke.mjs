@@ -20,7 +20,7 @@ const check = (cond, msg) => {
 const sameSet = (a, b) => a.length === b.length && [...a].sort((x, y) => x - y).every((v, i) => v === [...b].sort((x, y) => x - y)[i]);
 
 // Mirror of PALETTE in web/src/matter.ts (keep in step).
-const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18, 31, 32, 33, 34];
+const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18, 31, 32, 33, 34, 35];
 
 check(new Set(STARTER_UNLOCKS).size === STARTER_UNLOCKS.length, 'starter unlocks have no duplicates');
 check(STARTER_UNLOCKS.every((id) => PALETTE.includes(id)), 'every starter id is in the palette');

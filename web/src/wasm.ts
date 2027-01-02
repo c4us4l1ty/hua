@@ -11,8 +11,12 @@ interface Exports {
   hua_alloc(n: number): number;
   hua_free(p: number, n: number): void;
   hua_world_new(seed: number): number;
+  /** Replay-only pre-V9 table constructor; normal clients use hua_world_new. */
+  hua_world_new_legacy(seed: number): number;
   hua_world_free(w: number): void;
   hua_declare_matter(w: number, ptr: number, len: number): number;
+  /** Replay-only narrow legacy-name import; not a Forge authoring method. */
+  hua_declare_matter_legacy_names(w: number, ptr: number, len: number): number;
   hua_world_declaration_count(w: number): number;
   hua_world_declaration_source(w: number, index: number, ptr: number, cap: number): number;
   hua_world_block_count(w: number): number;
@@ -21,6 +25,14 @@ interface Exports {
   hua_world_material_physics_rows(w: number, out: number, cap: number): number;
   hua_world_set_player(w: number, x: number, z: number): void;
   hua_get_block(w: number, x: number, y: number, z: number): number;
+  hua_get_data(w: number, x: number, y: number, z: number): number;
+  hua_set_data(w: number, x: number, y: number, z: number, value: number): number;
+  hua_get_info_faces(w: number, x: number, y: number, z: number, out: number): number;
+  hua_set_info_faces(w: number, x: number, y: number, z: number, input: number, output: number): number;
+  hua_get_select_faces(w: number, x: number, y: number, z: number, out: number): number;
+  hua_set_select_faces(w: number, x: number, y: number, z: number, faces: number): number;
+  hua_get_program_faces(w: number, x: number, y: number, z: number, out: number): number;
+  hua_set_program_faces(w: number, x: number, y: number, z: number, faces: number): number;
   hua_get_soil(w: number, x: number, y: number, z: number, out: number): number;
   hua_set_soil(w: number, x: number, y: number, z: number, fertility: number, moisture: number): number;
   hua_get_light(w: number, x: number, y: number, z: number): number;
@@ -186,6 +198,88 @@ export class HuaKernel {
 
   getBlock(x: number, y: number, z: number): number {
     return this.ex.hua_get_block(this.w, x | 0, y | 0, z | 0);
+  }
+
+  getData(x: number, y: number, z: number): number {
+    return this.ex.hua_get_data(this.w, x | 0, y | 0, z | 0);
+  }
+
+  /** Refused for non-information, unresident and invalid-world/cell targets. */
+  setData(x: number, y: number, z: number, value: number): boolean {
+    return this.ex.hua_set_data(this.w, x | 0, y | 0, z | 0, value & 0xff) === 1;
+  }
+
+  /** Independent masks in the kernel's FACINGS bit order. */
+  getInfoFaces(x: number, y: number, z: number): [number, number] | null {
+    const ptr = this.alloc(2);
+    try {
+      if (this.ex.hua_get_info_faces(this.w, x | 0, y | 0, z | 0, ptr) !== 1) return null;
+      return [this.heap.u8[ptr], this.heap.u8[ptr + 1]];
+    } finally {
+      this.ex.hua_free(ptr, 2);
+    }
+  }
+
+  setInfoFaces(x: number, y: number, z: number, input: number, output: number): boolean {
+    return this.ex.hua_set_info_faces(this.w, x | 0, y | 0, z | 0, input & 0xff, output & 0xff) === 1;
+  }
+
+  /** Control, input A, input B and output as four [x, y, z] vectors. */
+  getSelectFaces(x: number, y: number, z: number): [[number, number, number], [number, number, number], [number, number, number], [number, number, number]] | null {
+    const ptr = this.alloc(12 * 4);
+    try {
+      if (this.ex.hua_get_select_faces(this.w, x | 0, y | 0, z | 0, ptr) !== 1) return null;
+      const values = this.heap.i32.slice(ptr >>> 2, (ptr >>> 2) + 12);
+      return [0, 1, 2, 3].map((role) => [
+        values[role * 3], values[role * 3 + 1], values[role * 3 + 2],
+      ]) as [[number, number, number], [number, number, number], [number, number, number], [number, number, number]];
+    } finally {
+      this.ex.hua_free(ptr, 12 * 4);
+    }
+  }
+
+  setSelectFaces(
+    x: number, y: number, z: number,
+    faces: [[number, number, number], [number, number, number], [number, number, number], [number, number, number]],
+  ): boolean {
+    const ptr = this.alloc(12 * 4);
+    try {
+      const values = new Int32Array(12);
+      faces.forEach((face, role) => face.forEach((component, axis) => { values[role * 3 + axis] = component; }));
+      this.heap.i32.set(values, ptr >>> 2);
+      return this.ex.hua_set_select_faces(this.w, x | 0, y | 0, z | 0, ptr) === 1;
+    } finally {
+      this.ex.hua_free(ptr, 12 * 4);
+    }
+  }
+
+  /** PROGRAM uses the same four roles but its own declaration table. */
+  getProgramFaces(x: number, y: number, z: number): [[number, number, number], [number, number, number], [number, number, number], [number, number, number]] | null {
+    const ptr = this.alloc(12 * 4);
+    try {
+      if (this.ex.hua_get_program_faces(this.w, x | 0, y | 0, z | 0, ptr) !== 1) return null;
+      const values = this.heap.i32.slice(ptr >>> 2, (ptr >>> 2) + 12);
+      return [0, 1, 2, 3].map((role) => [
+        values[role * 3], values[role * 3 + 1], values[role * 3 + 2],
+      ]) as [[number, number, number], [number, number, number], [number, number, number], [number, number, number]];
+    } finally {
+      this.ex.hua_free(ptr, 12 * 4);
+    }
+  }
+
+  setProgramFaces(
+    x: number, y: number, z: number,
+    faces: [[number, number, number], [number, number, number], [number, number, number], [number, number, number]],
+  ): boolean {
+    const ptr = this.alloc(12 * 4);
+    try {
+      const values = new Int32Array(12);
+      faces.forEach((face, role) => face.forEach((component, axis) => { values[role * 3 + axis] = component; }));
+      this.heap.i32.set(values, ptr >>> 2);
+      return this.ex.hua_set_program_faces(this.w, x | 0, y | 0, z | 0, ptr) === 1;
+    } finally {
+      this.ex.hua_free(ptr, 12 * 4);
+    }
   }
 
   getLight(x: number, y: number, z: number): number {

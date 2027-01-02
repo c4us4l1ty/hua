@@ -740,7 +740,7 @@ impl World {
             KIND_LIQUID => self.process_liquid(x, y, z, id),
             KIND_GAS => self.process_steam(x, y, z, id),
             KIND_FIRE => self.process_fire(x, y, z, id),
-            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER | KIND_NOT | KIND_DISPLAY | KIND_REGISTER => {
+            KIND_SIGNAL | KIND_LAMP | KIND_GATE | KIND_LATCH | KIND_COUNTER | KIND_NOT | KIND_DISPLAY | KIND_REGISTER | KIND_SELECT | KIND_PROGRAM => {
                 self.process_information(x, y, z)
             }
             _ => {}
@@ -795,6 +795,8 @@ impl World {
         } else if m.kind == KIND_NOT && data & 1 != 0 {
             15
         } else if m.kind == KIND_REGISTER && data & 8 != 0 {
+            15
+        } else if matches!(m.kind, KIND_SELECT | KIND_PROGRAM) && data & 1 != 0 {
             15
         } else {
             0
@@ -995,6 +997,86 @@ impl World {
                 value
             };
             let next = next_value | (u8::from(high) << 4) | (u8::from(clock) << 5);
+            if next != current {
+                self.pending_info.push((x, y, z, next));
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
+        // V10 PROGRAM reads the same four roles as SELECT, but its output is
+        // selected from the declaration's eight-entry data table. The table is
+        // copied out of the declaration before any pending write is committed;
+        // there is no code evaluation or engine access in the declaration.
+        if kind == KIND_PROGRAM {
+            let current = self.get_data(x, y, z);
+            let Some(table) = self.program(id) else {
+                if current != 0 {
+                    self.pending_info.push((x, y, z, 0));
+                    self.enqueue(x, y, z);
+                    for (nx, ny, nz) in neighbors6(x, y, z) {
+                        self.enqueue(nx, ny, nz);
+                    }
+                }
+                return;
+            };
+            let Some(faces) = program_faces(self.get_aux(x, y, z)) else {
+                // A malformed wiring must not become an undirected process or
+                // leave a stale output pulse glowing.
+                if current != 0 {
+                    self.pending_info.push((x, y, z, 0));
+                    self.enqueue(x, y, z);
+                    for (nx, ny, nz) in neighbors6(x, y, z) {
+                        self.enqueue(nx, ny, nz);
+                    }
+                }
+                return;
+            };
+            let at = (x, y, z);
+            let neighbour = |face: [i32; 3]| (x + face[0], y + face[1], z + face[2]);
+            let control = self.feeds(at, neighbour(faces[0])) > 0;
+            let input_a = self.feeds(at, neighbour(faces[1])) > 0;
+            let input_b = self.feeds(at, neighbour(faces[2])) > 0;
+            let next = table.evaluate(control, input_a, input_b, current & 1 != 0);
+            if next != current {
+                self.pending_info.push((x, y, z, next));
+                self.enqueue(x, y, z);
+                for (nx, ny, nz) in neighbors6(x, y, z) {
+                    self.enqueue(nx, ny, nz);
+                }
+            }
+            return;
+        }
+
+        // SELECT is the first conditional composition primitive. Its auxiliary
+        // word names four distinct faces in control/A/B/output order. Read each
+        // role only on its own face; the shared router separately prevents the
+        // output face from feeding the cell and its input faces from emitting.
+        // The output is binary, like GATE/LATCH/NOT: a selected pulse becomes a
+        // full-strength pulse when it leaves the output face.
+        if kind == KIND_SELECT {
+            let current = self.get_data(x, y, z);
+            let Some(faces) = select_faces(self.get_aux(x, y, z)) else {
+                // Fail closed: malformed state cannot turn into an undirected
+                // multiplexer or leave a stale output glowing.
+                if current != 0 {
+                    self.pending_info.push((x, y, z, 0));
+                    self.enqueue(x, y, z);
+                    for (nx, ny, nz) in neighbors6(x, y, z) {
+                        self.enqueue(nx, ny, nz);
+                    }
+                }
+                return;
+            };
+            let at = (x, y, z);
+            let neighbour = |face: [i32; 3]| (x + face[0], y + face[1], z + face[2]);
+            let control = self.feeds(at, neighbour(faces[0])) > 0;
+            let input_a = self.feeds(at, neighbour(faces[1])) > 0;
+            let input_b = self.feeds(at, neighbour(faces[2])) > 0;
+            let next = u8::from(select_output(control, input_a, input_b));
             if next != current {
                 self.pending_info.push((x, y, z, next));
                 self.enqueue(x, y, z);
@@ -1828,6 +1910,23 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abi_data_writes_require_resident_information_cells() {
+        const SKY: i32 = 80;
+        let mut world = World::new(12345);
+        world.ensure_chunk(0, 0, 0);
+        let ptr = &mut world as *mut World;
+        assert_eq!(crate::hua_set_data(ptr, 0, SKY, 0, 1), 0);
+        assert_eq!(crate::hua_set_data(ptr, 0, -1, 0, 1), 0);
+        assert_eq!(crate::hua_set_data(ptr, 1000, SKY, 1000, 1), 0);
+        assert_eq!(crate::hua_set_data(std::ptr::null_mut(), 0, SKY, 0, 1), 0);
+        assert_eq!(world.get_data(0, SKY, 0), 0);
+
+        world.set_block(0, SKY, 0, SELECT);
+        assert_eq!(crate::hua_set_data(ptr, 0, SKY, 0, 1), 1);
+        assert_eq!(world.get_data(0, SKY, 0), 1);
+    }
 
     fn sample(k: f64, rho: f64, cp: f64, temp: f64) -> Thermal {
         let capacity = rho * cp;
@@ -3586,6 +3685,230 @@ mod tests {
         let emitters = &w.chunk(0, 5, 0).unwrap().emitters;
         assert_eq!(emitters.iter().filter(|&&i| i == idx).count(), 1,
             "a block replacement must not duplicate an emitter");
+    }
+
+    #[test]
+    fn v9_select_covers_the_full_truth_table_on_its_named_faces() {
+        // Exhaust the Boolean law itself, then exercise the same law through
+        // the world processor with three independently driven source cells.
+        for control in [false, true] {
+            for input_a in [false, true] {
+                for input_b in [false, true] {
+                    assert_eq!(
+                        select_output(control, input_a, input_b),
+                        if control { input_b } else { input_a },
+                        "control={control} A={input_a} B={input_b}"
+                    );
+                }
+            }
+        }
+
+        const SKY: i32 = 80;
+        let mut w = directed_room(12100);
+        let select = (0, SKY, 0);
+        let control_at = (0, SKY - 1, 0);
+        let input_a_at = (1, SKY, 0);
+        let input_b_at = (-1, SKY, 0);
+        w.set_block(select.0, select.1, select.2, SELECT);
+        for at in [control_at, input_a_at, input_b_at] {
+            w.set_block(at.0, at.1, at.2, SIGNAL);
+        }
+        for (control_high, a_high, b_high) in [
+            (false, false, false), (false, false, true),
+            (false, true, false), (false, true, true),
+            (true, false, false), (true, false, true),
+            (true, true, false), (true, true, true),
+        ] {
+            for (at, high) in [(control_at, control_high), (input_a_at, a_high), (input_b_at, b_high)] {
+                w.set_data(at.0, at.1, at.2, u8::from(high));
+            }
+            w.set_data(select.0, select.1, select.2, 0);
+            w.pending_info.clear();
+            w.process_information(select.0, select.1, select.2);
+            let observed = w.pending_info.iter()
+                .find(|(x, y, z, _)| (*x, *y, *z) == select)
+                .map_or(0, |entry| entry.3);
+            assert_eq!(observed, u8::from(select_output(control_high, a_high, b_high)),
+                "processor truth-table row control={control_high} A={a_high} B={b_high}");
+        }
+
+        // A malformed auxiliary layout must not resurrect the old all-faces
+        // interpretation or leave a stale lit output behind.
+        w.set_aux(select.0, select.1, select.2, SELECT_AUX_TAG);
+        w.set_data(select.0, select.1, select.2, 1);
+        w.pending_info.clear();
+        w.process_information(select.0, select.1, select.2);
+        assert!(w.pending_info.contains(&(select.0, select.1, select.2, 0)));
+        assert_eq!(w.info_masks(select.0, select.1, select.2), (0, 0));
+    }
+
+    #[test]
+    fn v9_select_switches_two_pulse_trains_through_real_ticks() {
+        const SKY: i32 = 80;
+        let mut w = directed_room(12101);
+        let select = (0, SKY, 0);
+        let control = (0, SKY - 1, 0);
+        let input_a = (1, SKY, 0);
+        let input_b = (-1, SKY, 0);
+        let lamp = (0, SKY + 1, 0);
+        w.set_block(select.0, select.1, select.2, SELECT);
+        w.set_block(lamp.0, lamp.1, lamp.2, LAMP);
+        // A closed-input latch is a manually pulsed, held-high source. Its
+        // output face points at SELECT; no environmental source can leak in.
+        for (at, output) in [
+            (control, [0, 1, 0]),
+            (input_a, [-1, 0, 0]),
+            (input_b, [1, 0, 0]),
+        ] {
+            w.set_block(at.0, at.1, at.2, LATCH);
+            assert!(w.set_info_faces(at.0, at.1, at.2, 0, face_bit(output).unwrap()));
+        }
+        for at in [select, control, input_a, input_b, lamp] {
+            w.enqueue(at.0, at.1, at.2);
+        }
+        for _ in 0..8 {
+            w.step();
+        }
+        assert_eq!(w.get_data(lamp.0, lamp.1, lamp.2), 0);
+
+        // Alternate both trains while control chooses each one in turn. The
+        // lamp is observed after the same committed information passes a
+        // player would see, not by calling the Boolean helper directly.
+        for (control_high, a_high, b_high) in [
+            (false, false, true), (false, true, false),
+            (true, false, true), (true, true, false),
+            (false, true, true), (true, false, false),
+        ] {
+            w.set_data(control.0, control.1, control.2, u8::from(control_high));
+            w.set_data(input_a.0, input_a.1, input_a.2, u8::from(a_high));
+            w.set_data(input_b.0, input_b.1, input_b.2, u8::from(b_high));
+            for at in [select, control, input_a, input_b, lamp] {
+                w.enqueue(at.0, at.1, at.2);
+            }
+            for _ in 0..8 {
+                w.step();
+            }
+            let expected = u8::from(select_output(control_high, a_high, b_high));
+            assert_eq!(w.get_data(select.0, select.1, select.2), expected,
+                "SELECT output for control={control_high} A={a_high} B={b_high}");
+            assert_eq!(w.get_data(lamp.0, lamp.1, lamp.2), expected,
+                "selected pulse reaches the output lamp");
+        }
+    }
+
+    #[test]
+    fn v9_declared_select_custom_faces_compose_all_truth_rows() {
+        const SKY: i32 = 80;
+        let mut w = directed_room(12102);
+        let declared = w.declare_matter("name = declared-select\nkind = select\n").unwrap();
+        assert_eq!(declared, 36, "SELECT remains the last built-in row");
+        let select = (0, SKY, 0);
+        // Deliberately do not use the default down/east/west/up layout.
+        let faces = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [0, 1, 0]];
+        let control = (0, SKY, 1);
+        let input_a = (0, SKY, -1);
+        let input_b = (1, SKY, 0);
+        let lamp = (0, SKY + 1, 0);
+        w.set_block(select.0, select.1, select.2, declared);
+        assert!(w.set_select_faces(select.0, select.1, select.2, faces));
+        assert_eq!(w.select_faces(select.0, select.1, select.2), Some(faces));
+        assert_eq!(
+            w.info_masks(select.0, select.1, select.2),
+            (face_bit(faces[0]).unwrap() | face_bit(faces[1]).unwrap() | face_bit(faces[2]).unwrap(), face_bit(faces[3]).unwrap())
+        );
+        w.set_block(lamp.0, lamp.1, lamp.2, LAMP);
+        for (at, face) in [(control, faces[0]), (input_a, faces[1]), (input_b, faces[2])] {
+            w.set_block(at.0, at.1, at.2, LATCH);
+            let output = [-face[0], -face[1], -face[2]];
+            assert!(w.set_info_faces(at.0, at.1, at.2, 0, face_bit(output).unwrap()));
+        }
+        for (control_high, a_high, b_high) in [
+            (false, false, false), (false, false, true), (false, true, false), (false, true, true),
+            (true, false, false), (true, false, true), (true, true, false), (true, true, true),
+        ] {
+            for (at, high) in [(control, control_high), (input_a, a_high), (input_b, b_high)] {
+                w.set_data(at.0, at.1, at.2, u8::from(high));
+            }
+            for at in [select, control, input_a, input_b, lamp] {
+                w.enqueue(at.0, at.1, at.2);
+            }
+            for _ in 0..8 {
+                w.step();
+            }
+            let expected = u8::from(select_output(control_high, a_high, b_high));
+            assert_eq!(w.get_data(select.0, select.1, select.2), expected,
+                "declared SELECT custom layout control={control_high} A={a_high} B={b_high}");
+            assert_eq!(w.get_data(lamp.0, lamp.1, lamp.2), expected,
+                "custom output face drives the lamp");
+        }
+    }
+
+    #[test]
+    fn v10_program_tables_run_identical_wiring_and_fail_closed() {
+        const SKY: i32 = 80;
+        let run = |table: &str, seed: u64| {
+            let mut w = directed_room(seed);
+            let id = w.declare_matter(&format!(
+                "name = process\nkind = program\ntable = {table}\n"
+            )).unwrap();
+            let at = (0, SKY, 0);
+            w.set_block(at.0, at.1, at.2, id);
+            for source in [(0, SKY - 1, 0), (1, SKY, 0), (-1, SKY, 0)] {
+                w.set_block(source.0, source.1, source.2, SIGNAL);
+            }
+            let mut outputs = Vec::new();
+            for (control, input_a, input_b) in [
+                (false, false, false), (false, false, true),
+                (false, true, false), (false, true, true),
+                (true, false, false), (true, false, true),
+                (true, true, false), (true, true, true),
+            ] {
+                for (source, high) in [
+                    ((0, SKY - 1, 0), control),
+                    ((1, SKY, 0), input_a),
+                    ((-1, SKY, 0), input_b),
+                ] {
+                    w.set_data(source.0, source.1, source.2, u8::from(high));
+                }
+                w.set_data(at.0, at.1, at.2, 0);
+                w.pending_info.clear();
+                w.process_information(at.0, at.1, at.2);
+                outputs.push(w.pending_info.iter()
+                    .find(|(x, y, z, _)| (*x, *y, *z) == at)
+                    .map_or(0, |entry| entry.3));
+            }
+            outputs
+        };
+        let and = run("0,0,0,0,0,0,0,1", 12103);
+        let or = run("0,1,1,1,1,1,1,1", 12104);
+        assert_eq!(and, vec![0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(or, vec![0, 1, 1, 1, 1, 1, 1, 1]);
+        assert_ne!(and, or, "the same wiring must follow the declared table, not a hard-coded law");
+        // Unlike AND/OR, this table distinguishes control, A and B rather than
+        // treating all three inputs symmetrically. It is control ? A : B.
+        let selected = run("0,1,0,1,0,0,1,1", 12106);
+        assert_eq!(selected, vec![0, 1, 0, 1, 0, 0, 1, 1]);
+
+        let mut w = directed_room(12105);
+        let id = w.declare_matter("name = hold-process\nkind = program\ntable = 2,2,2,2,2,2,2,2\n").unwrap();
+        w.set_block(0, SKY, 0, id);
+        w.set_data(0, SKY, 0, 1);
+        w.pending_info.clear();
+        w.process_information(0, SKY, 0);
+        assert!(w.pending_info.is_empty(), "HOLD retains the current output without a write");
+        assert_eq!(w.get_data(0, SKY, 0), 1);
+        assert!(!w.set_info_faces(0, SKY, 0, FACE_ALL, FACE_ALL),
+            "PROGRAM refuses the lossy two-mask interface");
+        let faces = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [0, 1, 0]];
+        assert!(w.set_program_faces(0, SKY, 0, faces));
+        assert_eq!(w.program_faces(0, SKY, 0), Some(faces));
+        assert_eq!(w.get_aux(0, SKY, 0), pack_program_faces(faces).unwrap());
+        w.set_aux(0, SKY, 0, PROGRAM_AUX_TAG);
+        w.set_data(0, SKY, 0, 1);
+        w.pending_info.clear();
+        w.process_information(0, SKY, 0);
+        assert!(w.pending_info.contains(&(0, SKY, 0, 0)));
+        assert_eq!(w.info_masks(0, SKY, 0), (0, 0));
     }
 
     #[test]

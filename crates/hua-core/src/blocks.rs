@@ -6,7 +6,10 @@
 use crate::physics::{Quantity, Source};
 
 /// Number of built-in block ids. Declared rows append after these.
-pub const BLOCK_COUNT: usize = 35;
+pub const BLOCK_COUNT: usize = 36;
+/// The pre-V9 built-in table ended at REGISTER (id 34). Old saves and HUS2
+/// scrolls use this boundary before declared rows are appended.
+pub const LEGACY_BUILTIN_COUNT: usize = 35;
 /// The byte representation used by mesh vertices, events and HUA cell records
 /// caps the whole table at 256 rows (ids 0..=255).
 pub const MAX_MATERIALS: usize = 256;
@@ -52,6 +55,9 @@ pub const COUNTER: u16 = 31;
 pub const NOT: u16 = 32;
 pub const DISPLAY: u16 = 33;
 pub const REGISTER: u16 = 34;
+/// V9 conditional composition: one control face selects between two data
+/// inputs, and the selected pulse leaves through the output face.
+pub const SELECT: u16 = 35;
 
 /// Simulation dispatch class (`Mat::kind`): which processor a cell runs.
 /// The laws dispatch on this row data, never on the block id (DECISIONS D19).
@@ -82,6 +88,12 @@ pub const KIND_DISPLAY: u8 = 10;
 /// is previous-input-high (edge memory). A rising edge at its inputs steps the
 /// value; it holds between edges; its most significant bit is its output.
 pub const KIND_REGISTER: u8 = 11;
+/// A two-input multiplexer. Its auxiliary word names four distinct faces in
+/// the order control, input A, input B, output; `data` bit 0 is the output.
+pub const KIND_SELECT: u8 = 12;
+/// A declared, data-only process. Its eight-entry truth table lives in the
+/// declaration, while this kind only supplies the processor dispatch class.
+pub const KIND_PROGRAM: u8 = 13;
 
 /// The six directions a directed inverter can face (its output side).
 /// `data` bits 1-3 hold `index + 1` for the facing; 0 means no facing, and
@@ -112,13 +124,159 @@ pub const FACE_NONE_CODE: u8 = 64;
 
 #[inline]
 pub fn is_information_kind(kind: u8) -> bool {
-    (KIND_SIGNAL..=KIND_REGISTER).contains(&kind)
+    (KIND_SIGNAL..=KIND_PROGRAM).contains(&kind)
 }
 
 /// Bit for an axis delta, or None for a non-axis/zero vector.
 #[inline]
 pub fn face_bit(delta: [i32; 3]) -> Option<u8> {
     FACINGS.iter().position(|f| *f == delta).map(|i| 1u8 << i)
+}
+
+/// The four faces of a SELECT, in control/A/B/output order. A zero auxiliary
+/// word uses this canonical layout: control below, A east, B west, output up.
+/// Keeping the zero default makes a directly placed SELECT useful without a
+/// separate initialization pass, while every non-zero layout is explicit.
+pub fn default_select_faces(output: [i32; 3]) -> Option<[[i32; 3]; 4]> {
+    let output_bit = face_bit(output)?;
+    let control = [-output[0], -output[1], -output[2]];
+    let control_bit = face_bit(control)?;
+    let mut remaining = FACINGS.iter().copied().filter(|face| {
+        face_bit(*face).is_some_and(|bit| bit != output_bit && bit != control_bit)
+    });
+    let a = remaining.next()?;
+    let b = remaining.next()?;
+    Some([control, a, b, output])
+}
+
+/// SELECT uses the row's auxiliary `u16`, rather than the two-mask V8 encoding.
+/// The high nibble is a tag and each of the low twelve bits groups stores one
+/// three-bit face code (1..=6 in `FACINGS` order). Four distinct faces are
+/// required; malformed or incomplete layouts fail closed in the simulation.
+pub const SELECT_AUX_TAG: u16 = 0xa000;
+
+#[inline]
+fn select_face_code(face: [i32; 3]) -> Option<u8> {
+    face_bit(face).map(|bit| bit.trailing_zeros() as u8 + 1)
+}
+
+/// Encode a complete SELECT layout. Duplicate, non-axis, or missing faces are
+/// refused rather than silently turning into an undirected connection.
+pub fn pack_select_faces(faces: [[i32; 3]; 4]) -> Option<u16> {
+    let mut packed = SELECT_AUX_TAG;
+    for (index, face) in faces.iter().copied().enumerate() {
+        let code = select_face_code(face)?;
+        if (0..index).any(|earlier| select_face_code(faces[earlier]) == Some(code)) {
+            return None;
+        }
+        packed |= u16::from(code) << (index * 3);
+    }
+    Some(packed)
+}
+
+/// Decode a SELECT layout. Zero is the canonical default; every other value
+/// must carry the tag and four valid, distinct face codes.
+pub fn select_faces(packed: u16) -> Option<[[i32; 3]; 4]> {
+    if packed == 0 {
+        return default_select_faces(FACINGS[2]);
+    }
+    if packed & 0xf000 != SELECT_AUX_TAG {
+        return None;
+    }
+    let mut faces = [[0; 3]; 4];
+    for (index, face) in faces.iter_mut().enumerate() {
+        let code = ((packed >> (index * 3)) & 7) as u8;
+        if !(1..=6).contains(&code) {
+            return None;
+        }
+        *face = FACINGS[code as usize - 1];
+    }
+    for i in 0..4 {
+        for j in 0..i {
+            if faces[i] == faces[j] {
+                return None;
+            }
+        }
+    }
+    Some(faces)
+}
+
+/// The two masks used by the shared connection router for a SELECT. The
+/// input mask is the union of control/A/B; the output mask is just the output
+/// face. Role-specific A/B/control selection happens in the processor itself.
+pub fn select_info_masks(packed: u16) -> Option<(u8, u8)> {
+    let faces = select_faces(packed)?;
+    let input = face_bit(faces[0])? | face_bit(faces[1])? | face_bit(faces[2])?;
+    let output = face_bit(faces[3])?;
+    Some((input, output))
+}
+
+/// The SELECT truth table. Control low chooses input A; control high chooses
+/// input B. Keeping this as one small function makes the processor and its
+/// exhaustive regression test share exactly the same conditional law.
+#[inline]
+pub fn select_output(control: bool, input_a: bool, input_b: bool) -> bool {
+    if control { input_b } else { input_a }
+}
+
+/// PROGRAM uses the same four roles as SELECT but a distinct auxiliary tag.
+/// The table itself is declaration state, never hidden in this per-cell word.
+pub const PROGRAM_AUX_TAG: u16 = 0xb000;
+
+pub fn default_program_faces(output: [i32; 3]) -> Option<[[i32; 3]; 4]> {
+    default_select_faces(output)
+}
+
+fn pack_four_faces_tagged(faces: [[i32; 3]; 4], tag: u16) -> Option<u16> {
+    let mut packed = tag;
+    for (index, face) in faces.iter().copied().enumerate() {
+        let code = select_face_code(face)?;
+        if (0..index).any(|earlier| select_face_code(faces[earlier]) == Some(code)) {
+            return None;
+        }
+        packed |= u16::from(code) << (index * 3);
+    }
+    Some(packed)
+}
+
+fn decode_four_faces_tagged(packed: u16, tag: u16) -> Option<[[i32; 3]; 4]> {
+    if packed & 0xf000 != tag {
+        return None;
+    }
+    let mut faces = [[0; 3]; 4];
+    for (index, face) in faces.iter_mut().enumerate() {
+        let code = ((packed >> (index * 3)) & 7) as u8;
+        if !(1..=6).contains(&code) {
+            return None;
+        }
+        *face = FACINGS[code as usize - 1];
+    }
+    for i in 0..4 {
+        for j in 0..i {
+            if faces[i] == faces[j] {
+                return None;
+            }
+        }
+    }
+    Some(faces)
+}
+
+pub fn pack_program_faces(faces: [[i32; 3]; 4]) -> Option<u16> {
+    pack_four_faces_tagged(faces, PROGRAM_AUX_TAG)
+}
+
+pub fn program_faces(packed: u16) -> Option<[[i32; 3]; 4]> {
+    if packed == 0 {
+        return default_program_faces(FACINGS[2]);
+    }
+    decode_four_faces_tagged(packed, PROGRAM_AUX_TAG)
+}
+
+pub fn program_info_masks(packed: u16) -> Option<(u8, u8)> {
+    let faces = program_faces(packed)?;
+    let input = face_bit(faces[0])? | face_bit(faces[1])? | face_bit(faces[2])?;
+    let output = face_bit(faces[3])?;
+    Some((input, output))
 }
 
 /// Pack two six-bit masks into the auxiliary `u16`. Zero is the legacy
@@ -639,6 +797,9 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
     // register — a four-bit counter; its top bit is its output.
     m(true, false, false, false, KIND_REGISTER, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-register-approximation")),
+    // select — control chooses A (low) or B (high); `data` bit 0 is the result.
+    m(true, false, false, false, KIND_SELECT, 0, 0, 7, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
+        .with_physical(assumed_physical(1200.0, 1000.0, 0.5, 0.65, "game-control-primitive-select-approximation")),
 ];
 
 /// A fresh world's material table: the built-in rows, owned by the world.
@@ -673,6 +834,7 @@ pub fn row_glow(mats: &[Mat], id: u16, data: u8) -> u8 {
             v => 3 + v,
         },
         KIND_REGISTER => u8::from(data & 8 != 0) * 13,
+        KIND_SELECT | KIND_PROGRAM => u8::from(data & 1 != 0) * 7,
         _ => m.emissive,
     }
 }
@@ -886,8 +1048,22 @@ mod tests {
     }
 
     #[test]
+    fn select_layouts_round_trip_and_malformed_layouts_fail_closed() {
+        let faces = [[0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0]];
+        let packed = pack_select_faces(faces).expect("four distinct axis faces");
+        assert_eq!(select_faces(packed), Some(faces));
+        assert_eq!(select_info_masks(packed), Some((face_bit(faces[0]).unwrap() | face_bit(faces[1]).unwrap() | face_bit(faces[2]).unwrap(), face_bit(faces[3]).unwrap())));
+        assert_eq!(select_faces(0), default_select_faces(FACINGS[2]));
+        assert!(pack_select_faces([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0]]).is_none());
+        assert!(pack_select_faces([faces[0], faces[0], faces[2], faces[3]]).is_none());
+        for malformed in [1, 0x4000, 0x8000, 0xc000, SELECT_AUX_TAG, SELECT_AUX_TAG | (1 << 12)] {
+            assert_eq!(select_faces(malformed), None, "malformed layout {malformed:#06x}");
+        }
+    }
+
+    #[test]
     fn information_rows_are_data_transducers_not_static_glow() {
-        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT, REGISTER] {
+        for id in [SIGNAL, LAMP, GATE, LATCH, COUNTER, NOT, REGISTER, SELECT] {
             let row = &BUILTIN_MATS[id as usize];
             assert_eq!(row.emissive, 0);
             assert_eq!(row_glow(&BUILTIN_MATS, id, 0), 0);
@@ -899,6 +1075,9 @@ mod tests {
         assert!(row_glow(&BUILTIN_MATS, COUNTER, 2) > 0);
         assert!(row_glow(&BUILTIN_MATS, NOT, 1) > 0);
         assert_eq!(row_glow(&BUILTIN_MATS, NOT, 0), 0, "a dark inverter does not glow");
+        assert!(row_glow(&BUILTIN_MATS, SELECT, 1) > 0);
+        assert_eq!(row_glow(&BUILTIN_MATS, SELECT, 0), 0);
+        assert!(BUILTIN_MATS[SELECT as usize].kind == KIND_SELECT);
         assert!(BUILTIN_MATS[NOT as usize].kind == KIND_NOT);
         assert!(BUILTIN_MATS[SIGNAL as usize].kind == KIND_SIGNAL);
         assert!(BUILTIN_MATS[LAMP as usize].kind == KIND_LAMP);

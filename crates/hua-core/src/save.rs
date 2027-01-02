@@ -7,13 +7,17 @@
 //! length-delimited canonical declaration section, and an integrity digest.
 //! HUA5 is used only when explicit V5 soil state differs from deterministic
 //! generation; it retains the HUA4 declaration layout and adds sparse soil
-//! records. HUA6 additionally persists V7/V8 auxiliary face/age state when it
+//! records. HUA6 additionally persists V7–V9 auxiliary face/age/layout state when it
 //! differs from the zero default. Ordinary built-in-only and declared saves
 //! therefore remain byte-for-byte HUA3/HUA4/HUA5 as appropriate. All readers
 //! are supported, and every record is validated before the destination world
-//! changes.
+//! changes. V9 adds a built-in SELECT row at id 35. New declaration sections
+//! carry `DECLARATION_LAYOUT_V2`; an unmarked HUA4/HUA5/HUA6 section is the
+//! legacy 35-row layout, whose declared cell ids are translated by one on load.
+//! Legacy names `select` and `mux` are accepted only on that compatibility
+//! path (or when explicitly marked on a subsequent save).
 
-use crate::blocks::{BLOCK_COUNT, Mat, MAX_MATERIALS, DIRT, GRASS};
+use crate::blocks::{BLOCK_COUNT, Mat, MAX_MATERIALS, DIRT, GRASS, LEGACY_BUILTIN_COUNT, SELECT};
 use crate::declare::{declare, Declared};
 use crate::world::{default_soil, lidx, Chunk, Pristine, Tree, World, CHUNK, CHUNK_VOL, WCX, WCZ, WORLD_H};
 use std::collections::BTreeMap;
@@ -25,12 +29,19 @@ const DECLARED_MAGIC: &[u8; 4] = b"HUA4";
 /// HUA5 adds explicit sparse soil state only when it differs from generation.
 /// Its common header and declaration section retain the HUA4 layout.
 const SOIL_MAGIC: &[u8; 4] = b"HUA5";
-/// HUA6 adds sparse V7/V8 auxiliary state (face masks and organic ages).
+/// HUA6 adds sparse V7–V9 auxiliary state (face masks, organic ages and SELECT layouts).
 const AUX_MAGIC: &[u8; 4] = b"HUA6";
 const HEADER: usize = 40;
 /// HUA4 header: common fields through byte 35, chunk count at 36, declaration
 /// count at 40, section length (u64) at 44, section digest (u64) at 52.
 const DECLARED_HEADER: usize = 60;
+/// High bits of the declaration-count word are format metadata, not counts.
+/// V2 means declaration ids use the current 36-row built-in table. The second
+/// bit preserves the narrow legacy-name exception when such a row is re-saved.
+pub const DECLARATION_LAYOUT_V2: u32 = 0x8000_0000;
+pub const DECLARATION_LEGACY_NAMES: u32 = 0x4000_0000;
+const DECLARATION_FLAGS: u32 = DECLARATION_LAYOUT_V2 | DECLARATION_LEGACY_NAMES;
+const DECLARATION_COUNT_MASK: u32 = !DECLARATION_FLAGS;
 /// A dense record: coordinates, then every cell.
 const RECORD: usize = 12 + CHUNK_VOL * 2;
 /// Sparse records begin with this in place of cx. cx is an i32, so the word is
@@ -105,6 +116,7 @@ fn parse_declarations(
     start: usize,
     section_len: usize,
     count: usize,
+    allow_legacy_names: bool,
 ) -> Option<(Vec<Declared>, Vec<Mat>)> {
     if count > MAX_MATERIALS - BLOCK_COUNT {
         return None;
@@ -124,11 +136,29 @@ fn parse_declarations(
         let source_bytes = section.get(pos..source_end)?;
         pos = source_end;
         let source = std::str::from_utf8(source_bytes).ok()?;
-        let declaration = declare(source).ok()?;
-        if source != declaration.canonical_source().as_str() {
+        // `mux` is an authoring alias for SELECT; canonical storage always uses
+        // `select`. On the marked legacy path, normalize that one exact line
+        // only for the reserved `select`/`mux` declaration names. Ordinary
+        // noncanonical legacy source remains refused. The normalized form is
+        // what gets persisted on the next save.
+        let normalized = if allow_legacy_names {
+            source.replace("kind = mux\n", "kind = select\n")
+        } else {
+            source.to_string()
+        };
+        let parse_source = normalized.as_str();
+        let declaration = declare(parse_source).ok()?;
+        let legacy_name = allow_legacy_names
+            && matches!(declaration.name.as_str(), "select" | "mux");
+        let legacy_alias = parse_source != source;
+        if legacy_alias && !legacy_name {
             return None;
         }
-        if crate::declare::is_builtin_name(&declaration.name)
+        let canonical = declaration.canonical_source();
+        if source != canonical.as_str() && !(legacy_alias && parse_source == canonical.as_str()) {
+            return None;
+        }
+        if (crate::declare::is_builtin_name(&declaration.name) && !legacy_name)
             || declarations.iter().any(|old| old.name == declaration.name)
         {
             return None;
@@ -154,12 +184,46 @@ fn known_cell(cell: u16, mats_len: usize) -> bool {
     id < mats_len && id < MAX_MATERIALS
 }
 
+#[inline]
+fn is_legacy_declaration_name(name: &str) -> bool {
+    matches!(name, "select" | "mux")
+}
+
+/// Validate a cell against the table that wrote it, then translate the old
+/// declaration id space to the V2 table. Only the low byte is an id; age,
+/// awake and hand-shaped bits remain untouched.
+fn migrate_cell(
+    cell: u16,
+    legacy_layout: bool,
+    declaration_count: usize,
+    new_mats_len: usize,
+) -> Option<u16> {
+    let old_len = if legacy_layout {
+        LEGACY_BUILTIN_COUNT.checked_add(declaration_count)?
+    } else {
+        new_mats_len
+    };
+    if !known_cell(cell, old_len) {
+        return None;
+    }
+    if legacy_layout && declaration_count > 0 && (cell & 0xff) as usize >= LEGACY_BUILTIN_COUNT {
+        let id = (cell & 0xff) as usize + 1;
+        if id >= new_mats_len || id >= MAX_MATERIALS {
+            return None;
+        }
+        Some((cell & 0xff00) | id as u16)
+    } else {
+        Some(cell)
+    }
+}
+
 impl World {
     pub fn save(&mut self) -> Vec<u8> {
         // A row without its declaration cannot be reconstructed on load. Do
         // not emit a save that silently loses that row; normal worlds always
         // satisfy this invariant through `declare_matter`.
-        if self.mats.len() != BLOCK_COUNT + self.declarations.len() {
+        let builtin_count = if self.legacy_layout { LEGACY_BUILTIN_COUNT } else { BLOCK_COUNT };
+        if self.mats.len() != builtin_count + self.declarations.len() {
             return Vec::new();
         }
         let has_declarations = !self.declarations.is_empty();
@@ -169,6 +233,14 @@ impl World {
                 modified.push(self.slot_coords(s));
             }
         }
+        // HUA3 predates SELECT. A declaration-free world containing the new
+        // built-in row still needs a V2-marked declaration section so a legacy
+        // reader cannot mistake id 35 for an undeclared row. Worlds without
+        // SELECT keep their original HUA3 bytes exactly.
+        let v2_required = !self.legacy_layout && (has_declarations || modified.iter().any(|&(cx, cy, cz)| {
+            let Some(s) = slot_index(cx, cy, cz) else { return false };
+            self.chunks[s].as_ref().is_some_and(|c| c.blocks.iter().any(|&id| id == SELECT))
+        }));
         // Legacy formats remain byte-for-byte sufficient while soil agrees
         // with the seed. A changed moisture/fertility value needs HUA5; never
         // hide that state in the plant/information `data` byte.
@@ -187,12 +259,15 @@ impl World {
             let Some(s) = slot_index(cx, cy, cz) else { return false };
             self.chunks[s].as_ref().is_some_and(|c| c.aux.iter().any(|&v| v != 0))
         });
+        // A legacy replay world still needs an unmarked declaration section;
+        // only the layout flag, not the section itself, is suppressed.
+        let declaration_section = has_declarations || soil_aware || aux_aware || v2_required;
         let mut out = Vec::with_capacity(64 + 8192 * 16);
         out.extend_from_slice(if aux_aware {
             AUX_MAGIC
         } else if soil_aware {
             SOIL_MAGIC
-        } else if has_declarations {
+        } else if declaration_section {
             DECLARED_MAGIC
         } else {
             MAGIC
@@ -216,9 +291,13 @@ impl World {
         // The chunk count keeps its HUA3 offset in both formats.
         let records_at = out.len();
         out.extend_from_slice(&[0u8; 4]);
-        if soil_aware || aux_aware || has_declarations {
+        if declaration_section {
             let section = encode_declarations(&self.declarations);
-            out.extend_from_slice(&(self.declarations.len() as u32).to_le_bytes());
+            let legacy_names = self.declarations.iter().any(|d| is_legacy_declaration_name(&d.name));
+            let count_word = self.declarations.len() as u32
+                | if self.legacy_layout { 0 } else { DECLARATION_LAYOUT_V2 }
+                | if !self.legacy_layout && legacy_names { DECLARATION_LEGACY_NAMES } else { 0 };
+            out.extend_from_slice(&count_word.to_le_bytes());
             out.extend_from_slice(&(section.len() as u64).to_le_bytes());
             out.extend_from_slice(&declaration_digest(&section).to_le_bytes());
             out.extend_from_slice(&section);
@@ -377,35 +456,54 @@ impl World {
         };
         // Parse declarations and all chunk records into local state first.
         // Nothing below this point mutates `self` until every check passes.
-        let (declarations, mats, mut pos) = if is_hua4 || is_hua5 || is_hua6 {
-            let declaration_count = match u32_at(bytes, 40) {
-                Some(count) => count as usize,
-                None => return false,
+        let (declarations, mats, mut pos, declaration_count, legacy_layout) =
+            if is_hua4 || is_hua5 || is_hua6 {
+                let count_word = match u32_at(bytes, 40) {
+                    Some(count) => count,
+                    None => return false,
+                };
+                let layout_v2 = count_word & DECLARATION_LAYOUT_V2 != 0;
+                let legacy_names = count_word & DECLARATION_LEGACY_NAMES != 0;
+                let declaration_count = (count_word & DECLARATION_COUNT_MASK) as usize;
+                let legacy_layout = !layout_v2;
+                // An unmarked section is the old 35-row declaration layout.
+                // The explicit flag lets a migrated row survive another save.
+                let allow_legacy_names = legacy_layout || legacy_names;
+                let section_len = match u64_at(bytes, 44).and_then(|n| usize::try_from(n).ok()) {
+                    Some(len) => len,
+                    None => return false,
+                };
+                let expected_digest = match u64_at(bytes, 52) {
+                    Some(digest) => digest,
+                    None => return false,
+                };
+                let section_end = match DECLARED_HEADER.checked_add(section_len) {
+                    Some(end) if end <= bytes.len() => end,
+                    _ => return false,
+                };
+                let section = &bytes[DECLARED_HEADER..section_end];
+                if declaration_digest(section) != expected_digest {
+                    return false;
+                }
+                let (declarations, mats) = match parse_declarations(
+                    bytes,
+                    DECLARED_HEADER,
+                    section_len,
+                    declaration_count,
+                    allow_legacy_names,
+                ) {
+                    Some(parsed) => parsed,
+                    None => return false,
+                };
+                // V10 did not exist in the pre-V9 declaration language. Never
+                // let a crafted legacy-layout section acquire PROGRAM later.
+                if legacy_layout && declarations.iter().any(|d| d.kind == crate::blocks::KIND_PROGRAM) {
+                    return false;
+                }
+                (declarations, mats, section_end, declaration_count, legacy_layout)
+            } else {
+                (Vec::new(), crate::blocks::builtin_mats(), HEADER, 0, true)
             };
-            let section_len = match u64_at(bytes, 44).and_then(|n| usize::try_from(n).ok()) {
-                Some(len) => len,
-                None => return false,
-            };
-            let expected_digest = match u64_at(bytes, 52) {
-                Some(digest) => digest,
-                None => return false,
-            };
-            let section_end = match DECLARED_HEADER.checked_add(section_len) {
-                Some(end) if end <= bytes.len() => end,
-                _ => return false,
-            };
-            let section = &bytes[DECLARED_HEADER..section_end];
-            if declaration_digest(section) != expected_digest {
-                return false;
-            }
-            let (declarations, mats) = match parse_declarations(bytes, DECLARED_HEADER, section_len, declaration_count) {
-                Some(parsed) => parsed,
-                None => return false,
-            };
-            (declarations, mats, section_end)
-        } else {
-            (Vec::new(), crate::blocks::builtin_mats(), HEADER)
-        };
 
         let mut records: Vec<CellRecord> = Vec::with_capacity(record_count.min(4096));
         let mut soil_records: Vec<SoilRecord> = Vec::new();
@@ -500,9 +598,12 @@ impl World {
                     let at = header_end + k * 4;
                     let i = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
                     let cell = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
-                    if i as usize >= CHUNK_VOL || !known_cell(cell, mats.len()) {
+                    if i as usize >= CHUNK_VOL {
                         return false;
                     }
+                    let Some(cell) = migrate_cell(cell, legacy_layout, declaration_count, mats.len()) else {
+                        return false;
+                    };
                     cells.push((i, cell));
                 }
                 pos = record_end;
@@ -516,15 +617,13 @@ impl World {
                     (Some(cx), Some(cy), Some(cz)) => (cx, cy, cz),
                     _ => return false,
                 };
-                let cells: Vec<(u16, u16)> = (12..RECORD)
-                    .step_by(2)
-                    .map(|at| {
-                        let cell = u16::from_le_bytes([bytes[pos + at], bytes[pos + at + 1]]);
-                        (((at - 12) / 2) as u16, cell)
-                    })
-                    .collect();
-                if cells.iter().any(|&(_, cell)| !known_cell(cell, mats.len())) {
-                    return false;
+                let mut cells: Vec<(u16, u16)> = Vec::with_capacity(CHUNK_VOL);
+                for at in (12..RECORD).step_by(2) {
+                    let cell = u16::from_le_bytes([bytes[pos + at], bytes[pos + at + 1]]);
+                    let Some(cell) = migrate_cell(cell, legacy_layout, declaration_count, mats.len()) else {
+                        return false;
+                    };
+                    cells.push((((at - 12) / 2) as u16, cell));
                 }
                 pos = record_end;
                 records.push((cx, cy, cz, cells));
@@ -569,6 +668,9 @@ impl World {
         self.spawn = spawn;
         self.mats = mats;
         self.declarations = declarations;
+        // Loading always reconstructs the current 36-row table; legacy cell
+        // ids have already been migrated above.
+        self.legacy_layout = false;
         for s in 0..self.chunks.len() {
             self.chunks[s] = None;
             self.modified[s] = false;
@@ -765,6 +867,66 @@ mod tests {
         settle(w);
     }
 
+    /// A declaration-only HUA4 fixture with no chunk records. Zeroed common
+    /// fields are a valid arrival at the origin; this isolates declaration
+    /// validation from cell-id migration.
+    fn declaration_only_save(source: &str, count_flags: u32) -> Vec<u8> {
+        let mut section = Vec::new();
+        section.extend_from_slice(&(source.len() as u64).to_le_bytes());
+        section.extend_from_slice(source.as_bytes());
+        let mut bytes = vec![0; DECLARED_HEADER + section.len()];
+        bytes[..4].copy_from_slice(DECLARED_MAGIC);
+        bytes[40..44].copy_from_slice(&count_flags.to_le_bytes());
+        bytes[44..52].copy_from_slice(&(section.len() as u64).to_le_bytes());
+        bytes[52..60].copy_from_slice(&declaration_digest(&section).to_le_bytes());
+        bytes[DECLARED_HEADER..].copy_from_slice(&section);
+        bytes
+    }
+
+    /// Turn a current V2 declaration save into the old 35-row id space. This
+    /// is a test fixture generator, not a loader shortcut: it rewrites only
+    /// cell ids and clears the two layout flags, leaving the declaration
+    /// section and its digest untouched.
+    fn legacy_declaration_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        let count = u32_at(&out, 40).unwrap() & DECLARATION_COUNT_MASK;
+        out[40..44].copy_from_slice(&count.to_le_bytes());
+        let section_len = u64_at(&out, 44).unwrap() as usize;
+        let record_count = u32_at(&out, 36).unwrap() as usize;
+        let mut pos = DECLARED_HEADER + section_len;
+        for _ in 0..record_count {
+            let tag = i32_at(&out, pos).unwrap();
+            if tag == SPARSE || tag == SOIL_SPARSE || tag == AUX_SPARSE {
+                let n = u16::from_le_bytes([out[pos + 16], out[pos + 17]]) as usize;
+                if tag == SPARSE {
+                    for k in 0..n {
+                        let at = pos + 18 + k * 4 + 2;
+                        let cell = u16::from_le_bytes([out[at], out[at + 1]]);
+                        let id = (cell & 0xff) as usize;
+                        assert_ne!(id, LEGACY_BUILTIN_COUNT, "the legacy fixture cannot contain built-in SELECT");
+                        let migrated = if id > LEGACY_BUILTIN_COUNT { id - 1 } else { id };
+                        let cell = (cell & 0xff00) | migrated as u16;
+                        out[at..at + 2].copy_from_slice(&cell.to_le_bytes());
+                    }
+                }
+                pos += 18 + n * 4;
+            } else {
+                for i in 0..CHUNK_VOL {
+                    let at = pos + 12 + i * 2;
+                    let cell = u16::from_le_bytes([out[at], out[at + 1]]);
+                    let id = (cell & 0xff) as usize;
+                    assert_ne!(id, LEGACY_BUILTIN_COUNT, "the legacy fixture cannot contain built-in SELECT");
+                    let migrated = if id > LEGACY_BUILTIN_COUNT { id - 1 } else { id };
+                    let cell = (cell & 0xff00) | migrated as u16;
+                    out[at..at + 2].copy_from_slice(&cell.to_le_bytes());
+                }
+                pos += RECORD;
+            }
+        }
+        assert_eq!(pos, out.len());
+        out
+    }
+
     #[test]
     fn declared_rows_round_trip_save_and_full_state_hash() {
         let mut a = fixture(12345);
@@ -785,6 +947,181 @@ mod tests {
         assert_eq!(b.mats.len(), a.mats.len());
         assert_eq!(b.state_hash(), hash, "declaration and resident state must survive exactly");
         assert_eq!(b.save(), bytes, "a loaded declaration save is stable");
+    }
+
+    #[test]
+    fn legacy_declaration_ids_migrate_through_hua4_hua5_and_hua6() {
+        for version in 4..=6 {
+            let mut source = fixture(12345);
+            let id = source.declare_matter(
+                "name = legacy-row\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\n",
+            ).unwrap();
+            assert_eq!(id, 36, "SELECT occupies the new built-in id 35");
+            source.set_block(0, SKY, 0, id);
+            if version >= 5 {
+                source.set_block(2, SKY, 0, DIRT);
+                assert!(source.set_soil(2, SKY, 0, 201, 77));
+            }
+            if version >= 6 {
+                source.set_block(1, SKY, 0, crate::blocks::LATCH);
+                assert!(source.set_facing(1, SKY, 0, [0, 0, 1]));
+            }
+            settle(&mut source);
+            let current = source.save();
+            let expected_magic: &[u8] = match version {
+                4 => b"HUA4",
+                5 => b"HUA5",
+                _ => b"HUA6",
+            };
+            assert_eq!(&current[..4], expected_magic);
+            let legacy = legacy_declaration_bytes(&current);
+            assert_eq!(&legacy[..4], expected_magic);
+            let mut loaded = World::new(12345);
+            assert!(loaded.load(&legacy), "legacy HUA{version} declaration ids must migrate");
+            align_residency(&mut loaded);
+            assert_eq!(loaded.get_block(0, SKY, 0), id,
+                "legacy declaration id 35 becomes current declaration id 36");
+            assert_eq!(loaded.declarations, source.declarations);
+            if version >= 5 {
+                assert_eq!(loaded.get_soil(2, SKY, 0), source.get_soil(2, SKY, 0));
+            }
+            if version >= 6 {
+                assert_eq!(loaded.get_aux(1, SKY, 0), source.get_aux(1, SKY, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_dense_records_migrate_only_declared_ids() {
+        let mut source = fixture(12345);
+        let id = source.declare_matter(
+            "name = dense-legacy-row\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\n",
+        ).unwrap();
+        let slot = crate::world::slot_of(0, 0, 0).unwrap();
+        {
+            let chunk = source.chunks[slot].as_mut().unwrap();
+            // 1,025 changed cells force the dense record path. The declared
+            // row has no default soil, so this isolates cell-id migration from
+            // HUA5 soil records as well.
+            for i in 0..=1024 {
+                chunk.blocks[i] = id;
+                chunk.data[i] = 0;
+                chunk.aux[i] = 0;
+                chunk.soil_fertility[i] = 0;
+                chunk.soil_moisture[i] = 0;
+            }
+        }
+        source.modified[slot] = true;
+        let current = source.save();
+        assert_eq!(&current[..4], b"HUA4");
+        assert_eq!(u32_at(&current, 36), Some(1));
+        let section_len = u64_at(&current, 44).unwrap() as usize;
+        let records_at = DECLARED_HEADER + section_len;
+        assert_eq!(i32_at(&current, records_at), Some(0), "the fixture must emit a dense record");
+
+        let legacy = legacy_declaration_bytes(&current);
+        assert_eq!(i32_at(&legacy, records_at), Some(0));
+        let mut loaded = World::new(12345);
+        assert!(loaded.load(&legacy), "dense legacy declaration ids must migrate");
+        align_residency(&mut loaded);
+        assert_eq!(loaded.get_block(0, 0, 0), id);
+        assert_eq!(loaded.get_block(0, 4, 0), id, "the last changed cell is migrated too");
+        assert_eq!(loaded.get_block(15, 0, 0), source.get_block(15, 0, 0),
+            "an untouched built-in cell must not be shifted");
+        assert_eq!(loaded.declarations, source.declarations);
+    }
+
+    #[test]
+    fn legacy_reserved_names_and_mux_alias_are_narrow() {
+        let fields = "solid = true\nopaque = true\nhardness = 90\nconductivity = 60\nheat_capacity = 128\nemissive = 0\nflammable = 0\n";
+        let reserved = format!("name = select\nkind = select\n{fields}");
+        let alias = format!("name = mux\nkind = mux\n{fields}");
+        for source in [reserved.clone(), alias.clone()] {
+            let mut loaded = World::new(1);
+            assert!(loaded.load(&declaration_only_save(&source, 1)),
+                "the legacy reserved-name path must accept {source:?}");
+            assert_eq!(loaded.declarations.len(), 1);
+            assert_eq!(loaded.declarations[0].kind, crate::blocks::KIND_SELECT);
+            assert!(loaded.declarations[0].canonical_source().contains("kind = select\n"),
+                "a legacy alias is canonicalized on the next save");
+            let saved = loaded.save();
+            assert_ne!(u32_at(&saved, 40).unwrap() & DECLARATION_LEGACY_NAMES, 0,
+                "the reserved-name exception must survive a canonical re-save");
+            let mut reloaded = World::new(1);
+            assert!(reloaded.load(&saved), "a canonical legacy-name row must load again");
+            assert_eq!(reloaded.declarations, loaded.declarations);
+        }
+
+        let ordinary_alias = format!("name = ordinary\nkind = mux\n{fields}");
+        let mut destination = World::new(1);
+        assert!(!destination.load(&declaration_only_save(&ordinary_alias, 1)),
+            "the mux alias cannot authorize an unrelated declaration name");
+        assert!(!destination.load(&declaration_only_save(&reserved, DECLARATION_LAYOUT_V2 | 1)),
+            "V2 declaration validation does not inherit the legacy name exception");
+
+        let mut fresh = World::new(1);
+        assert!(fresh.declare_matter(&reserved).is_err(), "new reserved names remain refused");
+        assert!(fresh.declare_matter(&alias).is_err(), "the reserved mux name remains refused");
+        let ordinary = fresh.declare_matter(&ordinary_alias).unwrap();
+        assert_eq!(ordinary, 36);
+        assert!(fresh.declarations[0].canonical_source().contains("kind = select\n"),
+            "new mux authoring canonicalizes to select without making id 35 a declaration");
+    }
+
+    #[test]
+    fn replay_legacy_world_saves_an_unmarked_migratable_layout() {
+        let mut source = World::new_legacy(12345);
+        assert_eq!(source.mats.len(), LEGACY_BUILTIN_COUNT);
+        let id = source.declare_matter(
+            "name = select\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\n",
+        ).unwrap();
+        assert_eq!(id, LEGACY_BUILTIN_COUNT as u16);
+        assert!(source.declare_matter("name = old-select-kind\nkind = select\n").is_err(),
+            "an old replay cannot acquire the new SELECT kind");
+        source.ensure_chunk(0, SKY / CHUNK, 0);
+        source.set_block(0, SKY, 0, id);
+        settle(&mut source);
+        let bytes = source.save();
+        assert_eq!(&bytes[..4], b"HUA4");
+        let flags = u32_at(&bytes, 40).unwrap();
+        assert_eq!(flags & (DECLARATION_LAYOUT_V2 | DECLARATION_LEGACY_NAMES), 0,
+            "a legacy replay save remains in the old layout");
+
+        let mut loaded = World::new(999);
+        assert!(loaded.load(&bytes));
+        assert!(!loaded.legacy_layout);
+        assert_eq!(loaded.get_block(0, SKY, 0), id + 1,
+            "the old declared cell moves behind built-in SELECT");
+        assert_eq!(loaded.declarations[0].name, "select");
+        let current = loaded.save();
+        assert_ne!(u32_at(&current, 40).unwrap() & DECLARATION_LAYOUT_V2, 0);
+        assert_ne!(u32_at(&current, 40).unwrap() & DECLARATION_LEGACY_NAMES, 0);
+        let mut reloaded = World::new(999);
+        assert!(reloaded.load(&current));
+        assert_eq!(reloaded.get_block(0, SKY, 0), id + 1);
+    }
+
+    #[test]
+    fn an_undeclared_legacy_id_35_is_not_silently_builtin_select() {
+        let mut source = fixture(12345);
+        source.set_block(0, SKY, 0, STONE);
+        let mut bytes = source.save();
+        assert_eq!(&bytes[..4], b"HUA3");
+        let first = if i32_at(&bytes, HEADER) == Some(SPARSE) {
+            HEADER + 18 + 2
+        } else {
+            HEADER + 12
+        };
+        let cell = u16::from_le_bytes([bytes[first], bytes[first + 1]]);
+        let cell = (cell & 0xff00) | 35;
+        bytes[first..first + 2].copy_from_slice(&cell.to_le_bytes());
+
+        let mut destination = fixture(999);
+        destination.set_block(1, SKY, 1, STONE);
+        let before = (destination.mats.len(), destination.declarations.len(), destination.state_hash());
+        assert!(!destination.load(&bytes), "old id 35 has no built-in SELECT meaning");
+        assert_eq!(destination.get_block(1, SKY, 1), STONE);
+        assert_eq!((destination.mats.len(), destination.declarations.len(), destination.state_hash()), before);
     }
 
     #[test]
@@ -970,6 +1307,114 @@ mod tests {
         b.tick = phase.wrapping_sub(1);
         b.step();
         assert_eq!(b.get_aux(1, SKY, 0), 0x0304, "loaded organic state resumes on its due tick");
+    }
+
+    #[test]
+    fn v9_select_layout_and_output_round_trip_through_hua6() {
+        // The zero auxiliary word is a valid default layout, not a reason to
+        // write an old HUA3 file containing an ambiguous id 35.
+        let mut plain = fixture(12345);
+        plain.set_block(0, SKY, 0, crate::blocks::SELECT);
+        plain.set_data(0, SKY, 0, 1);
+        settle(&mut plain);
+        let plain_hash = plain.state_hash();
+        let plain_bytes = plain.save();
+        assert_eq!(&plain_bytes[..4], b"HUA4");
+        let mut plain_loaded = World::new(12345);
+        assert!(plain_loaded.load(&plain_bytes));
+        align_residency(&mut plain_loaded);
+        assert_eq!(plain_loaded.get_block(0, SKY, 0), crate::blocks::SELECT);
+        assert_eq!(plain_loaded.get_data(0, SKY, 0), 1);
+        assert_eq!(plain_loaded.state_hash(), plain_hash);
+
+        let mut a = fixture(12345);
+        a.set_block(0, SKY, 0, crate::blocks::SELECT);
+        let faces = [[0, 0, -1], [0, 0, 1], [1, 0, 0], [-1, 0, 0]];
+        assert!(a.set_select_faces(0, SKY, 0, faces));
+        a.set_data(0, SKY, 0, 1);
+        settle(&mut a);
+        let hash = a.state_hash();
+        let bytes = a.save();
+        assert_eq!(&bytes[..4], b"HUA6");
+
+        let mut b = World::new(12345);
+        assert!(b.load(&bytes));
+        align_residency(&mut b);
+        assert_eq!(b.select_faces(0, SKY, 0), Some(faces));
+        assert_eq!(b.get_data(0, SKY, 0), 1);
+        assert_eq!(b.state_hash(), hash, "SELECT layout and output are state, not render metadata");
+        settle(&mut b);
+        assert_eq!(b.state_hash(), hash, "reload must not itself advance the output");
+
+        // A malformed auxiliary word is persisted as data, but it must not
+        // acquire a legacy all-face meaning when it is loaded.
+        let mut malformed = fixture(12345);
+        malformed.set_block(0, SKY, 0, crate::blocks::SELECT);
+        malformed.set_aux(0, SKY, 0, crate::blocks::SELECT_AUX_TAG);
+        malformed.set_data(0, SKY, 0, 1);
+        settle(&mut malformed);
+        let malformed_bytes = malformed.save();
+        assert_eq!(&malformed_bytes[..4], b"HUA6");
+        let mut malformed_loaded = World::new(12345);
+        assert!(malformed_loaded.load(&malformed_bytes));
+        align_residency(&mut malformed_loaded);
+        assert_eq!(malformed_loaded.select_faces(0, SKY, 0), None);
+        assert_eq!(malformed_loaded.info_masks(0, SKY, 0), (0, 0));
+        malformed_loaded.enqueue(0, SKY, 0);
+        malformed_loaded.step();
+        assert_eq!(malformed_loaded.get_data(0, SKY, 0), 0,
+            "the first processed tick clears a stale malformed output");
+    }
+
+    #[test]
+    fn v10_program_table_wiring_output_and_hash_round_trip() {
+        let mut a = fixture(12345);
+        let id = a.declare_matter(
+            "name = saved-process\nkind = program\ntable = 0,0,0,0,0,0,0,1\n",
+        ).unwrap();
+        a.set_block(0, SKY, 0, id);
+        let faces = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [0, 1, 0]];
+        assert!(a.set_program_faces(0, SKY, 0, faces));
+        a.set_data(0, SKY, 0, 1);
+        settle(&mut a);
+        let hash = a.state_hash();
+        let bytes = a.save();
+        assert_eq!(&bytes[..4], b"HUA6");
+        assert!(String::from_utf8_lossy(&bytes).contains("table = 0,0,0,0,0,0,0,1"));
+
+        let mut b = World::new(12345);
+        assert!(b.load(&bytes));
+        align_residency(&mut b);
+        assert_eq!(b.declarations, a.declarations);
+        assert_eq!(b.program(id).unwrap().canonical(), "0,0,0,0,0,0,0,1");
+        assert_eq!(b.program_faces(0, SKY, 0), Some(faces));
+        assert_eq!(b.get_data(0, SKY, 0), 1);
+        assert_eq!(b.state_hash(), hash);
+        assert_eq!(b.save(), bytes);
+
+        // Identical resident wiring with a different declared table is a
+        // different program and therefore a different sealed state.
+        let mut other = fixture(12345);
+        let other_id = other.declare_matter(
+            "name = saved-process\nkind = program\ntable = 0,1,1,1,1,1,1,1\n",
+        ).unwrap();
+        other.set_block(0, SKY, 0, other_id);
+        assert!(other.set_program_faces(0, SKY, 0, faces));
+        other.set_data(0, SKY, 0, 1);
+        settle(&mut other);
+        assert_ne!(other.state_hash(), hash);
+
+        // A valid digest does not make an unknown opcode acceptable.
+        let canonical = a.declarations[0].canonical_source();
+        let invalid = canonical.replace(
+            "table = 0,0,0,0,0,0,0,1",
+            "table = 0,0,0,0,0,0,0,3",
+        );
+        let bad = declaration_only_save(&invalid, DECLARATION_LAYOUT_V2);
+        let mut destination = fixture(777);
+        let before = destination.state_hash();
+        assert!(!destination.load(&bad));
+        assert_eq!(destination.state_hash(), before, "a refused table is atomic");
     }
 
     #[test]

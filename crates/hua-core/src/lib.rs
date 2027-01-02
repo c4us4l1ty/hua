@@ -464,6 +464,14 @@ pub extern "C" fn hua_world_new(seed: u32) -> *mut World {
     Box::into_raw(w)
 }
 
+/// Replay-only constructor for an unmarked pre-V9 HUS2 declaration table.
+/// Normal game and tool worlds use `hua_world_new` and the current 36 rows.
+#[no_mangle]
+pub extern "C" fn hua_world_new_legacy(seed: u32) -> *mut World {
+    let w = Box::new(World::new_legacy(seed as u64));
+    Box::into_raw(w)
+}
+
 #[no_mangle]
 pub extern "C" fn hua_world_free(w: *mut World) {
     if !w.is_null() {
@@ -490,6 +498,34 @@ pub extern "C" fn hua_declare_matter(w: *mut World, ptr: *const u8, len: usize) 
         Err(_) => return -2,
     };
     match w.declare_matter(source) {
+        Ok(id) => id as i32,
+        Err(declare::DeclareError::DuplicateName(_)) => -4,
+        Err(declare::DeclareError::TableFull) => -5,
+        Err(_) => -3,
+    }
+}
+
+/// Replay-only import of a declaration carrying the narrow legacy
+/// `select`/`mux` name exception. The current table and current id space are
+/// retained; ordinary Forge authoring continues to use `hua_declare_matter`.
+#[no_mangle]
+pub extern "C" fn hua_declare_matter_legacy_names(
+    w: *mut World,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    if ptr.is_null() {
+        return -1;
+    }
+    let w = match unsafe { w.as_mut() } {
+        Some(w) => w,
+        None => return -1,
+    };
+    let source = match std::str::from_utf8(unsafe { slice::from_raw_parts(ptr, len) }) {
+        Ok(source) => source,
+        Err(_) => return -2,
+    };
+    match w.declare_matter_legacy_names(source) {
         Ok(id) => id as i32,
         Err(declare::DeclareError::DuplicateName(_)) => -4,
         Err(declare::DeclareError::TableFull) => -5,
@@ -580,6 +616,172 @@ pub extern "C" fn hua_set_block(w: *mut World, x: i32, y: i32, z: i32, id: u16) 
         Some(w) => w.set_block(x, y, z, id),
         None => 0,
     }
+}
+
+/// Read the row-interpreted information `data` byte. This is tool-facing state
+/// access, not a general block editor: block writes remain the only way to
+/// change matter ids.
+#[no_mangle]
+pub extern "C" fn hua_get_data(w: *mut World, x: i32, y: i32, z: i32) -> u8 {
+    match unsafe { w.as_ref() } {
+        Some(w) => w.get_data(x, y, z),
+        None => 0,
+    }
+}
+
+/// Set an information cell's `data` byte and wake its neighbourhood. The
+/// caller must use the meaning declared for the row; this does not alter the
+/// block id or auxiliary layout.
+#[no_mangle]
+pub extern "C" fn hua_set_data(w: *mut World, x: i32, y: i32, z: i32, value: u8) -> i32 {
+    let Some(w) = (unsafe { w.as_mut() }) else { return 0 };
+    // get_block returns AIR for an unresident cell (and BEDROCK below the
+    // world), so this also rejects invalid coordinates without a write.
+    let id = w.get_block(x, y, z);
+    if !blocks::is_information_kind(w.mat(id).kind) {
+        return 0;
+    }
+    w.set_data(x, y, z, value);
+    w.enqueue(x, y, z);
+    for (nx, ny, nz) in crate::world::neighbors6(x, y, z) {
+        w.enqueue(nx, ny, nz);
+    }
+    1
+}
+
+/// Read the independent input/output masks of an information row. Two bytes
+/// are written in `FACINGS` bit order. SELECT returns its derived union/output
+/// masks; use `hua_get_select_faces` when the four roles are needed.
+#[no_mangle]
+pub extern "C" fn hua_get_info_faces(w: *mut World, x: i32, y: i32, z: i32, out: *mut u8) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    let id = w.get_block(x, y, z);
+    if !blocks::is_information_kind(w.mat(id).kind) {
+        return 0;
+    }
+    let (input, output) = w.info_masks(x, y, z);
+    unsafe {
+        *out = input;
+        *out.add(1) = output;
+    }
+    1
+}
+
+/// Set independent input/output masks on a non-SELECT information row. SELECT
+/// deliberately refuses this ambiguous operation; its four named faces have
+/// their own ABI below. Returns 1 on an accepted write and 0 on refusal.
+#[no_mangle]
+pub extern "C" fn hua_set_info_faces(
+    w: *mut World,
+    x: i32,
+    y: i32,
+    z: i32,
+    input: u8,
+    output: u8,
+) -> i32 {
+    match unsafe { w.as_mut() } {
+        Some(w) => i32::from(w.set_info_faces(x, y, z, input, output)),
+        None => 0,
+    }
+}
+
+/// Read a SELECT layout as twelve i32 values: control, input A, input B and
+/// output, each an x/y/z vector. Returns 1 only for a resident SELECT with a
+/// valid layout; malformed and non-SELECT cells return 0 and write nothing.
+#[no_mangle]
+pub extern "C" fn hua_get_select_faces(
+    w: *mut World,
+    x: i32,
+    y: i32,
+    z: i32,
+    out: *mut i32,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    let Some(faces) = w.select_faces(x, y, z) else { return 0 };
+    for (role, face) in faces.iter().enumerate() {
+        for axis in 0..3 {
+            unsafe { *out.add(role * 3 + axis) = face[axis] };
+        }
+    }
+    1
+}
+
+/// Set all four SELECT faces atomically from twelve i32 values in the same
+/// control/A/B/output order as `hua_get_select_faces`. Duplicate, non-axis and
+/// malformed layouts are refused without changing the old layout.
+#[no_mangle]
+pub extern "C" fn hua_set_select_faces(
+    w: *mut World,
+    x: i32,
+    y: i32,
+    z: i32,
+    faces: *const i32,
+) -> i32 {
+    if faces.is_null() {
+        return 0;
+    }
+    let Some(w) = (unsafe { w.as_mut() }) else { return 0 };
+    let mut layout = [[0; 3]; 4];
+    for (role, face) in layout.iter_mut().enumerate() {
+        for axis in 0..3 {
+            face[axis] = unsafe { *faces.add(role * 3 + axis) };
+        }
+    }
+    i32::from(w.set_select_faces(x, y, z, layout))
+}
+
+/// Read a PROGRAM layout as twelve i32 values in control/A/B/output order.
+/// Returns 1 only for a resident PROGRAM with a valid layout; other cells and
+/// malformed layouts return 0 and write nothing.
+#[no_mangle]
+pub extern "C" fn hua_get_program_faces(
+    w: *mut World,
+    x: i32,
+    y: i32,
+    z: i32,
+    out: *mut i32,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    let Some(faces) = w.program_faces(x, y, z) else { return 0 };
+    for (role, face) in faces.iter().enumerate() {
+        for axis in 0..3 {
+            unsafe { *out.add(role * 3 + axis) = face[axis] };
+        }
+    }
+    1
+}
+
+/// Set all four PROGRAM faces atomically from twelve i32 values in
+/// control/A/B/output order. Duplicate, non-axis and malformed layouts are
+/// refused without changing the old layout.
+#[no_mangle]
+pub extern "C" fn hua_set_program_faces(
+    w: *mut World,
+    x: i32,
+    y: i32,
+    z: i32,
+    faces: *const i32,
+) -> i32 {
+    if faces.is_null() {
+        return 0;
+    }
+    let Some(w) = (unsafe { w.as_mut() }) else { return 0 };
+    let mut layout = [[0i32; 3]; 4];
+    for role in 0..4 {
+        for axis in 0..3 {
+            layout[role][axis] = unsafe { *faces.add(role * 3 + axis) };
+        }
+    }
+    i32::from(w.set_program_faces(x, y, z, layout))
 }
 
 /// `hua_set_block` for the player's own hand, placing or digging (id 0):

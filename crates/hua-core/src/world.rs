@@ -152,6 +152,9 @@ pub struct World {
     /// the behavior table so V3 can persist and hash the declarations without
     /// putting owned strings into the `Copy` Mat rows.
     pub declarations: Vec<crate::declare::Declared>,
+    /// Replay-only pre-V9 table mode. A legacy world has 35 built-in rows and
+    /// declares its first row at id 35; normal worlds always have 36.
+    pub(crate) legacy_layout: bool,
     pub tick: u64,
     pub chunks: Vec<Option<Chunk>>,
     pub dirty: Vec<bool>,
@@ -210,9 +213,40 @@ impl World {
     /// to store them, so a cell never holds an id outside `self.mats`.
     /// Validate and append one declaration atomically. A bad source, a
     /// duplicate name, or a full byte-id table leaves both vectors untouched.
+    /// A replay-only legacy world retains the pre-V9 name and kind rules.
     pub fn declare_matter(&mut self, source: &str) -> Result<u16, crate::declare::DeclareError> {
+        let legacy_layout = self.legacy_layout;
+        self.declare_matter_impl(source, legacy_layout, legacy_layout)
+    }
+
+    /// Import a declaration carrying the narrow legacy `select`/`mux` name
+    /// exception. This is for replay of marked HUS2 records and migrated saves,
+    /// never for the Forge's normal authoring path.
+    pub fn declare_matter_legacy_names(
+        &mut self,
+        source: &str,
+    ) -> Result<u16, crate::declare::DeclareError> {
+        self.declare_matter_impl(source, self.legacy_layout, true)
+    }
+
+    fn declare_matter_impl(
+        &mut self,
+        source: &str,
+        legacy_layout: bool,
+        allow_legacy_names: bool,
+    ) -> Result<u16, crate::declare::DeclareError> {
         let declared = crate::declare::declare(source)?;
-        if crate::declare::is_builtin_name(&declared.name)
+        // SELECT and its mux alias did not exist in the declaration language
+        // before V9. Current marked imports may canonicalize that alias, but an
+        // unmarked legacy replay must not acquire it retroactively.
+        if legacy_layout && matches!(declared.kind, KIND_SELECT | KIND_PROGRAM) {
+            return Err(crate::declare::DeclareError::UnknownKind(
+                if declared.kind == KIND_SELECT { "select/mux" } else { "program" }.into(),
+            ));
+        }
+        let legacy_name = matches!(declared.name.as_str(), "select" | "mux");
+        if ((!legacy_name || !allow_legacy_names)
+            && crate::declare::is_builtin_name(&declared.name))
             || self.declarations.iter().any(|old| old.name == declared.name)
         {
             return Err(crate::declare::DeclareError::DuplicateName(declared.name));
@@ -230,6 +264,16 @@ impl World {
     #[inline]
     pub fn mat(&self, id: u16) -> Mat {
         *crate::blocks::mat(&self.mats, id)
+    }
+
+    /// Return the validated V10 table belonging to a declared PROGRAM row.
+    /// The table is declaration state, not a per-cell byte or a hidden `Mat`
+    /// field. Legacy replay tables cannot acquire PROGRAM retroactively.
+    pub fn program(&self, id: u16) -> Option<crate::declare::Program> {
+        if self.legacy_layout || self.mat(id).kind != KIND_PROGRAM || (id as usize) < BLOCK_COUNT {
+            return None;
+        }
+        self.declarations.get(id as usize - BLOCK_COUNT)?.program
     }
 
     #[inline]
@@ -292,11 +336,21 @@ impl World {
     /// therefore keep their D44 behavior without a migration write.
     pub fn info_masks(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
         let packed = self.get_aux(x, y, z);
+        let id = self.get_block(x, y, z);
+        let kind = self.mat(id).kind;
+        if kind == KIND_SELECT {
+            // SELECT has four named faces, not the V8 two-mask interpretation.
+            // A malformed auxiliary word closes every face rather than falling
+            // back to the legacy all-faces default.
+            return select_info_masks(packed).unwrap_or((0, 0));
+        }
+        if kind == KIND_PROGRAM {
+            return program_info_masks(packed).unwrap_or((0, 0));
+        }
         if packed != 0 {
             return unpack_face_masks(packed);
         }
-        let id = self.get_block(x, y, z);
-        if self.mat(id).kind == KIND_NOT {
+        if kind == KIND_NOT {
             if let Some(f) = not_facing(self.get_data(x, y, z)) {
                 let output = face_bit(f).unwrap_or(0);
                 let input = face_bit([-f[0], -f[1], -f[2]]).unwrap_or(0);
@@ -306,15 +360,108 @@ impl World {
         (FACE_ALL, FACE_ALL)
     }
 
-    /// Set independent input/output faces on any information primitive.
+    /// The four named faces of a SELECT, in control/A/B/output order. `None`
+    /// means the row is not SELECT or its auxiliary layout is malformed.
+    pub fn select_faces(&self, x: i32, y: i32, z: i32) -> Option<[[i32; 3]; 4]> {
+        if self.mat(self.get_block(x, y, z)).kind != KIND_SELECT {
+            return None;
+        }
+        select_faces(self.get_aux(x, y, z))
+    }
+
+    /// Alias for callers that call the four-face value a layout.
+    pub fn select_layout(&self, x: i32, y: i32, z: i32) -> Option<[[i32; 3]; 4]> {
+        self.select_faces(x, y, z)
+    }
+
+    /// The four named faces of a declared PROGRAM row. Its table remains in
+    /// the declaration; this auxiliary word only describes the wiring.
+    pub fn program_faces(&self, x: i32, y: i32, z: i32) -> Option<[[i32; 3]; 4]> {
+        if self.mat(self.get_block(x, y, z)).kind != KIND_PROGRAM {
+            return None;
+        }
+        program_faces(self.get_aux(x, y, z))
+    }
+
+    /// Set a complete PROGRAM layout atomically, using the same validation as
+    /// SELECT but a distinct auxiliary tag so the two state meanings cannot be
+    /// confused.
+    pub fn set_program_faces(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        faces: [[i32; 3]; 4],
+    ) -> bool {
+        if self.mat(self.get_block(x, y, z)).kind != KIND_PROGRAM {
+            return false;
+        }
+        let Some(packed) = pack_program_faces(faces) else { return false };
+        if self.get_aux(x, y, z) == packed {
+            return true;
+        }
+        if !self.set_aux(x, y, z, packed) {
+            return false;
+        }
+        self.enqueue(x, y, z);
+        for (nx, ny, nz) in neighbors6(x, y, z) {
+            self.enqueue(nx, ny, nz);
+        }
+        true
+    }
+
+    /// Set a complete SELECT layout atomically. Duplicate/non-axis faces and
+    /// malformed rows are refused without changing the existing layout.
+    pub fn set_select_faces(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        faces: [[i32; 3]; 4],
+    ) -> bool {
+        if self.mat(self.get_block(x, y, z)).kind != KIND_SELECT {
+            return false;
+        }
+        let Some(packed) = pack_select_faces(faces) else { return false };
+        if self.get_aux(x, y, z) == packed {
+            return true;
+        }
+        if !self.set_aux(x, y, z, packed) {
+            return false;
+        }
+        self.enqueue(x, y, z);
+        for (nx, ny, nz) in neighbors6(x, y, z) {
+            self.enqueue(nx, ny, nz);
+        }
+        true
+    }
+
+    /// Alias for `set_select_faces`.
+    pub fn set_select_layout(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        faces: [[i32; 3]; 4],
+    ) -> bool {
+        self.set_select_faces(x, y, z, faces)
+    }
+
+    /// Set independent input/output faces on an ordinary information primitive.
+    /// SELECT and PROGRAM require four named faces and deliberately refuse
+    /// this lossy two-mask operation rather than guessing which input is control.
     /// Masks use `FACINGS` bit order; `FACE_ALL` and zero select all/none.
     /// Invalid rows, masks, or non-resident cells are refused without a write.
     pub fn set_info_faces(&mut self, x: i32, y: i32, z: i32, input: u8, output: u8) -> bool {
-        if input > FACE_ALL || output > FACE_ALL || !is_information_kind(self.mat(self.get_block(x, y, z)).kind) {
-            return false;
-        }
         let id = self.get_block(x, y, z);
         let kind = self.mat(id).kind;
+        if input > FACE_ALL
+            || output > FACE_ALL
+            || !is_information_kind(kind)
+            || matches!(kind, KIND_SELECT | KIND_PROGRAM)
+        {
+            return false;
+        }
         // Keep the legacy NOT data facing coherent when the new masks describe
         // exactly that convention. Independent masks clear those legacy bits;
         // the explicit auxiliary masks remain authoritative either way.
@@ -353,6 +500,15 @@ impl World {
     pub fn set_facing(&mut self, x: i32, y: i32, z: i32, facing: [i32; 3]) -> bool {
         let Some(output) = face_bit(facing) else { return false };
         let Some(input) = face_bit([-facing[0], -facing[1], -facing[2]]) else { return false };
+        let kind = self.mat(self.get_block(x, y, z)).kind;
+        if kind == KIND_SELECT {
+            let Some(faces) = default_select_faces(facing) else { return false };
+            return self.set_select_faces(x, y, z, faces);
+        }
+        if kind == KIND_PROGRAM {
+            let Some(faces) = default_program_faces(facing) else { return false };
+            return self.set_program_faces(x, y, z, faces);
+        }
         self.set_info_faces(x, y, z, input, output)
     }
 
@@ -367,6 +523,15 @@ impl World {
     }
 
     pub fn clear_facing(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let kind = self.mat(self.get_block(x, y, z)).kind;
+        if kind == KIND_SELECT {
+            let Some(faces) = default_select_faces(FACINGS[2]) else { return false };
+            return self.set_select_faces(x, y, z, faces);
+        }
+        if kind == KIND_PROGRAM {
+            let Some(faces) = default_program_faces(FACINGS[2]) else { return false };
+            return self.set_program_faces(x, y, z, faces);
+        }
         self.set_info_faces(x, y, z, FACE_ALL, FACE_ALL)
     }
 
@@ -461,12 +626,23 @@ impl World {
         h
     }
 
+    /// Construct the pre-V9 material table for replaying an unmarked HUS2
+    /// scroll. This is a compatibility boundary, not a second authoring mode:
+    /// its first declaration is id 35 and its sealed state uses that old table.
+    pub fn new_legacy(seed: u64) -> Self {
+        let mut w = Self::new(seed);
+        w.mats.truncate(LEGACY_BUILTIN_COUNT);
+        w.legacy_layout = true;
+        w
+    }
+
     pub fn new(seed: u64) -> Self {
         let n = (WCX * WCZ * WCY) as usize;
         let mut w = World {
             seed,
             mats: crate::blocks::builtin_mats(),
             declarations: Vec::new(),
+            legacy_layout: false,
             tick: 0,
             chunks: (0..n).map(|_| None).collect(),
             dirty: vec![false; n],
@@ -1643,6 +1819,21 @@ mod tests {
             Err(crate::declare::DeclareError::TableFull)
         ));
         assert_eq!((w.mats.len(), w.declarations.len()), before);
+    }
+
+    #[test]
+    fn v10_program_is_refused_by_the_legacy_declaration_layout() {
+        let source = "name = legacy-process\nkind = program\ntable = 0,0,0,0,0,0,0,1\n";
+        let mut current = World::new(12346);
+        assert!(current.declare_matter(source).is_ok());
+
+        let mut legacy = World::new_legacy(12346);
+        let before = (legacy.mats.len(), legacy.declarations.len());
+        assert!(matches!(
+            legacy.declare_matter(source),
+            Err(crate::declare::DeclareError::UnknownKind(name)) if name == "program"
+        ));
+        assert_eq!((legacy.mats.len(), legacy.declarations.len()), before);
     }
 
 }

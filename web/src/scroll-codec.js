@@ -4,7 +4,7 @@
 // the tool replays.
 //
 // HUS1 is the original built-in-only format and is emitted byte-for-byte when
-// there are no declarations:
+// there are no declarations and no edit uses the post-V8 id space (id 35+):
 //   header, 52 bytes:
 //     0 magic "HUS1"; 4 version u8 (= 1), 5..7 reserved zero
 //     8 seed u32; 12 ticks u32; 16 frames u32
@@ -15,9 +15,11 @@
 //   streams, 12 bytes each: frame u32, calls u32, reach i32
 //   ops, 8 bytes each: frame u32, op u32
 //
-// HUS2 adds declarations and an ordering sequence. It is emitted only when at
-// least one declaration is present. Its header is 56 bytes:
-//   0 magic "HUS2"; 4 version u8 (= 2), 5..7 reserved zero
+// HUS2 adds declarations and an ordering sequence. It is emitted for declaration-
+// bearing sessions, an explicit HUS2 request, or any edit using id 35+; the
+// declaration count can therefore be zero for a SELECT-only session. Its header
+// is 56 bytes:
+//   0 magic "HUS2"; 4 version u8 (= 2), 5 layout flags, 6..7 reserved zero
 //   8 seed, 12 ticks, 16 frames, 20 nSteps, 24 nEdits, 28 nStreams,
 //   32 nOps, 36 nDeclarations (u32 each)
 //   40 stateHash u64; 48 playerHash u64
@@ -28,7 +30,11 @@
 // seq is unique across declarations, edits and ops. Replay applies same-frame
 // events in seq order, so a declaration precedes every later edit that uses its
 // id. Source is canonical kernel source; the verifier still calls the real
-// hua_declare_matter validator rather than trusting the container.
+// declaration validator (or its marked narrow legacy import), not the container.
+// HUS2 byte 5 bit 0 marks the current 36-row id space; an unmarked header is
+// the pre-V9 35-row layout. Bit 1 permits only the narrow legacy select/mux
+// declaration-name import when a migrated world is replayed. New encoders set
+// bit 0, so old unmarked scrolls and new current-layout scrolls are unambiguous.
 //
 // Quantization: look deltas to micro-radians, frame dt to micro-seconds.
 const LOOK_Q = 1e6;
@@ -44,6 +50,20 @@ const MAGIC1 = [0x48, 0x55, 0x53, 0x31]; // "HUS1"
 const MAGIC2 = [0x48, 0x55, 0x53, 0x32]; // "HUS2"
 const HEADER1_LEN = 52;
 const HEADER2_LEN = 56;
+const HUS2_LAYOUT_CURRENT = 0x01;
+const HUS2_LEGACY_NAMES = 0x02;
+
+function hasLegacyDeclarationName(source) {
+  for (const raw of source.split('\n')) {
+    const line = raw.split('#', 1)[0].trim();
+    const at = line.indexOf('=');
+    if (at >= 0 && line.slice(0, at).trim() === 'name') {
+      const name = line.slice(at + 1).trim();
+      if (name === 'select' || name === 'mux') return true;
+    }
+  }
+  return false;
+}
 
 /**
  * @typedef {{keys:number, lookDX:number, lookDY:number, dt:number, ticks:number}} StepInput
@@ -54,6 +74,7 @@ const HEADER2_LEN = 56;
  * @typedef {{seed:number, ticks:number, frames:number, steps:StepInput[],
  *   edits:EditRecord[], streams:StreamRecord[], ops:OpRecord[],
  *   declarations?:DeclarationRecord[], format?:1|2,
+ *   declarationLayout?:1|2, legacyNames?:boolean,
  *   stateHash:bigint, playerHash:bigint}} ScrollData
  */
 
@@ -135,7 +156,13 @@ function encodeHus2(s, declarations) {
   for (const e of s.edits) sequence(e.seq, 'edit');
   for (const o of s.ops) sequence(o.seq, 'op');
 
-  out.push(...MAGIC2, 2, 0, 0, 0);
+  const legacyLayout = s.declarationLayout === 1;
+  const legacyNames = legacyLayout
+    ? s.legacyNames === true
+    : s.legacyNames === true || declarations.some((d) => hasLegacyDeclarationName(d.source));
+  const flags = (legacyLayout ? 0 : HUS2_LAYOUT_CURRENT)
+    | (legacyNames ? HUS2_LEGACY_NAMES : 0);
+  out.push(...MAGIC2, 2, flags, 0, 0);
   w32(s.seed);
   w32(s.ticks);
   w32(s.frames);
@@ -184,10 +211,15 @@ function encodeHus2(s, declarations) {
   return new Uint8Array(out);
 }
 
-/** Serialize a sealed scroll. No declarations means the original HUS1 bytes. */
+/** Serialize a sealed scroll without moving the old built-in-only HUS1 bytes. */
 export function encodeScroll(s) {
   const declarations = s.declarations ?? [];
-  return declarations.length === 0 ? encodeHus1(s) : encodeHus2(s, declarations);
+  // HUS1 predates SELECT. A declaration-free session containing id 35 or a
+  // later id needs HUS2's explicit id space and event ordering instead of
+  // silently acquiring a new meaning in an old container.
+  const needsHus2 = s.format === 2 || declarations.length > 0
+    || s.edits.some((edit) => edit.id >= 35);
+  return needsHus2 ? encodeHus2(s, declarations) : encodeHus1(s);
 }
 
 /** Parse a HUS1 or HUS2 scroll. Throws with a plain message on malformed input. */
@@ -197,6 +229,7 @@ export function decodeScroll(bytes) {
   const magic2 = bytes[0] === MAGIC2[0] && bytes[1] === MAGIC2[1] && bytes[2] === MAGIC2[2] && bytes[3] === MAGIC2[3];
   if (!magic1 && !magic2) throw new Error('not a HUS scroll');
   const format = magic2 ? 2 : 1;
+  const layoutFlags = format === 2 ? bytes[5] : 0;
   const version = format === 2 ? 2 : 1;
   if (bytes[4] !== version) throw new Error(`scroll version ${bytes[4]} is not supported`);
   const headerLen = format === 2 ? HEADER2_LEN : HEADER1_LEN;
@@ -313,7 +346,12 @@ export function decodeScroll(bytes) {
       sequences.add(r.seq);
     }
   }
-  return { seed, ticks, frames, steps, edits, streams, ops, declarations, format, stateHash, playerHash };
+  const declarationLayout = format === 2 && (layoutFlags & HUS2_LAYOUT_CURRENT) !== 0 ? 2 : 1;
+  const legacyNames = format === 2 && (layoutFlags & HUS2_LEGACY_NAMES) !== 0;
+  return {
+    seed, ticks, frames, steps, edits, streams, ops, declarations, format,
+    declarationLayout, legacyNames, stateHash, playerHash,
+  };
 }
 
 /** The canonical short form of a hash, as the Book and the tools print it. */

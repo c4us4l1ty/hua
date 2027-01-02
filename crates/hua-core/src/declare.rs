@@ -13,7 +13,7 @@
 
 use crate::blocks::{
     KIND_COUNTER, KIND_DISPLAY, KIND_FIRE, KIND_GAS, KIND_GATE, KIND_LAMP, KIND_LATCH, KIND_LIQUID,
-    KIND_NOT, KIND_REGISTER, KIND_SIGNAL, KIND_SOLID, Mat, PhysicalMat,
+    KIND_NOT, KIND_REGISTER, KIND_SELECT, KIND_SIGNAL, KIND_SOLID, Mat, PhysicalMat,
 };
 
 /// A validated declaration.
@@ -68,6 +68,7 @@ pub fn kind_by_name(name: &str) -> Option<u8> {
         "not" => KIND_NOT,
         "display" => KIND_DISPLAY,
         "register" => KIND_REGISTER,
+        "select" | "mux" => KIND_SELECT,
         _ => return None,
     })
 }
@@ -171,7 +172,7 @@ pub fn is_builtin_name(name: &str) -> bool {
         "cobble", "brick", "glass", "ice", "lava", "fire", "steam", "gravel",
         "bedrock", "tallgrass", "seed", "plant1", "plant2", "ash", "snow",
         "signal", "pulse", "lamp", "gate", "latch", "counter", "not",
-        "inverter", "display", "register",
+        "inverter", "display", "register", "select", "mux",
     ];
     NAMES.contains(&name)
 }
@@ -191,6 +192,7 @@ pub fn kind_name(kind: u8) -> Option<&'static str> {
         KIND_NOT => "not",
         KIND_DISPLAY => "display",
         KIND_REGISTER => "register",
+        KIND_SELECT => "select",
         _ => return None,
     })
 }
@@ -286,6 +288,7 @@ mod tests {
             ("not", KIND_NOT),
             ("display", KIND_DISPLAY),
             ("register", KIND_REGISTER),
+            ("select", KIND_SELECT),
         ] {
             let d = declare(&format!("name = probe\nkind = {name}\n")).unwrap();
             assert_eq!(d.kind, kind, "{name}");
@@ -296,6 +299,10 @@ mod tests {
     fn an_unknown_kind_is_refused() {
         let e = declare("name = x\nkind = plasma\n").unwrap_err();
         assert_eq!(e, DeclareError::UnknownKind("plasma".into()));
+        let alias = declare("name = x\nkind = mux\n").unwrap();
+        assert_eq!(alias.kind, KIND_SELECT);
+        assert!(alias.canonical_source().contains("kind = select\n"),
+            "mux is an authoring alias; select is the canonical persisted kind");
     }
 
     #[test]
@@ -363,7 +370,7 @@ mod tests {
 
     #[test]
     fn built_in_names_are_reserved_by_the_declaration_namespace() {
-        for name in ["air", "stone", "water", "wood", "pulse", "inverter", "register"] {
+        for name in ["air", "stone", "water", "wood", "pulse", "inverter", "register", "select", "mux"] {
             assert!(is_builtin_name(name), "{name} must not become ambiguous");
         }
         assert!(!is_builtin_name("basalt-slab"));

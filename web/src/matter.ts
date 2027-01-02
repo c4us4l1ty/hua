@@ -58,6 +58,7 @@ export const MATTER: Matter[] = [
   m('非', 'inverter', 0x5b6470, 'metal', 'set against a block, it faces away: lit while nothing reaches it from behind'),
   m('显', 'display', 0x8a6a2e, 'metal', 'shows the counter or register beside it as its brightness'),
   m('存', 'register', 0x3d5a4a, 'metal', 'counts rising edges to fifteen; loads a nibble from its clock and data faces'),
+  m('择', 'select', 0x4b5d67, 'metal', 'control chooses input B when high, otherwise input A; four directed faces'),
 ];
 
 export const WATER = 5;
@@ -79,7 +80,7 @@ export const CAUSES: { glyph: string; text: string }[] = [
 ];
 
 /** What the player can bring into being, in palette order. */
-export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18, 31, 32, 33, 34];
+export const PALETTE = [2, 1, 4, 5, 16, 17, 6, 22, 15, 11, 12, 14, 27, 28, 29, 30, 18, 31, 32, 33, 34, 35];
 
 /** The small part of the kernel ABI needed to rebuild this world's client table. */
 export interface DeclarationKernel {

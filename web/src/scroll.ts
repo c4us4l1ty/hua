@@ -3,8 +3,9 @@
 // input (Player.lastStep), the ticks that frame ran, the edits with the
 // counters at the moment they were made, stream activity, fly/respawn ops, and
 // matter declarations. Sealed with the kernel's state and player hashes, it
-// encodes to HUS1 for built-in-only sessions or HUS2 when declarations are
-// present (scroll-codec.js), which tools/replay-smoke.mjs replays headlessly.
+// encodes to HUS1 for the original built-in-only id space or HUS2 for
+// declarations and post-V8 ids (scroll-codec.js), which tools/replay-smoke.mjs
+// replays headlessly.
 
 import type {
   DeclarationRecord, EditRecord, OpRecord, ScrollData, StepInput, StreamRecord,
@@ -55,7 +56,7 @@ export class ScrollRecorder {
       streams: this.streams,
       ops: this.ops,
       declarations: this.declarations,
-      format: this.declarations.length === 0 ? 1 : 2,
+      format: this.declarations.length === 0 && !this.edits.some((edit) => edit.id >= 35) ? 1 : 2,
       stateHash,
       playerHash,
     };

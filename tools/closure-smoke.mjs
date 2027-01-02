@@ -59,14 +59,15 @@ const F = {
   spread: 20, gravity: 21, plant: 22,
 };
 const STRIDE = ex.hua_material_stride();
-const rowPtr = ex.hua_alloc(32 * STRIDE * 4);
-const rowCount = ex.hua_material_rows(rowPtr, 32 * STRIDE);
-if (rowCount !== 32 || STRIDE !== 24) {
-  console.log(`FAIL  material table export: rows=${rowCount} stride=${STRIDE}, want 32x24`);
+const BUILTIN_ROWS = ex.hua_block_count();
+const rowPtr = ex.hua_alloc(BUILTIN_ROWS * STRIDE * 4);
+const rowCount = ex.hua_material_rows(rowPtr, BUILTIN_ROWS * STRIDE);
+if (rowCount !== BUILTIN_ROWS || STRIDE !== 24) {
+  console.log(`FAIL  material table export: rows=${rowCount} stride=${STRIDE}, want ${BUILTIN_ROWS}x24`);
   process.exit(1);
 }
-const raw = mem32().subarray(rowPtr / 4, rowPtr / 4 + 32 * STRIDE);
-const ROWS = Array.from({ length: 32 }, (_, i) => {
+const raw = mem32().subarray(rowPtr / 4, rowPtr / 4 + BUILTIN_ROWS * STRIDE);
+const ROWS = Array.from({ length: BUILTIN_ROWS }, (_, i) => {
   const r = {};
   for (const [k, off] of Object.entries(F)) r[k] = raw[i * STRIDE + off];
   return r;
@@ -278,7 +279,10 @@ function soak() {
 
   const before = scan();
   const rng = mulberry32(SOAK_SEED ^ 0x5eed);
-  const placeIds = ROWS.filter((r) => r.id !== 0 && r.id !== 20).map((r) => r.id); // never place bedrock
+  // Keep the pinned soak on its original 32-row scenario. The row-derived
+  // battery above covers every built-in row, including SELECT, without
+  // silently changing the established soak hash by adding new edit choices.
+  const placeIds = ROWS.filter((r) => r.id < 32 && r.id !== 0 && r.id !== 20).map((r) => r.id); // never place bedrock
   for (let i = 0; i < 900; i++) {
     const x = -12 + Math.floor(rng() * 25);
     const z = -12 + Math.floor(rng() * 25);

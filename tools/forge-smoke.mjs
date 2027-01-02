@@ -62,7 +62,7 @@ const authoring = '# authored in the Book\n'
   + 'opaque = true\n'
   + 'hardness = 90\n';
 const id = table.declare(kernel, authoring);
-check(id === 35, `client authoring reaches the kernel validator (id ${id})`);
+check(id === 36, `client authoring reaches the kernel validator (id ${id})`);
 check(table.declarations().length === 1 && table.declarations()[0].id === id,
   'the validated declaration is present in the client table');
 check(table.declarations()[0].name === 'forge-client-solid'

@@ -41,7 +41,7 @@ export interface DeclarationRecord {
   frame: number;
   /** Unique ordering across declarations, edits and ops in HUS2. */
   seq: number;
-  /** Id returned by hua_declare_matter when the declaration was recorded. */
+  /** Id returned by the kernel declaration validator when it was recorded. */
   id: number;
   /** Canonical UTF-8 declaration source returned by the kernel. */
   source: string;
@@ -56,8 +56,12 @@ export interface ScrollData {
   streams: StreamRecord[];
   ops: OpRecord[];
   declarations?: DeclarationRecord[];
-  /** HUS1 is the built-in-only compatibility format; HUS2 carries declarations. */
+  /** HUS1 is the legacy 35-row compatibility format; HUS2 carries declarations or ids 35+. */
   format?: 1 | 2;
+  /** HUS2 layout: unmarked/1 is pre-V9, marked/2 is the current 36-row table. */
+  declarationLayout?: 1 | 2;
+  /** Narrow legacy select/mux declaration-name import, never general authoring. */
+  legacyNames?: boolean;
   stateHash: bigint;
   playerHash: bigint;
 }
@@ -65,6 +69,8 @@ export interface ScrollData {
 export interface DecodedScrollData extends ScrollData {
   declarations: DeclarationRecord[];
   format: 1 | 2;
+  declarationLayout: 1 | 2;
+  legacyNames: boolean;
 }
 
 export const OP_TOGGLE_FLY: number;

@@ -75,12 +75,14 @@ function boot(w, p, view) {
 }
 
 /** Call the real validator, including the empty-input non-null-pointer rule. */
-function declareInWorld(w, source) {
+function declareInWorld(w, source, legacyNames = false) {
   const bytes = new TextEncoder().encode(source);
   const cap = Math.max(1, bytes.length);
   const ptr = ex.hua_alloc(cap);
   new Uint8Array(ex.memory.buffer, ptr, cap).set(bytes);
-  const id = ex.hua_declare_matter(w, ptr, bytes.length);
+  const declare = legacyNames ? ex.hua_declare_matter_legacy_names : ex.hua_declare_matter;
+  if (typeof declare !== 'function') throw new Error('kernel declaration compatibility export is missing');
+  const id = declare(w, ptr, bytes.length);
   ex.hua_free(ptr, cap);
   return id;
 }
@@ -214,14 +216,20 @@ function recordSession() {
  * case adds a real step/tick/stream and a second declaration/edit after it.
  * Sequence numbers make each declaration precede the edit that uses its id.
  */
-function recordDeclarationSession(withFrame = false) {
+function recordDeclarationSession(
+  withFrame = false,
+  legacy = false,
+  name = 'forge-replay-solid',
+  legacyNames = false,
+) {
   const SEED = 777002;
-  const w = ex.hua_world_new(SEED);
+  const w = legacy ? ex.hua_world_new_legacy(SEED) : ex.hua_world_new(SEED);
+  if (!w) throw new Error('declaration fixture world allocation failed');
   const p = ex.hua_player_new(w);
   const view = ex.hua_view_new();
   boot(w, p, view);
 
-  const source = 'name = forge-replay-solid\n'
+  const source = `name = ${name}\n`
     + 'kind = solid\n'
     + 'solid = true\n'
     + 'opaque = true\n'
@@ -230,7 +238,7 @@ function recordDeclarationSession(withFrame = false) {
     + 'heat_capacity = 128\n'
     + 'emissive = 0\n'
     + 'flammable = 0\n';
-  const id = declareInWorld(w, source);
+  const id = declareInWorld(w, source, legacyNames);
   if (id < 0 || declarationSource(w, 0) !== source) {
     throw new Error(`declaration fixture was refused or not canonical (id ${id})`);
   }
@@ -266,7 +274,7 @@ function recordDeclarationSession(withFrame = false) {
 
     // A second declaration and edit are trailing records at frame one. Their
     // sequence numbers put them after the first frame's stream and tick.
-    const source2 = 'name = forge-replay-solid-two\n'
+    const source2 = `name = ${name}-two\n`
       + 'kind = solid\n'
       + 'solid = true\n'
       + 'opaque = true\n'
@@ -276,7 +284,7 @@ function recordDeclarationSession(withFrame = false) {
       + 'emissive = 0\n'
       + 'flammable = 0\n';
     const id2 = declareInWorld(w, source2);
-    if (id2 !== 36 || declarationSource(w, 1) !== source2) {
+    if (id2 !== id + 1 || declarationSource(w, 1) !== source2) {
       throw new Error(`second declaration fixture was refused or not canonical (id ${id2})`);
     }
     declarations.push({ tick: 1, frame: 1, seq: 2, id: id2, source: source2 });
@@ -303,9 +311,30 @@ function recordDeclarationSession(withFrame = false) {
   };
 }
 
+// Test-only conversion of a record made on the old table to the original
+// unmarked HUS2 container. The record layout is identical; only the new layout
+// flag is cleared, so this fixture exercises the bytes an old exporter wrote.
+function legacyHus2Bytes(scroll) {
+  const bytes = encodeScroll(scroll);
+  if (String.fromCharCode(...bytes.slice(0, 4)) !== 'HUS2') {
+    throw new Error('legacy fixture did not encode as HUS2');
+  }
+  bytes[5] = 0;
+  bytes[6] = 0;
+  bytes[7] = 0;
+  return bytes;
+}
+
 // ------------------------------------------------------------ replay
 function replay(scroll) {
-  const w = ex.hua_world_new(scroll.seed);
+  const declarations = scroll.declarations ?? [];
+  const hus2 = scroll.format === 2 || declarations.length > 0;
+  // Unmarked HUS2 predates SELECT and used a 35-row table. New encoders mark
+  // the current layout; the id-based fallback also supports raw legacy fixtures.
+  const legacyHus2 = hus2 && (scroll.declarationLayout === 1
+    || (scroll.declarationLayout === undefined && declarations.length > 0 && declarations[0].id === 35));
+  const w = legacyHus2 ? ex.hua_world_new_legacy(scroll.seed) : ex.hua_world_new(scroll.seed);
+  if (!w) throw new Error('replay world allocation failed');
   const p = ex.hua_player_new(w);
   const view = ex.hua_view_new();
   boot(w, p, view);
@@ -318,16 +347,20 @@ function replay(scroll) {
     }
     return m;
   };
-  const declarations = scroll.declarations ?? [];
   const declarationsAt = byFrame(declarations);
   const opsAt = byFrame(scroll.ops);
   const editsAt = byFrame(scroll.edits);
   const streamsAt = byFrame(scroll.streams);
-  const hus2 = scroll.format === 2 || declarations.length > 0;
+  // HUS1 was sealed against the original 35 built-in rows. In particular, id
+  // 35 was an invalid undeclared id then and must not become SELECT now. HUS2
+  // carries its layout marker and declaration sequence.
 
   let tickCount = 0;
   const applyEdit = (e) => {
-    if (!Number.isInteger(e.id) || e.id < 0 || e.id >= ex.hua_world_block_count(w)) {
+    // Declarations can grow the HUS2 table between events, so read the limit
+    // at each edit rather than capturing the boot-time row count.
+    const idLimit = hus2 ? ex.hua_world_block_count(w) : 35;
+    if (!Number.isInteger(e.id) || e.id < 0 || e.id >= idLimit) {
       throw new Error(`replay refused unknown material id ${e.id}`);
     }
     if (e.tick !== tickCount) {
@@ -349,7 +382,7 @@ function replay(scroll) {
       throw new Error(`declaration tick stamp ${d.tick} but replay is at tick ${tickCount} (frame ${d.frame})`);
     }
     if (!Number.isInteger(d.id) || d.id < 0) throw new Error(`invalid declaration id ${d.id}`);
-    const id = declareInWorld(w, d.source);
+    const id = declareInWorld(w, d.source, !legacyHus2 && scroll.legacyNames === true);
     if (id !== d.id) {
       throw new Error(`declaration returned id ${id}, expected ${d.id}`);
     }
@@ -487,6 +520,81 @@ if (fileArg) {
     };
     verify(decodeScroll(encodeScroll(empty)), 'empty scroll');
   }
+  // SELECT is a new built-in id, so a declaration-free SELECT edit cannot use
+  // the old HUS1 id space. Keep it in ordered HUS2 instead of silently writing
+  // an ambiguous legacy container.
+  {
+    const seed = 777003;
+    const w = ex.hua_world_new(seed);
+    const p = ex.hua_player_new(w);
+    const view = ex.hua_view_new();
+    boot(w, p, view);
+    const [px, py, pz] = playerPos(p);
+    const x = Math.floor(px), y = Math.floor(py), z = Math.floor(pz);
+    ex.hua_place_block(w, x, y, z, 35);
+    ex.hua_relight(w, Math.floor(x / 16), Math.floor(y / 16), Math.floor(z / 16));
+    if (ex.hua_get_block(w, x, y, z) !== 35) throw new Error('SELECT fixture could not be placed');
+    const selected = {
+      seed, ticks: 0, frames: 0, steps: [], streams: [], ops: [],
+      edits: [{ tick: 0, frame: 0, x, y, z, id: 35, seq: 0 }],
+      stateHash: u64(ex.hua_state_hash(w)), playerHash: u64(ex.hua_player_state_hash(p)),
+    };
+    const bytes = encodeScroll(selected);
+    const decodedSelect = decodeScroll(bytes);
+    check(String.fromCharCode(...bytes.slice(0, 4)) === 'HUS2'
+      && decodedSelect.format === 2 && decodedSelect.declarations.length === 0
+      && decodedSelect.edits[0].id === 35 && decodedSelect.edits[0].seq === 0,
+    'SELECT-only scroll uses ordered HUS2');
+    verify(decodedSelect, 'SELECT-only replay');
+  }
+
+  // Pre-V9 HUS2 used id 35 for its first declaration. Keep that old table and
+  // its seal intact instead of reinterpreting id 35 as built-in SELECT.
+  {
+    const legacy = recordDeclarationSession(false, true);
+    const legacyBytes = legacyHus2Bytes(legacy);
+    const legacyDecoded = decodeScroll(legacyBytes);
+    check(legacyDecoded.declarationLayout === 1
+      && legacyDecoded.declarations[0].id === 35 && legacyDecoded.edits[0].id === 35,
+    'unmarked HUS2 retains the legacy declaration id space');
+    check(Buffer.from(encodeScroll(legacyDecoded)).equals(legacyBytes),
+      'legacy HUS2 re-encoding preserves its unmarked layout');
+    verify(legacyDecoded, 'legacy HUS2 declaration replay');
+    check(legacy.stateHash === 0x3c7b51c04f3160b1n
+      && legacy.playerHash === 0x71141cfcaf692a1fn,
+    'legacy HUS2 zero-frame seal remains byte-for-byte reproducible');
+
+    const legacyFramed = recordDeclarationSession(true, true);
+    const legacyFramedDecoded = decodeScroll(legacyHus2Bytes(legacyFramed));
+    check(legacyFramedDecoded.declarations.map((d) => d.id).join(',') === '35,36'
+      && legacyFramedDecoded.edits.map((e) => e.id).join(',') === '35,36'
+      && legacyFramed.stateHash === 0x6487360206168170n
+      && legacyFramed.playerHash === 0xb90291f67947efa9n,
+    'legacy HUS2 framed declaration ids and seal remain compatible');
+    verify(legacyFramedDecoded, 'legacy framed HUS2 declaration replay');
+
+    const legacyReserved = recordDeclarationSession(false, true, 'mux');
+    const legacyReservedDecoded = decodeScroll(legacyHus2Bytes(legacyReserved));
+    check(legacyReservedDecoded.declarationLayout === 1
+      && legacyReservedDecoded.declarations[0].id === 35,
+    'legacy reserved-name HUS2 keeps its old declaration id');
+    verify(legacyReservedDecoded, 'legacy reserved-name HUS2 replay');
+
+    // A migrated HUA world can legitimately carry the old reserved name. Mark
+    // that exception on new HUS2 while leaving ordinary authoring untouched.
+    const currentReserved = recordDeclarationSession(false, false, 'select', true);
+    const currentReservedDecoded = decodeScroll(encodeScroll(currentReserved));
+    check(currentReservedDecoded.declarationLayout === 2
+      && currentReservedDecoded.legacyNames === true
+      && currentReservedDecoded.declarations[0].id === 36,
+    'current HUS2 marks only the legacy-name import');
+    verify(currentReservedDecoded, 'current legacy-name HUS2 replay');
+    const fresh = ex.hua_world_new(777005);
+    check(declareInWorld(fresh, currentReserved.declarations[0].source) < 0,
+      'normal declaration authoring still refuses a reserved legacy name');
+    ex.hua_world_free(fresh);
+  }
+
   // A separate declaration-aware fixture proves HUS2 carriage and replay without
   // moving the established built-in-only HUS1 session or its sealed hashes.
   {
@@ -538,6 +646,21 @@ if (fileArg) {
       declarationDiverged = true;
     }
     check(declarationDiverged, 'a tampered declaration is caught by the sealed state hash');
+  }
+  // The old HUS1 table ended at id 34. Id 35 was not an undeclared built-in
+  // then; it must not acquire SELECT's meaning when an old scroll is replayed.
+  {
+    let refused = false;
+    try {
+      replay({
+        seed: 777001, ticks: 0, frames: 0, steps: [], streams: [], ops: [],
+        edits: [{ tick: 0, frame: 0, x: 0, y: 80, z: 0, id: 35 }],
+        stateHash: 0n, playerHash: 0n,
+      });
+    } catch (err) {
+      refused = String(err.message).includes('unknown material id');
+    }
+    check(refused, 'legacy HUS1 refuses undeclared id 35');
   }
   // A scroll without declaration records cannot silently place an unknown id.
   // HUS1 remains a hard refusal for ids outside the built-in table.

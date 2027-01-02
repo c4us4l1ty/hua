@@ -15,7 +15,7 @@ const ok = (name, cond) => {
 
 ok(`chunk_size = 16`, ex.hua_chunk_size() === 16);
 ok(`version = ${ex.hua_version()}`, ex.hua_version() === 1);
-ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 35);
+ok(`block_count = ${ex.hua_block_count()}`, ex.hua_block_count() === 36);
 ok('golden export present (hua_golden_hash)', typeof ex.hua_golden_hash === 'function');
 ok('closure exports present (hua_material_rows/hua_set_temp)',
   typeof ex.hua_material_rows === 'function' && typeof ex.hua_set_temp === 'function' && ex.hua_material_stride() === 24);
@@ -109,14 +109,16 @@ function meshOf(w, cx, cy, cz) {
 
 // Material flags: 1 solid, 2 opaque, 4 blend, 8 liquid, 16 gravity, 32 plant.
 {
-  const p = ex.hua_alloc(32);
-  ex.hua_block_flags(p, 32);
-  const flags = new Uint8Array(mem(), p, 32).slice();
-  ex.hua_free(p, 32);
+  const flagCount = ex.hua_block_count();
+  const p = ex.hua_alloc(flagCount);
+  ex.hua_block_flags(p, flagCount);
+  const flags = new Uint8Array(mem(), p, flagCount).slice();
+  ex.hua_free(p, flagCount);
   ok('bedrock solid+opaque', (flags[20] & 3) === 3);
   ok('air neither', flags[0] === 0);
   ok('water liquid, not solid', (flags[5] & 8) !== 0 && (flags[5] & 1) === 0);
   ok('glass blend, not opaque', (flags[14] & 4) !== 0 && (flags[14] & 2) === 0);
+  ok('SELECT is exported as a solid information row', flagCount === 36 && (flags[35] & 1) !== 0 && (flags[35] & 2) === 0);
 }
 
 // Negative signed lengths must not become huge unsigned slice lengths.
@@ -134,20 +136,20 @@ function meshOf(w, cx, cy, cz) {
   const wd = newWorld(12345);
   const source = 'name = abi-solid\nkind = solid\nsolid = true\nopaque = true\nhardness = 90\n';
   const id = declare(wd, source);
-  ok(`declared id = ${id}`, id === 35);
+  ok(`declared id = ${id}`, id === 36);
   ex.hua_set_block(wd, 0, SKY, 0, id);
   ok('declared row can be placed and read back', ex.hua_get_block(wd, 0, SKY, 0) === id);
-  ok('world block count includes declaration', ex.hua_world_block_count(wd) === 36);
-  const rowPtr = ex.hua_alloc(36 * 24 * 4);
-  const rowCount = ex.hua_world_material_rows(wd, rowPtr, 36 * 24 * 4);
+  ok('world block count includes declaration', ex.hua_world_block_count(wd) === 37);
+  const rowPtr = ex.hua_alloc(37 * 24 * 4);
+  const rowCount = ex.hua_world_material_rows(wd, rowPtr, 37 * 24 * 4);
   const rows = new Int32Array(mem(), rowPtr, rowCount * 24).slice();
-  ex.hua_free(rowPtr, 36 * 24 * 4);
-  ok('world material rows include declared row', rowCount === 36 && rows[35 * 24] === 35 && rows[35 * 24 + 1] === 1);
-  const physicsPtr = ex.hua_alloc(36 * 12 * 8);
-  const physicsCount = ex.hua_world_material_physics_rows(wd, physicsPtr, 36 * 12 * 8);
+  ex.hua_free(rowPtr, 37 * 24 * 4);
+  ok('world material rows include declared row', rowCount === 37 && rows[36 * 24] === 36 && rows[36 * 24 + 1] === 1);
+  const physicsPtr = ex.hua_alloc(37 * 12 * 8);
+  const physicsCount = ex.hua_world_material_physics_rows(wd, physicsPtr, 37 * 12 * 8);
   const physics = new Float64Array(mem(), physicsPtr, physicsCount * 12).slice();
-  ex.hua_free(physicsPtr, 36 * 12 * 8);
-  ok('declared SI readings stay Unknown', physicsCount === 36 && Number.isNaN(physics[35 * 12]) && physics[35 * 12 + 2] === 4);
+  ex.hua_free(physicsPtr, 37 * 12 * 8);
+  ok('declared SI readings stay Unknown', physicsCount === 37 && Number.isNaN(physics[36 * 12]) && physics[36 * 12 + 2] === 4);
   ok('duplicate declaration refused', declare(wd, source) === -4);
   ok('built-in declaration name refused', declare(wd, 'name = stone\nkind = solid\n') === -4);
   ok('bad declaration refused', declare(wd, 'name = bad\nkind = plasma\n') === -3);
@@ -181,7 +183,7 @@ function meshOf(w, cx, cy, cz) {
   ok('declared save loads', loadBytes(restored, sealed) === 1);
   alignWorld(restored);
   ok('declared cell and table survive load', ex.hua_get_block(restored, 0, SKY, 0) === id
-    && ex.hua_world_block_count(restored) === 36);
+    && ex.hua_world_block_count(restored) === 37);
   ok('declared save/load preserves full state hash', u64(ex.hua_state_hash(restored)) === sealedHash);
   const tampered = sealed.slice();
   const at = findBytes(tampered, new TextEncoder().encode('hardness = 90'));

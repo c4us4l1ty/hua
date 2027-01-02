@@ -1172,3 +1172,31 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   dry material-class approximations. No real-browser, device or real-legacy-file audit is claimed. The
   V13 slope-carving/delta-deposition scenario remains unproven, and obsidian still needs a separate
   block-id/save/UI/gameplay decision.
+
+### 2027-01-02 (V15 — sourced ice & atmosphere audit, increment 30)
+- **The increment:** AIR keeps the ISA-1976 density convention and its declared cp/conductivity
+  assumptions; CoolProp dry-Air readings are recorded as candidates, not mixed into the ISA ABI.
+  ICE-Ih density and cp are derived from IAPWS R10-06(2009) at 273.15 K / 0.101325 MPa, with
+  explicit conservative model-uncertainty bands. ICE conductivity is the NIST/Harvey 2.16 ± 0.108
+  W m^-1 K^-1 reading, using Wood 2016's cited 5% accuracy estimate. The native and real-WASM ABI
+  checks assert those values, provenance codes and pinned source fields.
+- **Deliberate non-promotions:** LOG, PLANKS, LEAVES and SNOW retain their numeric Assumed
+  calibrations because the candidate sources do not pin a unique species, moisture, fibre direction,
+  generic leaf state, or snow density/texture. The combustion table remains Assumed-class with its
+  declared σ20% convention. ICE/SNOW emissivity and the shared water/ice fusion value remain
+  Assumed; vaporisation remains Unknown. The phase thresholds and shared fusion value are unchanged.
+- **Gate:** `npm run gate`, `npm run typecheck` and `npm run build` all EXIT 0. Native **158/158**,
+  policy R1–R7, closure **99**, real-WASM physics/source ABI, kernel/tree/SELECT/PROGRAM/vapour,
+  replay including legacy seals, Forge, asks, ledger, performance and native==WASM golden all pass.
+- **Hashes and measurements:** golden moves intentionally from **`f510bc3406deb5b4`** to
+  **`9ca985d7d7b1b840`** because the sourced ICE density/cp/conductivity change the heat scenario;
+  native and WASM agree. Ledger digest moves from **`ab7ffa9fda6065b6`** to
+  **`ae120dc275d205d6`**, covering **1,013,584** faces, **2,050** OPEN terms and **0** refusals.
+  Seeded soak remains **`4657b4983eeb7a97`** with **762** witnessed transformations; replay state/player
+  remain **`10f8592a7d856875`/`f63ccaaf8260ac6f`**. Final tick ×600 measured **132.7 ms**. Rebuilt
+  ignored WASM artifact: **502,642 bytes**, SHA-256
+  **`2cf08c84478a925f33fb45ca70a485a4385b805d211414a0eb89dc3cd2a2bdca`**; `dist/hua_core.wasm` matches.
+- **Honest meter:** ICE is a scalar near-freezing Ih reference, not a temperature-dependent voxel
+  model; its density/cp sigmas are declared model bands, not instrument measurements. No real-browser,
+  device or real-legacy-file audit is claimed. The V13 slope-carving/delta-deposition scenario remains
+  unproven, and obsidian still needs a separate block-id/save/UI/gameplay decision.

@@ -241,7 +241,11 @@ remain explicitly `Assumed` because their candidate sources do not match the row
 Sand uses the 43-row Table 1 dataset in [`PHYSICS-SOURCES.md`](PHYSICS-SOURCES.md): cp is derived
 per sample as volumetric heat capacity divided by density, and the reported sample SDs describe
 between-sample variability, not instrument uncertainty. Range-only claims retain D54's half-range
-convention. `hua_material_physics_sources` exposes zero-padded dataset/revision fields alongside
+convention. V15 retains the ISA-derived AIR density and its declared cp/conductivity assumptions,
+promotes only the state-matched ICE-Ih density/cp EOS readings and NIST conductivity reading, and
+leaves generic wood, leaf, snow and fuel values explicitly `Assumed` or `Unknown` where no unique
+state match exists. The shared water/ice fusion value and phase thresholds are not retuned by V15.
+`hua_material_physics_sources` exposes zero-padded dataset/revision fields alongside
 the unchanged 12-f64 numeric ABI. Obsidian has no block row in this checkout and remains an explicit
 open item, not a relabelling of stone or glass.
 

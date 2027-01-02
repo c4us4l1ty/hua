@@ -2604,11 +2604,16 @@ mod tests {
     fn the_plateau_bill_is_the_gate_for_every_declared_transition() {
         // The arbiter itself, in joules, with the rows' declared masses:
         // water (row-derived: 998.2 kg/m3 x 2.2695e6 J/kg at the valley T_sat,
-        // D39), ice 916.7, lava 2600, steam 0.555 (D40) x the same row latent.
+        // D39), ice at its sourced row density, lava 2600, steam 0.555 (D40)
+        // x the same row latent. V15 reads the ice density from the row too;
+        // the shared fusion enthalpy itself remains the declared 3.34e5 J/kg.
         let water_row = mat(&BUILTIN_MATS, WATER);
+        let ice_row = mat(&BUILTIN_MATS, ICE);
         let vapor_water = water_row.physical.density_kg_m3.value()
             * water_row.physical.latent_vaporisation_j_kg.value();
         let fusion_water = water_row.physical.density_kg_m3.value() * 3.34e5;
+        let fusion_ice = ice_row.physical.density_kg_m3.value()
+            * ice_row.physical.latent_fusion_j_kg.value();
         let fusion_lava = 2600.0 * 4.2e5;
         let vapor_steam = mat(&BUILTIN_MATS, STEAM).physical.density_kg_m3.value() * water_row.physical.latent_vaporisation_j_kg.value();
         assert!(phase_completed(&BUILTIN_MATS, WATER, 373, vapor_water - 1.0, 0).is_none());
@@ -2618,8 +2623,8 @@ mod tests {
         assert!(phase_completed(&BUILTIN_MATS, WATER, 367, vapor_water, 5).is_none());
         assert_eq!(phase_completed(&BUILTIN_MATS, WATER, 368, vapor_water, 5).map(|(to, _, t)| (to, t)), Some((STEAM, 368)));
         assert!(phase_completed(&BUILTIN_MATS, WATER, 373, -vapor_water, 0).is_none());
-        assert_eq!(phase_completed(&BUILTIN_MATS, ICE, 274, 916.7 * 3.34e5, 5).map(|(to, _, _)| to), Some(WATER));
-        assert!(phase_completed(&BUILTIN_MATS, ICE, 274, 916.7 * 3.34e5 - 1.0, 0).is_none());
+        assert_eq!(phase_completed(&BUILTIN_MATS, ICE, 274, fusion_ice, 5).map(|(to, _, _)| to), Some(WATER));
+        assert!(phase_completed(&BUILTIN_MATS, ICE, 274, fusion_ice - 1.0, 0).is_none());
         // Heat-out transitions: a negative bill is the mirror image.
         assert_eq!(phase_completed(&BUILTIN_MATS, WATER, 270, -fusion_water, 0).map(|(to, _, _)| to), Some(ICE));
         assert!(phase_completed(&BUILTIN_MATS, WATER, 270, -fusion_water + 1.0, 0).is_none());

@@ -563,6 +563,23 @@ const ISA_SOURCE: Source = Source {
     revision: "1976; physics.rs isa-1976-sea-level-ideal-gas",
 };
 
+// V15 ice readings. The EOS pressure is MPa in the IAPWS interface; the
+// state point is 273.15 K and 0.101325 MPa (one standard atmosphere), not
+// 101.325 MPa. The density/cp bands are deliberately conservative model
+// uncertainties around IAPWS Table 5's near-273 K, low-pressure entries.
+const IAPWS_ICE_SOURCE: Source = Source {
+    dataset: "IAPWS R10-06(2009) — Equation of State 2006 for H2O Ice Ih",
+    revision: "2009; iapws 1.5.5; 273.15 K, 0.101325 MPa; read 2027-01-02",
+};
+const IAPWS_ICE_DENSITY_METHOD: &str =
+    "IAPWS R10-06(2009) ice Ih EOS rho(T,p) at 273.15 K, 0.101325 MPa; conservative 0.1% model-uncertainty band";
+const IAPWS_ICE_CP_METHOD: &str =
+    "IAPWS R10-06(2009) ice Ih EOS cp(T,p) at 273.15 K, 0.101325 MPa; 2% combined-standard-uncertainty band";
+const NIST_ICE_CONDUCTIVITY_SOURCE: Source = Source {
+    dataset: "NIST Harvey ice Ih table; Wood 2016 citing Andersson & Inaba (5% k estimate)",
+    revision: "NIST pub_id=926353, 0 C/101325 Pa; LPSC 2016 3084; DOI 10.1039/B500373C; fetched 2027-01-02",
+};
+
 const fn granite_physical() -> PhysicalMat {
     PhysicalMat {
         // Density 2640..2760 kg m^-3.
@@ -626,6 +643,44 @@ const fn assumed_physical(
         emissivity: Quantity::assumed_static(emissivity, "dimensionless", 0.05, basis),
         latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
         latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
+    }
+}
+
+/// Pure hexagonal ice at the declared near-freezing reference state. Density
+/// and cp are EOS derivations; conductivity is the NIST/Harvey table reading
+/// with Wood 2016's cited 5% accuracy estimate. The shared water/ice fusion bill
+/// remains Assumed in V15 so this provenance increment does not retune the
+/// phase law. Emissivity remains a declared surface assumption.
+const fn ice_physical() -> PhysicalMat {
+    PhysicalMat {
+        density_kg_m3: Quantity::derived_sourced_static(
+            916.7218325273816,
+            "kg m^-3",
+            0.9167218325273816,
+            IAPWS_ICE_DENSITY_METHOD,
+            IAPWS_ICE_SOURCE,
+        ),
+        specific_heat_j_kg_k: Quantity::derived_sourced_static(
+            2096.6953332244573,
+            "J kg^-1 K^-1",
+            41.93390666448915,
+            IAPWS_ICE_CP_METHOD,
+            IAPWS_ICE_SOURCE,
+        ),
+        thermal_conductivity_w_m_k: Quantity::measured_static(
+            2.16,
+            "W m^-1 K^-1",
+            0.108,
+            NIST_ICE_CONDUCTIVITY_SOURCE,
+        ),
+        emissivity: Quantity::assumed_static(
+            0.97,
+            "dimensionless",
+            0.05,
+            "ice-surface-emissivity-game-approximation",
+        ),
+        latent_fusion_j_kg: LATENT_WATER_FUSION,
+        latent_vaporisation_j_kg: LATENT_UNKNOWN,
     }
 }
 
@@ -706,12 +761,12 @@ const STEAM_EOS_METHOD: &str =
     "CoolProp 8.2.0 (PyPI wheel, x86_64), default 'Water' EOS, vapour at the row's \
      declared spawn point (400.0 K, 101 325 Pa); read 2027-01-01";
 const LATENT_UNKNOWN: Quantity = Quantity::unknown("J kg^-1");
-/// Retained Assumed, deliberately: the cited method has no solid-phase EOS,
-/// and no source revision is pinned for the ice line — the Handbook band
-/// (332-334 kJ/kg) is quoted, not re-derived. The D39 rung upgrades the
-/// quantities the method can actually supply.
+/// Retained Assumed and shared by water and ice deliberately. The handbook
+/// band (332–334 kJ/kg) is quoted, not re-derived; V15 sources the ice bulk
+/// properties without retuning this shared phase bill. A future phase-law
+/// increment can promote both rows together with a pinned fusion source.
 const LATENT_WATER_FUSION: Quantity =
-    Quantity::assumed_static(3.34e5, "J kg^-1", 1.0e3, "water-fusion-enthalpy-standard-table-band-332-334-kJ/kg-quoted-not-rederived");
+    Quantity::assumed_static(3.34e5, "J kg^-1", 1.0e3, "shared-water-ice-fusion-enthalpy-standard-table-band-332-334-kJ/kg-quoted-not-rederived");
 /// Derived at the valley's altitude-adjusted saturation temperature (368.15 K,
 /// the T_sat the world's boil/condense laws ride, D35), not at the 373.15 K
 /// sea-level reference — the row pays its latent bills where it actually boils.
@@ -774,11 +829,11 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
     // log — burns; a mature trunk slowly returns its biomass to ash and soil.
     m(true, true, false, false, KIND_SOLID, 90, 0, 60, 40, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_organic(90, ASH, 12, 38, 12)
-        .with_physical(assumed_physical(500.0, 1700.0, 0.15, 0.90, "pine-bulk-game-approximation")),
+        .with_physical(assumed_physical(500.0, 1700.0, 0.15, 0.90, "pine-bulk-game-approximation-species-moisture-fibre-not-matched")),
     // leaves — burn and decay faster than wood, returning a smaller fertility share.
     m(true, false, false, false, KIND_SOLID, 45, 0, 15, 20, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_organic(45, ASH, 2, 0, 0)
-        .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "canopy-bulk-game-approximation")),
+        .with_physical(assumed_physical(400.0, 1500.0, 0.10, 0.90, "canopy-bulk-game-approximation-generic-leaf-state-not-matched")),
     // coal ore
     m(true, true, false, false, KIND_SOLID, 0, 0, 110, 50, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1400.0, 1000.0, 0.20, 0.85, "coal-ore-bulk-game-approximation")),
@@ -790,7 +845,7 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(4000.0, 500.0, 10.0, 0.85, "gold-ore-bulk-game-approximation")),
     // planks — burn
     m(true, true, false, false, KIND_SOLID, 70, 0, 55, 35, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(550.0, 1700.0, 0.15, 0.90, "pine-planks-game-approximation")),
+        .with_physical(assumed_physical(550.0, 1700.0, 0.15, 0.90, "pine-planks-game-approximation-species-moisture-fibre-not-matched")),
     // cobble — melts to lava at 1500 K
     m(true, true, false, false, KIND_SOLID, 0, 0, 100, 55, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         // Basalt is only a declared class approximation, not a cobble
@@ -807,7 +862,7 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(2500.0, 840.0, 1.0, 0.84, "soda-lime-glass-game-approximation")),
     // ice — melts 274 K to water
     m(true, false, true, false, KIND_SOLID, 0, 0, 30, 60, 128, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(916.7, 2100.0, 2.2, 0.97, "ice-Ih-density-0C-916.7-CRC-band-quoted").with_latent(LATENT_WATER_FUSION, LATENT_UNKNOWN)),
+        .with_physical(ice_physical()),
     // lava — a heat source at 1300 K; sets to stone at 1150 K; flows every 3rd tick, falls only
     m(false, false, true, true, KIND_LIQUID, 0, 15, 0, 70, 160, 0, 0, 0, 0, 1150, STONE, 1300, 1300, 3, 0, false, false)
         .with_physical(assumed_physical(2600.0, 1000.0, 1.5, 0.90, "molten-basalt-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
@@ -845,7 +900,7 @@ pub static BUILTIN_MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(assumed_physical(800.0, 800.0, 0.10, 0.90, "burnt-soil-game-approximation")),
     // snow — melts 274 K to water
     m(true, true, false, false, KIND_SOLID, 0, 0, 25, 25, 96, 274, WATER, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(250.0, 2100.0, 0.25, 0.97, "settled-snow-game-approximation").with_latent(LATENT_WATER_FUSION, LATENT_UNKNOWN)),
+        .with_physical(assumed_physical(250.0, 2100.0, 0.25, 0.97, "settled-snow-game-approximation-density-texture-not-matched").with_latent(LATENT_WATER_FUSION, LATENT_UNKNOWN)),
     // signal — an information carrier; `data` is the pulse level (15 at a
     // source, one less per cell). A declared control primitive, not matter.
     m(true, false, false, false, KIND_SIGNAL, 0, 0, 4, 10, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
@@ -1005,10 +1060,11 @@ mod tests {
     }
 
     #[test]
-    fn the_steam_row_is_derived_at_its_spawn_point_and_ice_matches_the_committed_convention() {
+    fn the_steam_row_is_derived_at_its_spawn_point_and_ice_uses_pinned_readings() {
         // D40: steam's density/cp/k are derived from the cited EOS where the
-        // row actually lives (400 K / 1 atm); the ice Ih density follows the
-        // quoted CRC convention band (quoted, not re-derived).
+        // row actually lives (400 K / 1 atm). V15: ice density/cp come from
+        // IAPWS R10-06 at 273.15 K / 0.101325 MPa; conductivity is the NIST
+        // ice-Ih table reading with its declared 5% accuracy band.
         let steam = &BUILTIN_MATS[STEAM as usize].physical;
         assert_eq!(steam.density_kg_m3.value(), 0.5549439034904987);
         assert_eq!(steam.specific_heat_j_kg_k.value(), 2009.2902478486992);
@@ -1017,8 +1073,22 @@ mod tests {
             assert!(matches!(q.prov(), Prov::Derived { .. }), "steam must carry the cited derivation");
         }
         assert!(matches!(steam.emissivity.prov(), Prov::Unknown));
-        assert_eq!(BUILTIN_MATS[ICE as usize].physical.density_kg_m3.value(), 916.7);
-        assert!(matches!(BUILTIN_MATS[ICE as usize].physical.density_kg_m3.prov(), Prov::Assumed { .. }));
+        let ice = &BUILTIN_MATS[ICE as usize].physical;
+        assert_eq!(ice.density_kg_m3.value(), 916.7218325273816);
+        assert_eq!(ice.density_kg_m3.sigma(), 0.9167218325273816);
+        assert_eq!(ice.specific_heat_j_kg_k.value(), 2096.6953332244573);
+        assert_eq!(ice.specific_heat_j_kg_k.sigma(), 41.93390666448915);
+        assert_eq!(ice.thermal_conductivity_w_m_k.value(), 2.16);
+        assert_eq!(ice.thermal_conductivity_w_m_k.sigma(), 0.108);
+        for q in [&ice.density_kg_m3, &ice.specific_heat_j_kg_k] {
+            assert!(matches!(q.prov(), Prov::Derived { .. }), "ice EOS quantity must be Derived");
+            assert!(q.source().is_some_and(|s| s.dataset.contains("IAPWS") && !s.revision.is_empty()));
+        }
+        assert!(matches!(ice.thermal_conductivity_w_m_k.prov(), Prov::Measured { .. }));
+        assert!(ice.thermal_conductivity_w_m_k.source().is_some_and(|s| s.dataset.contains("NIST")));
+        assert!(matches!(ice.emissivity.prov(), Prov::Assumed { .. }));
+        assert!(matches!(ice.latent_fusion_j_kg.prov(), Prov::Assumed { .. }));
+        assert!(matches!(ice.latent_vaporisation_j_kg.prov(), Prov::Unknown));
     }
 
     #[test]
@@ -1152,6 +1222,40 @@ mod tests {
         assert!(matches!(gravel.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
         assert_eq!(gravel.thermal_conductivity_w_m_k.value(), 0.30);
         assert_eq!(gravel.thermal_conductivity_w_m_k.sigma(), 0.03);
+    }
+
+    #[test]
+    fn v15_ambiguous_organics_and_air_remain_explicit_assumptions() {
+        // V15 does not manufacture a generic species-, moisture-, fibre-,
+        // leaf-state, or snow-texture measurement from candidate tables.
+        let air = &BUILTIN_MATS[AIR as usize].physical;
+        assert!(matches!(air.density_kg_m3.prov(), Prov::Derived { .. }));
+        assert!(matches!(air.specific_heat_j_kg_k.prov(), Prov::Assumed { .. }));
+        assert!(matches!(air.thermal_conductivity_w_m_k.prov(), Prov::Assumed { .. }));
+        assert!(matches!(air.emissivity.prov(), Prov::Unknown));
+        for (id, density, cp, conductivity) in [
+            (LOG, 500.0, 1700.0, 0.15),
+            (LEAVES, 400.0, 1500.0, 0.10),
+            (PLANKS, 550.0, 1700.0, 0.15),
+            (SNOW, 250.0, 2100.0, 0.25),
+        ] {
+            let physical = &BUILTIN_MATS[id as usize].physical;
+            assert_eq!(physical.density_kg_m3.value(), density, "row {id} density");
+            assert_eq!(physical.specific_heat_j_kg_k.value(), cp, "row {id} cp");
+            assert_eq!(physical.thermal_conductivity_w_m_k.value(), conductivity, "row {id} k");
+            for q in [
+                physical.density_kg_m3,
+                physical.specific_heat_j_kg_k,
+                physical.thermal_conductivity_w_m_k,
+            ] {
+                assert!(matches!(q.prov(), Prov::Assumed { .. }), "row {id} must remain Assumed");
+                assert!(q.source().is_none(), "row {id} assumed value must not claim a source");
+            }
+        }
+        // The shared fusion value is intentionally not changed by the ice
+        // bulk-property provenance increment.
+        assert_eq!(BUILTIN_MATS[WATER as usize].physical.latent_fusion_j_kg.value(), 3.34e5);
+        assert_eq!(BUILTIN_MATS[ICE as usize].physical.latent_fusion_j_kg.value(), 3.34e5);
     }
 
     #[test]

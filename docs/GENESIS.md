@@ -38,7 +38,9 @@ point (density/cp/k via CoolProp 8.2.0, default `Water` EOS; the vaporisation en
 valley's altitude-adjusted T_sat), with fusion and liquid-surface emissivity honestly retained
 as `Assumed`; every measurement or derivation claim carries a pinned source revision. D54/V14
 promotes selected dry material-class readings and derives dataset summaries under that rule;
-ambiguous rows remain `Assumed`.
+ambiguous rows remain `Assumed`. V15 keeps AIR on the ISA convention and promotes only the
+state-matched ICE-Ih bulk readings; generic wood, leaf, snow and fuel values remain explicitly
+`Assumed` or `Unknown` rather than receiving a species- or state-specific claim.
 A zero legacy conductivity on a gas row selects the explicitly declared game-scale gas multiplier;
 it does not erase the physical SI reading.
 
@@ -78,8 +80,8 @@ explicitly labelled as variability rather than instrument uncertainty. `Measured
 published reading with pinned metadata, not necessarily a project-performed measurement.
 `hua_material_physics_rows` exposes value, sigma and provenance code; `hua_material_physics_sources`
 separately exposes pinned dataset/revision fields for knowledge claims. The original 24-i32 gameplay
-row and 12-f64 numeric physics row are unchanged. See `PHYSICS-SOURCES.md` for the V14 register,
-including the retained `Assumed` bulk rows and the open obsidian-row gap.
+row and 12-f64 numeric physics row are unchanged. See `PHYSICS-SOURCES.md` for the V14/V15 register,
+including the retained `Assumed` bulk rows, the sourced ICE-Ih readings, and the open obsidian-row gap.
 
 Rows 27–29 (`SIGNAL`, `LAMP`, `GATE`) are the first declared control primitives, not minerals or
 living matter; their bulk fields are explicitly labelled `game-control-primitive-*-approximation`.

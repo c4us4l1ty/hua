@@ -37,7 +37,7 @@ ex.hua_free(materialPointer, blockCount * 12 * 8);
 assert.equal(materialCount, blockCount);
 const approx = (a, b) => Math.abs(a - b) < 1e-9;
 
-// V14 source metadata is a separate read-only ABI; the numeric 12-f64 row
+// V14/V15 source metadata is a separate read-only ABI; the numeric 12-f64 row
 // layout above remains compatible with existing clients.
 const sourceStride = ex.hua_material_physics_source_stride();
 assert.equal(sourceStride, 384);
@@ -145,6 +145,40 @@ assert.equal(air[2], 2, 'air density is derived from ISA');
 assert.equal(air[11], 4, 'air emissivity is unknown');
 assert.ok(Number.isNaN(air[9]));
 assert.equal(air[10], Infinity);
+
+// V15: promote only the state-matched ice readings. AIR keeps the ISA
+// convention; the generic organic/snow rows remain declared assumptions because
+// their candidate sources do not match a unique row state.
+const v15 = new Map([
+  [0, { values: [1.225000018, 0, 1005, 100, 0.026, 0.005], codes: [2, 3, 3], emissivity: 4 }],
+  [6, { values: [500, 50, 1700, 170, 0.15, 0.015], codes: [3, 3, 3], emissivity: 3 }],
+  [7, { values: [400, 40, 1500, 150, 0.10, 0.010], codes: [3, 3, 3], emissivity: 3 }],
+  [11, { values: [550, 55, 1700, 170, 0.15, 0.015], codes: [3, 3, 3], emissivity: 3 }],
+  [15, { values: [916.7218325273816, 0.9167218325273816,
+    2096.6953332244573, 41.93390666448915, 2.16, 0.108], codes: [2, 2, 1], emissivity: 3 }],
+  [26, { values: [250, 25, 2100, 210, 0.25, 0.025], codes: [3, 3, 3], emissivity: 3 }],
+]);
+for (const [id, expected] of v15) {
+  for (let quantity = 0; quantity < 3; quantity++) {
+    const base = id * 12 + quantity * 3;
+    assert.ok(approx(material[base], expected.values[quantity * 2]), `V15 row ${id} quantity ${quantity} value`);
+    assert.ok(approx(material[base + 1], expected.values[quantity * 2 + 1]), `V15 row ${id} quantity ${quantity} sigma`);
+    assert.equal(material[base + 2], expected.codes[quantity], `V15 row ${id} quantity ${quantity} provenance`);
+    const source = sourceAt(id, quantity);
+    if (expected.codes[quantity] === 3) {
+      assert.equal(source.dataset, '', `V15 assumed row ${id} quantity ${quantity} must have an empty source`);
+      assert.equal(source.revision, '');
+    } else {
+      assert.ok(source.dataset.length > 0 && source.revision.length > 0,
+        `V15 row ${id} quantity ${quantity} lacks pinned metadata`);
+    }
+  }
+  assert.equal(material[id * 12 + 11], expected.emissivity, `V15 row ${id} emissivity provenance`);
+}
+assert.ok(sourceAt(15, 0).dataset.includes('IAPWS'), 'ice density is pinned to IAPWS');
+assert.ok(sourceAt(15, 1).dataset.includes('IAPWS'), 'ice cp is pinned to IAPWS');
+assert.ok(sourceAt(15, 2).dataset.includes('NIST'), 'ice conductivity is pinned to NIST');
+
 for (let id = 0; id < blockCount; id++) {
   assert.notEqual(material[id * 12 + 2], 4, `row ${id} density must not be unknown`);
   assert.notEqual(material[id * 12 + 5], 4, `row ${id} heat capacity must not be unknown`);

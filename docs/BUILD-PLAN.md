@@ -1015,3 +1015,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   (data) faces. Gate: `a_register_loads_a_nibble_serially_then_counts_and_holds` passes; full
   `npm run gate` EXIT 0; native 78/78; golden `5c2f3b7dfaad16b5` unchanged. Debug: the lava
   that appeared to vanish was a liquid falling into air, fixed by a stone clock floor in the test.
+- Increment 20 (P3.7 v0, D52): `declare.rs` parses and validates data-only row declarations; refuses
+  unknown kinds, keys and out-of-range values. Gate: native 87/87 (9 new); `npm run gate` EXIT 0;
+  golden `5c2f3b7dfaad16b5` and ledger `e54a8d894ee92d78` unchanged. Not done: declared rows in the
+  world table; P3.6 sourcing (31 Assumed rows remain); P3.5 device frame rate.

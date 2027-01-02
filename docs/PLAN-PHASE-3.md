@@ -40,7 +40,7 @@ test is decoration. So progress is measured against three things that can be che
 | **P3.4 Four-bit register** | Wider memory: four bits in `data`, counting, holding, and reading out. Load is a later rung. | Compositionality | Sixteen edges step 1..15 and wrap; the value holds through 100 quiet ticks; the top bit drives a lamp. **Load** (a value supplied from outside) is deferred until a rung supplies a value source. | **Done for count and hold (increment 18, D46); load done as a serial bus (D51, four clock pulses load a nibble, gate in sim.rs).|
 | **P3.5 Mesh cost (re-scoped, D48)** | Measured first: 91.8% of the spawn scene's triangles are natural surface, 8.1% foliage, 0% crafted. Greedy merging of crafted faces is refuted as the lever. Next: measure frame time on the baseline device, then choose between a coarser near-LOD and fewer surface quads. | Potato-first (law 6) | A device frame-time measurement on the baseline, recorded in `PERFORMANCE.md`; the chosen lever is then gated by `perf-smoke` triangle counts. | **Re-scoped: needs a device** |
 | **P3.6 Plant integration** | The four open items in [`ENGINE.md`](ENGINE.md) §7 (sourced values where they exist, `Unknown` where they do not). | Realism with provenance | Each row's provenance code is checked by `physics-smoke`; no new `Assumed` value without a basis string. | Planned |
-| **P3.7 Definition language (v0)** | A constrained, data-only way to declare a new row (name, kind from the existing list, constants). Not code; no engine access. | Extensibility (the vision's law 4) | A row declared in a data file loads, passes the material-table tests, and behaves like a built-in row of the same kind. Refuses unknown kinds. | Planned (largest; needs P3.2 first) |
+| **P3.7 Definition language (v0, D52)** | A constrained, data-only way to declare a new row (name, kind from the existing list, constants). Not code; no engine access. | Extensibility (the vision's law 4) | A row declared in a data file loads, passes the material-table tests, and behaves like a built-in row of the same kind. Refuses unknown kinds. | Planned (largest; needs P3.2 first) |
 
 ## 3. Order and why
 
@@ -75,7 +75,8 @@ primitives are stable, so a declared row is not a moving target.
 - Composition (D47) — a clock built from inverters counts into a register a display reads; this
   exposed the in-place timing limit, which is fixed by synchronous evaluation.
 - P3.4 load done as a serial bus (D51); reversible if the owner prefers a larger cell.
-- Next: measure P3.5 on a device (D48), then P3.6 plant integration.
+- P3.7 definition language v0 (D52): a pure, refusing parser for data-only rows (`declare.rs`, 9 native tests). Placing declared rows in the world's table is the next rung.
+- Next: P3.6 plant integration (ENGINE.md §7, items 1–3), then P3.5 device frame rate when a device is available.
 - Persistence of a running machine (D49): a mid-count machine resumes in a reloaded world and
   agrees with the original tick for tick. Gate met.
 - P3.5 refuted as planned (D48): crafted matter is 0% of the spawn scene's triangles. Re-scoped to

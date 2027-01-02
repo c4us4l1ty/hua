@@ -7,6 +7,7 @@
 // memory that is valid until the next call. No callbacks, no external crates.
 
 mod blocks;
+pub mod declare;
 mod far;
 /// The golden-scenario gate (ENGINE §4). Public so the native example in
 /// `examples/golden.rs` runs the identical code the wasm export below runs;

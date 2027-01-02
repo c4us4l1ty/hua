@@ -26,8 +26,8 @@ pub fn pack_horizons(h: [f32; 4]) -> [u8; 2] {
 }
 
 #[inline]
-fn casts(id: u16) -> bool {
-    MATS[id as usize].opaque || id == LEAVES
+fn casts(mats: &[Mat], id: u16) -> bool {
+    crate::blocks::mat(mats, id).opaque || id == LEAVES
 }
 
 #[inline]
@@ -37,8 +37,8 @@ fn column(x: i32, z: i32) -> Option<usize> {
 }
 
 impl World {
-    /// Every column's shade from the land and the trees it will grow, so that
-    /// shadows are right before their casters are generated.
+    /// Every column's shade from the land and the composed trees worldgen will
+    /// place. Grown trees update this field through `set_block`/`note_shade`.
     pub fn init_shade(&mut self) {
         let mut shade = vec![0u8; (SPAN * SPAN) as usize];
         for z in -HALF..HALF {
@@ -64,7 +64,7 @@ impl World {
     }
 
     fn column_top(&self, x: i32, z: i32) -> u8 {
-        (0..WORLD_H).rev().find(|&y| casts(self.get_block(x, y, z))).map_or(0, |y| (y + 1) as u8)
+        (0..WORLD_H).rev().find(|&y| casts(&self.mats, self.get_block(x, y, z))).map_or(0, |y| (y + 1) as u8)
     }
 
     /// One past the highest cell of a column that casts shade: all above is open.
@@ -88,7 +88,7 @@ impl World {
         let Some(c) = column(x, z) else { return false };
         let old = self.shade[c];
         let top = (y + 1) as u8;
-        if casts(self.get_block(x, y, z)) {
+        if casts(&self.mats, self.get_block(x, y, z)) {
             self.shade[c] = old.max(top);
         } else if old == top {
             self.shade[c] = self.column_top(x, z);

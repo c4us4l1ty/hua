@@ -2,7 +2,7 @@
 // toasts and touch buttons. The browser composites it off the GPU frame budget.
 
 import { GLYPHS } from './glyphs';
-import { CAUSES, MATTER, PALETTE } from './matter';
+import { CAUSES, PALETTE, MatterTable } from './matter';
 import {
   ASKS, applyAsk, createAskState, mergeAskState, unlockedIds as askUnlockedIds,
   type Ask, type AskState,
@@ -15,8 +15,22 @@ export function glyph(ch: string, cls = 'g'): SVGSVGElement {
   svg.setAttribute('viewBox', '0 0 500 500');
   svg.setAttribute('class', cls);
   svg.setAttribute('aria-label', ch);
+  const outline = GLYPHS[ch];
+  if (!outline) {
+    // Declared rows use 造 as their Forge mark. Keep a visible text fallback
+    // for embeds that have not regenerated the optional brush outline.
+    const text = document.createElementNS(NS, 'text');
+    text.setAttribute('x', '250');
+    text.setAttribute('y', '370');
+    text.setAttribute('text-anchor', 'middle');
+    text.setAttribute('font-size', '360');
+    text.setAttribute('fill', 'currentColor');
+    text.textContent = ch;
+    svg.appendChild(text);
+    return svg;
+  }
   const path = document.createElementNS(NS, 'path');
-  path.setAttribute('d', GLYPHS[ch] ?? '');
+  path.setAttribute('d', outline);
   svg.appendChild(path);
   return svg;
 }
@@ -49,7 +63,12 @@ export class Book {
   private known = new Set<string>();
   private asks: AskState = createAskState();
 
-  constructor(private list: HTMLElement, private count: HTMLElement, private asksEl: HTMLElement) {
+  constructor(
+    private list: HTMLElement,
+    private count: HTMLElement,
+    private asksEl: HTMLElement,
+    private matter: MatterTable = new MatterTable(),
+  ) {
     let savedDone: unknown;
     try {
       const raw = JSON.parse(localStorage.getItem(BOOK_KEY) ?? '[]') as
@@ -61,7 +80,7 @@ export class Book {
       const savedEntries = Array.isArray(raw) ? raw : raw.entries;
       savedDone = Array.isArray(raw) ? undefined : raw.asks;
       if (Array.isArray(savedEntries)) {
-        for (const e of savedEntries) if (MATTER[e.from] && MATTER[e.to] && CAUSES[e.cause]) this.add(e);
+        for (const e of savedEntries) if (this.matter.at(e.from) && this.matter.at(e.to) && CAUSES[e.cause]) this.add(e);
       }
     } catch { /* a torn page is an empty book */ }
     this.asks = mergeAskState(savedDone, this.entries);
@@ -91,7 +110,7 @@ export class Book {
    * normally null then, since load-time merge completes it first).
    */
   witness(from: number, to: number, cause: number): { fresh: boolean; completed: Ask | null } {
-    if (!MATTER[from] || !MATTER[to] || !CAUSES[cause]) return { fresh: false, completed: null };
+    if (!this.matter.at(from) || !this.matter.at(to) || !CAUSES[cause]) return { fresh: false, completed: null };
     const fresh = this.add({ from, to, cause });
     const completed = applyAsk(this.asks, from, to, cause);
     if (fresh || completed) {
@@ -102,9 +121,9 @@ export class Book {
     return { fresh, completed };
   }
 
-  /** Block ids the Book has put in the hand: starter matter plus ask rewards. */
+  /** Block ids the Book has put in the hand: starter matter, ask rewards, and authored rows. */
   unlockedIds(): number[] {
-    return askUnlockedIds(this.asks);
+    return [...askUnlockedIds(this.asks), ...this.matter.declaredIds()];
   }
 
   private renderAsks(): void {
@@ -112,7 +131,7 @@ export class Book {
     const rows = ASKS.map((a) => {
       const done = this.asks.done.includes(a.id);
       const reward = a.unlocks !== null
-        ? ` — ${MATTER[a.unlocks].name} joins your hand`
+        ? ` — ${this.matter.at(a.unlocks)?.name ?? 'matter'} joins your hand`
         : ' — the Book is satisfied';
       return el(
         'div', done ? 'ask done' : 'ask',
@@ -123,11 +142,17 @@ export class Book {
     this.asksEl.replaceChildren(head, ...rows);
   }
 
-  static line(from: number, to: number, cause: number): HTMLElement {
+  static line(from: number, to: number, cause: number, matter: MatterTable = new MatterTable()): HTMLElement {
+    const fromMat = matter.at(from);
+    const toMat = matter.at(to);
+    const causeMat = CAUSES[cause];
+    if (!fromMat || !toMat || !causeMat) {
+      return el('div', 'line', el('span', 'gloss', 'an unknown transformation'));
+    }
     return el(
       'div', 'line',
-      glyph(MATTER[from].glyph), el('span', 'by', glyph(CAUSES[cause].glyph), el('i', 'arrow')), glyph(MATTER[to].glyph),
-      el('span', 'gloss', `${MATTER[from].name} became ${MATTER[to].name}, ${CAUSES[cause].text}`),
+      glyph(fromMat.glyph), el('span', 'by', glyph(causeMat.glyph), el('i', 'arrow')), glyph(toMat.glyph),
+      el('span', 'gloss', `${fromMat.name} became ${toMat.name}, ${causeMat.text}`),
     );
   }
 
@@ -135,7 +160,7 @@ export class Book {
     this.count.textContent = this.entries.length
       ? `${this.entries.length} transformation${this.entries.length === 1 ? '' : 's'} inscribed`
       : 'Nothing inscribed yet. Make things meet, and watch what they become.';
-    this.list.replaceChildren(...this.entries.map((e) => Book.line(e.from, e.to, e.cause)));
+    this.list.replaceChildren(...this.entries.map((e) => Book.line(e.from, e.to, e.cause, this.matter)));
   }
 }
 
@@ -153,26 +178,48 @@ export class UI {
   /** Matter the Book has unlocked; everything until main.ts sets the real set. */
   private unlocked: ReadonlySet<number> = new Set(PALETTE);
   selected = 0;
+  private selectedId = PALETTE[0];
   onSelect: (i: number) => void = () => {};
 
-  constructor() {
-    PALETTE.forEach((id, i) => {
-      const mat = MATTER[id];
+  constructor(private matter: MatterTable = new MatterTable()) {
+    this.buildPalette();
+    this.setSelected(0);
+  }
+
+  private buildPalette(): void {
+    this.paletteEl.replaceChildren();
+    this.slots = [];
+    this.matter.palette.forEach((id, i) => {
+      const mat = this.matter.at(id)!;
       const slot = el('button', 'slot', glyph(mat.glyph), el('small', '', mat.name.split(' ')[0]));
       slot.setAttribute('type', 'button');
       const key = "1234567890-=[]\\;',./q"[i];
-      slot.title = `${mat.name} (${key})`;
+      slot.title = `${mat.name}${key ? ` (${key})` : ''}`;
       const [r, g, b] = mat.color;
       slot.style.setProperty('--swatch', `rgb(${r},${g},${b})`);
       slot.addEventListener('click', () => this.setSelected(i));
       this.paletteEl.appendChild(slot);
       this.slots.push(slot);
     });
-    this.setSelected(0);
+  }
+
+  /** Rebuild after a declaration or a restored world, retaining the hand if possible. */
+  refreshPalette(): void {
+    const palette = this.matter.palette;
+    const selectedId = this.selectedId;
+    const unlocked = new Set(this.unlocked);
+    for (const id of this.matter.declaredIds()) unlocked.add(id);
+    this.unlocked = unlocked;
+    this.buildPalette();
+    this.slots.forEach((slot, i) => slot.classList.toggle('locked', !unlocked.has(palette[i])));
+    const current = selectedId === undefined ? -1 : palette.indexOf(selectedId);
+    const first = palette.findIndex((id) => unlocked.has(id));
+    this.select(selectedId !== undefined && current >= 0 && unlocked.has(selectedId) ? current : first >= 0 ? first : 0);
   }
 
   private select(i: number): void {
     this.selected = i;
+    this.selectedId = this.matter.palette[i] ?? this.selectedId;
     this.slots.forEach((s, k) => s.classList.toggle('sel', k === i));
     this.slots[i]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     this.onSelect(i);
@@ -180,7 +227,8 @@ export class UI {
 
   /** Choose a slot — unless the Book has not unlocked its matter yet. */
   setSelected(i: number): void {
-    if (!this.unlocked.has(PALETTE[i])) {
+    const id = this.matter.palette[i];
+    if (id === undefined || !this.unlocked.has(id)) {
       this.toast('Locked — the Book asks. Press B to see what it wants.');
       return;
     }
@@ -189,18 +237,23 @@ export class UI {
 
   /** Apply the Book's unlocked set: locked slots dim; selection never rests on one. */
   setUnlocked(ids: Iterable<number>): void {
-    this.unlocked = new Set(ids);
-    this.slots.forEach((s, i) => s.classList.toggle('locked', !this.unlocked.has(PALETTE[i])));
-    if (!this.unlocked.has(PALETTE[this.selected])) {
-      const first = PALETTE.findIndex((id) => this.unlocked.has(id));
+    const unlocked = new Set(ids);
+    for (const id of this.matter.declaredIds()) unlocked.add(id);
+    this.unlocked = unlocked;
+    const palette = this.matter.palette;
+    this.slots.forEach((s, i) => s.classList.toggle('locked', !unlocked.has(palette[i])));
+    const selected = palette[this.selected];
+    if (selected === undefined || !unlocked.has(selected)) {
+      const first = palette.findIndex((id) => unlocked.has(id));
       if (first >= 0) this.select(first);
     }
   }
 
   selectedBlock(): number {
-    const id = PALETTE[this.selected];
-    if (this.unlocked.has(id)) return id;
-    return PALETTE.find((x) => this.unlocked.has(x)) ?? PALETTE[0];
+    const palette = this.matter.palette;
+    const id = palette[this.selected];
+    if (id !== undefined && this.unlocked.has(id)) return id;
+    return palette.find((x) => this.unlocked.has(x)) ?? palette[0] ?? 0;
   }
 
   setDebug(text: string): void {
@@ -217,14 +270,14 @@ export class UI {
 
   /** Name the matter under the brush; `null` clears it. */
   inscribe(id: number | null, temp = 0, light = 0): void {
-    if (id === null || !MATTER[id]) {
+    const mat = id === null ? undefined : this.matter.at(id);
+    if (!mat) {
       this.inscriptionEl.classList.remove('show');
       this.inscribed = -1;
       return;
     }
-    const mat = MATTER[id];
     if (this.inscribed !== id) {
-      this.inscribed = id;
+      this.inscribed = id as number;
       this.inscriptionEl.replaceChildren(
         glyph(mat.glyph, 'g great'),
         el('div', '', el('b', '', mat.name), el('span', 'state', ''), el('em', '', mat.law)),

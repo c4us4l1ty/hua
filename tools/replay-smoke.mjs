@@ -74,6 +74,30 @@ function boot(w, p, view) {
   streamN(view, w, x, z, 1, 100000); // cap is runaway protection; null ends it
 }
 
+/** Call the real validator, including the empty-input non-null-pointer rule. */
+function declareInWorld(w, source) {
+  const bytes = new TextEncoder().encode(source);
+  const cap = Math.max(1, bytes.length);
+  const ptr = ex.hua_alloc(cap);
+  new Uint8Array(ex.memory.buffer, ptr, cap).set(bytes);
+  const id = ex.hua_declare_matter(w, ptr, bytes.length);
+  ex.hua_free(ptr, cap);
+  return id;
+}
+
+function declarationSource(w, index) {
+  const needed = ex.hua_world_declaration_source(w, index, 0, 0);
+  if (needed < 0) return null;
+  if (needed === 0) return '';
+  const ptr = ex.hua_alloc(needed);
+  const written = ex.hua_world_declaration_source(w, index, ptr, needed);
+  const source = written === needed
+    ? new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, needed))
+    : null;
+  ex.hua_free(ptr, needed);
+  return source;
+}
+
 // ------------------------------------------------------------ session A: record
 function recordSession() {
   const SEED = 777001;
@@ -182,6 +206,103 @@ function recordSession() {
   return scroll;
 }
 
+// ------------------------------------------------------------ session B: declarations
+/**
+ * A separate, deliberately small HUS2 fixture. The established HUS1 session
+ * above remains byte-for-byte and hash-for-hash unchanged. The default case has
+ * a declaration and declared edit as trailing records at frame zero; the framed
+ * case adds a real step/tick/stream and a second declaration/edit after it.
+ * Sequence numbers make each declaration precede the edit that uses its id.
+ */
+function recordDeclarationSession(withFrame = false) {
+  const SEED = 777002;
+  const w = ex.hua_world_new(SEED);
+  const p = ex.hua_player_new(w);
+  const view = ex.hua_view_new();
+  boot(w, p, view);
+
+  const source = 'name = forge-replay-solid\n'
+    + 'kind = solid\n'
+    + 'solid = true\n'
+    + 'opaque = true\n'
+    + 'hardness = 90\n'
+    + 'conductivity = 0\n'
+    + 'heat_capacity = 128\n'
+    + 'emissive = 0\n'
+    + 'flammable = 0\n';
+  const id = declareInWorld(w, source);
+  if (id < 0 || declarationSource(w, 0) !== source) {
+    throw new Error(`declaration fixture was refused or not canonical (id ${id})`);
+  }
+
+  // Use the player's resident spawn column. No unrecorded ensure_chunk call is
+  // needed, and replay performs the same place + relight operations.
+  const [px, py, pz] = playerPos(p);
+  const x = Math.floor(px), y = Math.floor(py), z = Math.floor(pz);
+  ex.hua_place_block(w, x, y, z, id);
+  ex.hua_relight(w, Math.floor(x / 16), Math.floor(y / 16), Math.floor(z / 16));
+  const placed = ex.hua_get_block(w, x, y, z);
+  if (placed !== id) throw new Error(`declaration fixture could not place id ${id} (got ${placed})`);
+
+  const declarations = [{ tick: 0, frame: 0, seq: 0, id, source }];
+  const edits = [{ tick: 0, frame: 0, x, y, z, id: placed, seq: 1 }];
+  const steps = [], streams = [];
+  let ticks = 0, frames = 0;
+  if (withFrame) {
+    // The first declaration and edit precede a real recorded frame. Replay must
+    // apply them before the step and its tick, not merely at seal time.
+    const step = { keys: 0, lookDX: 0, lookDY: 0, dt: 0, ticks: 1 };
+    ex.hua_player_step(p, w, step.keys, step.lookDX, step.lookDY, step.dt);
+    const [sx, , sz] = playerPos(p);
+    ex.hua_world_set_player(w, sx | 0, sz | 0);
+    ex.hua_tick(w, 1);
+    drainEvents(w);
+    steps.push(step);
+    ticks = 1;
+    frames = 1;
+    const [vx, , vz] = playerPos(p);
+    const calls = streamN(view, w, vx, vz, 1, 1);
+    streams.push({ frame: 0, calls, reach: 1 });
+
+    // A second declaration and edit are trailing records at frame one. Their
+    // sequence numbers put them after the first frame's stream and tick.
+    const source2 = 'name = forge-replay-solid-two\n'
+      + 'kind = solid\n'
+      + 'solid = true\n'
+      + 'opaque = true\n'
+      + 'hardness = 91\n'
+      + 'conductivity = 0\n'
+      + 'heat_capacity = 128\n'
+      + 'emissive = 0\n'
+      + 'flammable = 0\n';
+    const id2 = declareInWorld(w, source2);
+    if (id2 !== 36 || declarationSource(w, 1) !== source2) {
+      throw new Error(`second declaration fixture was refused or not canonical (id ${id2})`);
+    }
+    declarations.push({ tick: 1, frame: 1, seq: 2, id: id2, source: source2 });
+    const [tx, ty, tz] = playerPos(p);
+    const x2 = Math.floor(tx), y2 = Math.floor(ty) + 1, z2 = Math.floor(tz);
+    ex.hua_place_block(w, x2, y2, z2, id2);
+    ex.hua_relight(w, Math.floor(x2 / 16), Math.floor(y2 / 16), Math.floor(z2 / 16));
+    const placed2 = ex.hua_get_block(w, x2, y2, z2);
+    if (placed2 !== id2) throw new Error(`second declaration fixture could not place id ${id2}`);
+    edits.push({ tick: 1, frame: 1, x: x2, y: y2, z: z2, id: placed2, seq: 3 });
+  }
+
+  return {
+    seed: SEED,
+    ticks,
+    frames,
+    steps,
+    edits,
+    streams,
+    ops: [],
+    declarations,
+    stateHash: u64(ex.hua_state_hash(w)),
+    playerHash: u64(ex.hua_player_state_hash(p)),
+  };
+}
+
 // ------------------------------------------------------------ replay
 function replay(scroll) {
   const w = ex.hua_world_new(scroll.seed);
@@ -197,29 +318,75 @@ function replay(scroll) {
     }
     return m;
   };
+  const declarations = scroll.declarations ?? [];
+  const declarationsAt = byFrame(declarations);
   const opsAt = byFrame(scroll.ops);
   const editsAt = byFrame(scroll.edits);
   const streamsAt = byFrame(scroll.streams);
+  const hus2 = scroll.format === 2 || declarations.length > 0;
 
   let tickCount = 0;
   const applyEdit = (e) => {
+    if (!Number.isInteger(e.id) || e.id < 0 || e.id >= ex.hua_world_block_count(w)) {
+      throw new Error(`replay refused unknown material id ${e.id}`);
+    }
     if (e.tick !== tickCount) {
       throw new Error(`edit tick stamp ${e.tick} but replay is at tick ${tickCount} (frame ${e.frame})`);
     }
     ex.hua_place_block(w, e.x, e.y, e.z, e.id);
     ex.hua_relight(w, Math.floor(e.x / 16), Math.floor(e.y / 16), Math.floor(e.z / 16));
   };
+  const applyOp = (o, f) => {
+    if (o.op === OP_TOGGLE_FLY) ex.hua_player_toggle_fly(p);
+    else if (o.op === OP_RESPAWN) ex.hua_player_respawn(p, w);
+    else throw new Error(`unknown op ${o.op} at frame ${f}`);
+  };
   const applyOps = (f) => {
-    for (const o of opsAt.get(f) ?? []) {
-      if (o.op === OP_TOGGLE_FLY) ex.hua_player_toggle_fly(p);
-      else if (o.op === OP_RESPAWN) ex.hua_player_respawn(p, w);
-      else throw new Error(`unknown op ${o.op} at frame ${f}`);
+    for (const o of opsAt.get(f) ?? []) applyOp(o, f);
+  };
+  const applyDeclaration = (d) => {
+    if (d.tick !== tickCount) {
+      throw new Error(`declaration tick stamp ${d.tick} but replay is at tick ${tickCount} (frame ${d.frame})`);
+    }
+    if (!Number.isInteger(d.id) || d.id < 0) throw new Error(`invalid declaration id ${d.id}`);
+    const id = declareInWorld(w, d.source);
+    if (id !== d.id) {
+      throw new Error(`declaration returned id ${id}, expected ${d.id}`);
+    }
+    const index = ex.hua_world_declaration_count(w) - 1;
+    if (declarationSource(w, index) !== d.source) {
+      throw new Error(`declaration at frame ${d.frame} is not the kernel's canonical source`);
+    }
+  };
+  const applyHus2Events = (f) => {
+    const events = [
+      ...(declarationsAt.get(f) ?? []).map((record) => ({ kind: 'declaration', record })),
+      ...(opsAt.get(f) ?? []).map((record) => ({ kind: 'op', record })),
+      ...(editsAt.get(f) ?? []).map((record) => ({ kind: 'edit', record })),
+    ];
+    for (const event of events) {
+      if (!Number.isInteger(event.record.seq) || event.record.seq < 0) {
+        throw new Error(`HUS2 ${event.kind} at frame ${f} has no valid sequence`);
+      }
+    }
+    events.sort((a, b) => a.record.seq - b.record.seq);
+    for (const event of events) {
+      if (event.kind === 'declaration') applyDeclaration(event.record);
+      else if (event.kind === 'op') applyOp(event.record, f);
+      else applyEdit(event.record);
+    }
+  };
+  const applyEvents = (f) => {
+    if (hus2) applyHus2Events(f);
+    else {
+      // HUS1 has no declaration or sequence section; retain its original order.
+      applyOps(f);
+      for (const e of editsAt.get(f) ?? []) applyEdit(e);
     }
   };
 
   for (let f = 0; f < scroll.frames; f++) {
-    applyOps(f);
-    for (const e of editsAt.get(f) ?? []) applyEdit(e);
+    applyEvents(f);
     const st = scroll.steps[f];
     if (!st) throw new Error(`scroll has no step for frame ${f} (frames=${scroll.frames}, steps=${scroll.steps.length})`);
     ex.hua_player_step(p, w, st.keys, st.lookDX, st.lookDY, st.dt);
@@ -232,13 +399,18 @@ function replay(scroll) {
     drainEvents(w);
     for (const s of streamsAt.get(f) ?? []) streamN(view, w, px, pz, s.reach, s.calls);
   }
-  // Edits/ops recorded after the last frame (a Book export between frames
-  // seals exactly these): they are in the live hash, so they apply here.
-  for (const [f, list] of opsAt) if (f >= scroll.frames) for (const e of list) {
-    if (e.op === OP_TOGGLE_FLY) ex.hua_player_toggle_fly(p);
-    else if (e.op === OP_RESPAWN) ex.hua_player_respawn(p, w);
+  if (hus2) {
+    // Declarations, edits and ops recorded after the last frame share one
+    // sequence space, so apply them in their actual live order.
+    const trailingFrames = [...new Set([...declarationsAt.keys(), ...opsAt.keys(), ...editsAt.keys()])]
+      .sort((a, b) => a - b);
+    for (const f of trailingFrames) if (f >= scroll.frames) applyHus2Events(f);
+  } else {
+    // Edits/ops recorded after the last frame (a Book export between frames
+    // seals exactly these): they are in the live hash, so they apply here.
+    for (const [f, list] of opsAt) if (f >= scroll.frames) for (const e of list) applyOp(e, f);
+    for (const [f, list] of editsAt) if (f >= scroll.frames) for (const e of list) applyEdit(e);
   }
-  for (const [f, list] of editsAt) if (f >= scroll.frames) for (const e of list) applyEdit(e);
 
   if (tickCount !== scroll.ticks) {
     throw new Error(`tick count ${tickCount} does not match scroll header (${scroll.ticks})`);
@@ -285,6 +457,23 @@ if (fileArg) {
   check(decoded.stateHash === recorded.stateHash && decoded.playerHash === recorded.playerHash
     && decoded.steps.length === recorded.steps.length && decoded.edits.length === recorded.edits.length,
     `HUS1 round-trip (${bytes.length} bytes for ${recorded.frames} frames)`);
+  // Pin the original HUS1 byte layout independently of the current encoder's
+  // own round-trip. This fixture covers every HUS1 record type.
+  {
+    const legacy = {
+      seed: 1, ticks: 1, frames: 1,
+      steps: [{ keys: 5, lookDX: -2, lookDY: 3, dt: 1 / 12, ticks: 1 }],
+      edits: [{ tick: 0, frame: 0, x: -1, y: 80, z: 2, id: 1 }],
+      streams: [{ frame: 0, calls: 1, reach: 2 }],
+      ops: [{ frame: 0, op: OP_TOGGLE_FLY }],
+      stateHash: 0x0123456789abcdefn, playerHash: 0xfedcba9876543210n,
+    };
+    const expected = '485553310100000001000000010000000100000001000000010000000100000001000000'
+      + 'efcdab89674523011032547698badcfe05000000807be1ffc0c62d0085450100010000000000000000'
+      + '000000ffffffff5000000002000000010000000000000001000000020000000000000001000000';
+    check(Buffer.from(encodeScroll(legacy)).toString('hex') === expected,
+      'built-in-only HUS1 bytes remain byte-for-byte compatible');
+  }
   // The zero-frame export (Book opened before the first tick): seal right
   // after boot and demand the replay's boot lands on the same hashes.
   {
@@ -297,6 +486,73 @@ if (fileArg) {
       stateHash: u64(ex.hua_state_hash(w)), playerHash: u64(ex.hua_player_state_hash(p)),
     };
     verify(decodeScroll(encodeScroll(empty)), 'empty scroll');
+  }
+  // A separate declaration-aware fixture proves HUS2 carriage and replay without
+  // moving the established built-in-only HUS1 session or its sealed hashes.
+  {
+    const declared = recordDeclarationSession();
+    const declaredBytes = encodeScroll(declared);
+    const declaredDecoded = decodeScroll(declaredBytes);
+    check(String.fromCharCode(...declaredBytes.slice(0, 4)) === 'HUS2'
+      && declaredDecoded.format === 2
+      && declaredDecoded.declarations.length === 1
+      && declaredDecoded.edits[0].id === declared.declarations[0].id,
+    `HUS2 declaration round-trip (${declaredBytes.length} bytes)`);
+    verify(declaredDecoded, 'declaration replay');
+
+    const framed = recordDeclarationSession(true);
+    const framedDecoded = decodeScroll(encodeScroll(framed));
+    check(framedDecoded.frames === 1 && framedDecoded.ticks === 1
+      && framedDecoded.declarations.length === 2 && framedDecoded.edits.length === 2,
+    'HUS2 framed declaration round-trip');
+    verify(framedDecoded, 'framed declaration replay');
+
+    const withoutDeclaration = structuredClone(declaredDecoded);
+    withoutDeclaration.declarations = [];
+    let refused = false;
+    try {
+      replay(withoutDeclaration);
+    } catch (err) {
+      refused = String(err.message).includes('unknown material id');
+    }
+    check(refused, 'HUS2 replay refuses a declared edit when its declaration is absent');
+
+    const wrongOrder = structuredClone(declaredDecoded);
+    wrongOrder.declarations[0].seq = 1;
+    wrongOrder.edits[0].seq = 0;
+    let orderRefused = false;
+    try {
+      replay(wrongOrder);
+    } catch (err) {
+      orderRefused = String(err.message).includes('unknown material id');
+    }
+    check(orderRefused, 'HUS2 sequence order cannot place matter before its declaration exists');
+
+    const tamperedDeclaration = structuredClone(declaredDecoded);
+    tamperedDeclaration.declarations[0].source = tamperedDeclaration.declarations[0].source
+      .replace('hardness = 90', 'hardness = 91');
+    let declarationDiverged = false;
+    try {
+      declarationDiverged = !verify(tamperedDeclaration, 'tampered declaration', false);
+    } catch {
+      declarationDiverged = true;
+    }
+    check(declarationDiverged, 'a tampered declaration is caught by the sealed state hash');
+  }
+  // A scroll without declaration records cannot silently place an unknown id.
+  // HUS1 remains a hard refusal for ids outside the built-in table.
+  {
+    let refused = false;
+    try {
+      replay({
+        seed: 777001, ticks: 0, frames: 0, steps: [], streams: [], ops: [],
+        edits: [{ tick: 0, frame: 0, x: 0, y: 80, z: 0, id: 200 }],
+        stateHash: 0n, playerHash: 0n,
+      });
+    } catch (err) {
+      refused = String(err.message).includes('unknown material id');
+    }
+    check(refused, 'replay refuses an unknown material id');
   }
   if (verify(decoded, 'replay')) {
     // Teeth: swing the gaze half a radian on the final frame. Mid-session

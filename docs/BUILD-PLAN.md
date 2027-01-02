@@ -1026,3 +1026,18 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   `Measured` from a pinned secondary source (matmake, citing Cardarelli 2018 and CRC 97th), values
   unchanged. Guard narrowed to STONE with a pinned source; R1 exemption widened to `Source`. Gate:
   `npm run gate` EXIT 0; golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78` unchanged.
+- Increment 23 (V1–V4, D55–D58): world-owned material rows, atomic declaration registration, HUA4
+  persistence and declaration-aware hashes, plus the Book Forge with live declared palette/glyph/
+  matter entries and HUS2 declaration scroll replay. Built-in-only HUS1 remains byte-compatible.
+  Gate: `npm run typecheck`, Vite `npm run build`, and full `npm run gate` EXIT 0 (native 97/97,
+  R1–R7, closure 95, Forge/replay/asks/perf/golden); built-in golden, ledger, soak and replay
+  baselines unchanged. Verification here is headless smoke plus production build; a visual/device
+  browser check remains for the later browser close-out.
+- Increment 24 (V5, D59 — soil, moisture & competition): separate per-cell fertility/moisture arrays,
+  deterministic soil defaults, water uptake, mature-plant light competition, temperature bounds and
+  bare-stone refusal. HUA5 stores only non-default soil sparsely; HUA3/HUA4 and HUS1 remain compatible.
+  Gate: `npm run gate` EXIT 0 (native **101/101**, R1–R7, closure **95**, kernel, replay/HUS1+HUS2,
+  Forge, asks, ledger, perf and golden); `npm run build` EXIT 0. Golden `5c2f3b7dfaad16b5` →
+  **`1c28803133668883`**; ledger UNCHANGED `e54a8d894ee92d78`; soak `287ea1e8ce3afd6c` →
+  **`ba11afcd3bdd1f57`**; replay `6a63a154cf37a4f8` → **`23abcdf0f1117a93`**, player unchanged
+  `f63ccaaf8260ac6f`. Real browser/WebGL visual and device verification remains open.

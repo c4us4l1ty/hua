@@ -4,7 +4,7 @@
 // 徵 fire, 羽 water). Initialised lazily on the first user gesture (the enter
 // button) per autoplay policies.
 
-import { MATTER, Phase } from './matter';
+import { MatterTable, Phase } from './matter';
 import { HuaKernel } from './wasm';
 
 const NOTE: Record<Phase, number> = { earth: 261.63, metal: 293.66, wood: 329.63, fire: 392.0, water: 440.0, none: 261.63 };
@@ -31,7 +31,7 @@ export class Sfx {
   private lastPlay = new Map<string, number>();
   private strings = new Map<number, AudioBuffer>();
 
-  constructor(private kernel: HuaKernel) {}
+  constructor(private kernel: HuaKernel, private matter: MatterTable = new MatterTable()) {}
 
   init(): void {
     if (this.ctx) { void this.ctx.resume(); return; }
@@ -60,9 +60,13 @@ export class Sfx {
     const { ex } = this.kernel;
     const bytes = into.length * 4;
     const ptr = ex.hua_alloc(bytes);
-    make(ptr, into.length);
-    into.set(this.kernel.heap.f32.subarray(ptr >>> 2, (ptr >>> 2) + into.length));
-    ex.hua_free(ptr, bytes);
+    if (ptr === 0) throw new Error(`WASM audio allocation failed (${bytes} bytes)`);
+    try {
+      make(ptr, into.length);
+      into.set(this.kernel.heap.f32.subarray(ptr >>> 2, (ptr >>> 2) + into.length));
+    } finally {
+      ex.hua_free(ptr, bytes);
+    }
   }
 
   private throttle(name: string, ms: number): boolean {
@@ -130,9 +134,9 @@ export class Sfx {
   /** The notes of what was and what is, then the octave: a new inscription. */
   discovery(from: number, to: number): void {
     if (!this.ctx || this.muted || !this.throttle('discovery', 400)) return;
-    this.pluck(NOTE[MATTER[from].phase], 0.5);
-    this.pluck(NOTE[MATTER[to].phase], 0.5, 0.17);
-    this.pluck(NOTE[MATTER[to].phase] * 2, 0.45, 0.4);
+    this.pluck(NOTE[this.matter.at(from)?.phase ?? 'none'], 0.5);
+    this.pluck(NOTE[this.matter.at(to)?.phase ?? 'none'], 0.5, 0.17);
+    this.pluck(NOTE[this.matter.at(to)?.phase ?? 'none'] * 2, 0.45, 0.4);
   }
 
   breakBlock(id: number): void {
@@ -164,13 +168,13 @@ export class Sfx {
       default:
         this.noiseHit(600, 'lowpass', 0.14, 0.4);
     }
-    this.pluck(NOTE[MATTER[id]?.phase ?? 'none'] / 2, 0.22);
+    this.pluck(NOTE[this.matter.at(id)?.phase ?? 'none'] / 2, 0.22);
   }
 
   placeBlock(id: number): void {
     if (!this.ctx || this.muted || !this.throttle('place', 50)) return;
     this.noiseHit(450, 'lowpass', 0.07, 0.18);
-    this.pluck(NOTE[MATTER[id]?.phase ?? 'none'], 0.4);
+    this.pluck(NOTE[this.matter.at(id)?.phase ?? 'none'], 0.4);
   }
 
   step(id: number): void {

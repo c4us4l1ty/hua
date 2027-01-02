@@ -1,7 +1,7 @@
 // The golden scenario (ENGINE §4, DECISIONS D18): one fixed seed, one fixed
 // script of edits, a fixed number of ticks, then a hash over everything the
 // *state* path produced — every resident chunk's blocks, skylight, glow,
-// temperature and per-id data, plus the tick count.
+// temperature, per-id data and V5 soil fertility/moisture, plus the tick count.
 //
 // Both gate sides run this exact code: natively via `examples/golden.rs`,
 // in wasm via `hua_golden_hash`. The only difference between them is the
@@ -106,6 +106,8 @@ pub fn scenario_hash(seed: u64) -> u64 {
             fold(&mut h, c.latent[i].to_bits());
             fold(&mut h, c.fuel[i].to_bits());
             fold(&mut h, c.data[i] as u64);
+            fold(&mut h, c.soil_fertility[i] as u64);
+            fold(&mut h, c.soil_moisture[i] as u64);
         }
     }
     h

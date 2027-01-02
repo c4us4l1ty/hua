@@ -201,8 +201,8 @@ pub const COMBUSTION_J_PER_KG: [f64; crate::blocks::BLOCK_COUNT] = [
 /// same honesty class as the solar table. Non-fuel rows and rows without a
 /// declared enthalpy (or with an absurd density) fall back to the anchor:
 /// a declared fallback, never a silent zero and never a fake measurement.
-pub fn combustion_store_j(fuel_id: u16) -> f64 {
-    let m = crate::blocks::mat(fuel_id);
+pub fn combustion_store_j(mats: &[crate::blocks::Mat], fuel_id: u16) -> f64 {
+    let m = crate::blocks::mat(mats, fuel_id);
     let h = COMBUSTION_J_PER_KG
         .get(fuel_id as usize)
         .copied()
@@ -214,7 +214,7 @@ pub fn combustion_store_j(fuel_id: u16) -> f64 {
     if !rho.is_finite() || rho <= 0.0 {
         return FIRE_FUEL_J;
     }
-    let log_row = crate::blocks::mat(crate::blocks::LOG);
+    let log_row = crate::blocks::mat(mats, crate::blocks::LOG);
     let ref_rho = log_row.physical.density_kg_m3.value();
     let ref_h = COMBUSTION_J_PER_KG[crate::blocks::LOG as usize];
     FIRE_FUEL_J * (rho * h) / (ref_rho * ref_h)
@@ -843,18 +843,18 @@ mod tests {
     fn the_fuel_store_scales_with_density_and_enthalpy() {
         use crate::blocks::{LEAVES, LOG, PLANT1, PLANT2, PLANKS, SEED, STONE, TALLGRASS};
         let anchor = FIRE_FUEL_J;
-        assert_eq!(combustion_store_j(LOG), anchor);
-        assert_eq!(combustion_store_j(PLANKS), anchor * 550.0 / 500.0);
-        assert_eq!(combustion_store_j(LEAVES), anchor * (400.0 * 17.0) / (500.0 * 18.0));
-        assert_eq!(combustion_store_j(TALLGRASS), anchor * (400.0 * 17.0) / (500.0 * 18.0));
-        assert_eq!(combustion_store_j(SEED), anchor * (400.0 * 19.0) / (500.0 * 18.0));
-        assert_eq!(combustion_store_j(PLANT1), combustion_store_j(PLANT2));
+        assert_eq!(combustion_store_j(&crate::blocks::BUILTIN_MATS, LOG), anchor);
+        assert_eq!(combustion_store_j(&crate::blocks::BUILTIN_MATS, PLANKS), anchor * 550.0 / 500.0);
+        assert_eq!(combustion_store_j(&crate::blocks::BUILTIN_MATS, LEAVES), anchor * (400.0 * 17.0) / (500.0 * 18.0));
+        assert_eq!(combustion_store_j(&crate::blocks::BUILTIN_MATS, TALLGRASS), anchor * (400.0 * 17.0) / (500.0 * 18.0));
+        assert_eq!(combustion_store_j(&crate::blocks::BUILTIN_MATS, SEED), anchor * (400.0 * 19.0) / (500.0 * 18.0));
+        assert_eq!(combustion_store_j(&crate::blocks::BUILTIN_MATS, PLANT1), combustion_store_j(&crate::blocks::BUILTIN_MATS, PLANT2));
         // Non-fuel matter: the declared fallback to the anchor, never zero.
-        assert_eq!(combustion_store_j(STONE), anchor);
+        assert_eq!(combustion_store_j(&crate::blocks::BUILTIN_MATS, STONE), anchor);
         // The ordering the game reads: planks > log > seed > leaves.
-        assert!(combustion_store_j(PLANKS) > combustion_store_j(LOG));
-        assert!(combustion_store_j(LOG) > combustion_store_j(SEED));
-        assert!(combustion_store_j(SEED) > combustion_store_j(LEAVES));
+        assert!(combustion_store_j(&crate::blocks::BUILTIN_MATS, PLANKS) > combustion_store_j(&crate::blocks::BUILTIN_MATS, LOG));
+        assert!(combustion_store_j(&crate::blocks::BUILTIN_MATS, LOG) > combustion_store_j(&crate::blocks::BUILTIN_MATS, SEED));
+        assert!(combustion_store_j(&crate::blocks::BUILTIN_MATS, SEED) > combustion_store_j(&crate::blocks::BUILTIN_MATS, LEAVES));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 // The far field: the land past the voxels that stream in, as one coarse
 // heightfield with conifers standing on it, built once per world.
 //
-// Inside the world's 256 blocks it follows the same land and the same trees as
-// the voxels, in tiles that match chunk columns, so the client draws a tile only
-// while its column is not meshed. Beyond, where nobody can walk, the land rises
+// Inside the world's 256 blocks it follows the same land and composed worldgen
+// trees as the voxels at build time, in tiles that match chunk columns, so the
+// client draws a tile only while its column is not meshed. This snapshot does
+// not add far-tree instances for later growth; grown trees are ordinary voxel
+// state. Beyond the walkable square the independent backdrop rises
 // into forested ridges and a snow range.
 //
 // Output (all little-endian):
@@ -96,7 +98,7 @@ impl Grid {
         self.cover[(j.clamp(0, self.n - 1) * self.n + i.clamp(0, self.n - 1)) as usize]
     }
 
-    /// Set the cover inside the walkable world from where its trees stand.
+    /// Set the cover inside the walkable world from where its composed trees stand.
     fn plant(&mut self, w: &World) {
         let inside = |k: i32| (self.origin + k * self.cell).abs() < EDGE;
         for j in (0..self.n).filter(|&j| inside(j)) {

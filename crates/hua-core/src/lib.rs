@@ -34,7 +34,7 @@ mod thermo;
 mod view;
 mod world;
 
-use blocks::MATS;
+use blocks::BUILTIN_MATS;
 use particles::Particles;
 use player::Player;
 use std::alloc::{alloc, dealloc, Layout};
@@ -99,60 +99,155 @@ pub extern "C" fn hua_world_chunks_y() -> i32 {
 
 // ------------------------------------------------------------ material table
 
+fn flag_byte(m: &blocks::Mat) -> u8 {
+    let mut f = 0u8;
+    if m.solid {
+        f |= 1;
+    }
+    if m.opaque {
+        f |= 2;
+    }
+    if m.blend {
+        f |= 4;
+    }
+    if m.liquid {
+        f |= 8;
+    }
+    if m.gravity {
+        f |= 16;
+    }
+    if m.plant {
+        f |= 32;
+    }
+    f
+}
+
+fn write_flags(mats: &[blocks::Mat], out: &mut [u8]) {
+    for (i, m) in mats.iter().enumerate().take(out.len()) {
+        out[i] = flag_byte(m);
+    }
+}
+
+fn material_row(i: usize, m: &blocks::Mat) -> [i32; 24] {
+    [
+        i as i32,
+        m.solid as i32,
+        m.opaque as i32,
+        m.blend as i32,
+        m.liquid as i32,
+        m.kind as i32,
+        m.flammable as i32,
+        m.emissive as i32,
+        m.hardness as i32,
+        m.conductivity as i32,
+        m.heat_capacity as i32,
+        m.melt as i32,
+        m.melt_to as i32,
+        m.boil as i32,
+        m.boil_to as i32,
+        m.freeze as i32,
+        m.freeze_to as i32,
+        m.source_k as i32,
+        m.spawn_k as i32,
+        m.flow_period as i32,
+        m.spread as i32,
+        m.gravity as i32,
+        m.plant as i32,
+        0,
+    ]
+}
+
+fn write_material_rows(mats: &[blocks::Mat], out: &mut [i32]) {
+    for (i, m) in mats.iter().enumerate().take(out.len() / 24) {
+        out[i * 24..(i + 1) * 24].copy_from_slice(&material_row(i, m));
+    }
+}
+
+fn physics_row(physical: blocks::PhysicalMat) -> [f64; 12] {
+    let quantities = [
+        physical.density_kg_m3,
+        physical.specific_heat_j_kg_k,
+        physical.thermal_conductivity_w_m_k,
+        physical.emissivity,
+    ];
+    let mut row = [0.0; 12];
+    for (j, quantity) in quantities.iter().enumerate() {
+        let code = match quantity.prov() {
+            physics::Prov::Defined => 0.0,
+            physics::Prov::Measured { .. } => 1.0,
+            physics::Prov::Derived { .. } => 2.0,
+            physics::Prov::Assumed { .. } => 3.0,
+            physics::Prov::Unknown => 4.0,
+        };
+        row[j * 3] = quantity.value();
+        row[j * 3 + 1] = quantity.sigma();
+        row[j * 3 + 2] = code;
+    }
+    row
+}
+
+fn write_physics_rows(mats: &[blocks::Mat], out: &mut [f64]) {
+    for (i, m) in mats.iter().enumerate().take(out.len() / 12) {
+        out[i * 12..(i + 1) * 12].copy_from_slice(&physics_row(m.physical));
+    }
+}
+
+/// Number of built-in block ids. Use `hua_world_block_count` for a world's
+/// table, which also includes its declared rows.
 #[no_mangle]
 pub extern "C" fn hua_block_count() -> i32 {
     blocks::BLOCK_COUNT as i32
 }
 
-/// One flag byte per block: 1 solid, 2 opaque, 4 blend, 8 liquid, 16 gravity, 32 plant.
+/// Number of material rows in one world, including declared rows.
+#[no_mangle]
+pub extern "C" fn hua_world_block_count(w: *const World) -> i32 {
+    unsafe { w.as_ref() }.map_or(0, |w| w.mats.len() as i32)
+}
+
+/// One flag byte per built-in block: 1 solid, 2 opaque, 4 blend, 8 liquid,
+/// 16 gravity, 32 plant. The world-scoped variant below includes declarations.
 #[no_mangle]
 pub extern "C" fn hua_block_flags(ptr: *mut u8, n: i32) {
-    if ptr.is_null() {
+    if ptr.is_null() || n <= 0 {
         return;
     }
     let n = (n as usize).min(blocks::BLOCK_COUNT);
     unsafe {
-        let s = slice::from_raw_parts_mut(ptr, n);
-        for i in 0..n {
-            let m = &MATS[i];
-            let mut f = 0u8;
-            if m.solid {
-                f |= 1;
-            }
-            if m.opaque {
-                f |= 2;
-            }
-            if m.blend {
-                f |= 4;
-            }
-            if m.liquid {
-                f |= 8;
-            }
-            if m.gravity {
-                f |= 16;
-            }
-            if m.plant {
-                f |= 32;
-            }
-            s[i] = f;
-        }
+        write_flags(&BUILTIN_MATS, slice::from_raw_parts_mut(ptr, n));
     }
 }
 
-/// i32 entries per row written by `hua_material_rows`.
+/// One flag byte per row in a world's material table.
+#[no_mangle]
+pub extern "C" fn hua_world_block_flags(w: *const World, ptr: *mut u8, n: i32) {
+    let Some(w) = (unsafe { w.as_ref() }) else { return };
+    if ptr.is_null() || n <= 0 {
+        return;
+    }
+    let n = (n as usize).min(w.mats.len());
+    unsafe {
+        write_flags(&w.mats, slice::from_raw_parts_mut(ptr, n));
+    }
+}
+
+/// i32 entries per row written by `hua_material_rows` and
+/// `hua_world_material_rows`.
 #[no_mangle]
 pub extern "C" fn hua_material_stride() -> i32 {
     24
 }
 
-/// Tool-facing copy of the material table (DECISIONS D20): writes up to
-/// `cap / 24` rows of 24 i32 into `out`, in block-id order, and returns the
+/// Tool-facing copy of the built-in material table (DECISIONS D20): writes up
+/// to `cap / 24` rows of 24 i32 into `out`, in block-id order, and returns the
 /// row count written. Layout: id, solid, opaque, blend, liquid, kind,
 /// flammable, emissive, hardness, conductivity, heat_capacity, melt,
 /// melt_to, boil, boil_to, freeze, freeze_to, source_k, spawn_k,
 /// flow_period, spread, gravity, plant, reserved(0). The game never calls
-/// this (names/colours live in the client); `tools/closure-smoke.mjs` derives
-/// its expectations from it so the battery and the table cannot drift apart.
+/// this legacy built-in-only export (names/colours live in the client);
+/// `tools/closure-smoke.mjs` derives its expectations from it so the battery
+/// and the table cannot drift apart. Use `hua_world_material_rows` for a
+/// world's declared rows too.
 #[no_mangle]
 pub extern "C" fn hua_material_rows(out: *mut i32, cap: i32) -> i32 {
     if out.is_null() || cap <= 0 {
@@ -160,51 +255,39 @@ pub extern "C" fn hua_material_rows(out: *mut i32, cap: i32) -> i32 {
     }
     let n = ((cap as usize) / 24).min(blocks::BLOCK_COUNT);
     let rows = unsafe { slice::from_raw_parts_mut(out, n * 24) };
-    for i in 0..n {
-        let m = &MATS[i];
-        rows[i * 24..(i + 1) * 24].copy_from_slice(&[
-            i as i32,
-            m.solid as i32,
-            m.opaque as i32,
-            m.blend as i32,
-            m.liquid as i32,
-            m.kind as i32,
-            m.flammable as i32,
-            m.emissive as i32,
-            m.hardness as i32,
-            m.conductivity as i32,
-            m.heat_capacity as i32,
-            m.melt as i32,
-            m.melt_to as i32,
-            m.boil as i32,
-            m.boil_to as i32,
-            m.freeze as i32,
-            m.freeze_to as i32,
-            m.source_k as i32,
-            m.spawn_k as i32,
-            m.flow_period as i32,
-            m.spread as i32,
-            m.gravity as i32,
-            m.plant as i32,
-            0,
-        ]);
-    }
+    write_material_rows(&BUILTIN_MATS, rows);
     n as i32
 }
 
-/// Number of f64 values per row written by `hua_material_physics_rows`.
+/// Copy a world's complete material table, including declared rows, using the
+/// same 24-i32 layout as `hua_material_rows`.
+#[no_mangle]
+pub extern "C" fn hua_world_material_rows(w: *const World, out: *mut i32, cap: i32) -> i32 {
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    if out.is_null() || cap <= 0 {
+        return 0;
+    }
+    let n = ((cap as usize) / 24).min(w.mats.len());
+    let rows = unsafe { slice::from_raw_parts_mut(out, n * 24) };
+    write_material_rows(&w.mats, rows);
+    n as i32
+}
+
+/// Number of f64 values per row written by `hua_material_physics_rows` and
+/// `hua_world_material_physics_rows`.
 /// Each of the four SI properties has value, sigma, and provenance code.
 #[no_mangle]
 pub extern "C" fn hua_material_physics_stride() -> i32 {
     12
 }
 
-/// Tool-facing SI material readings. Row layout is four groups of
-/// `(value, sigma, provenance)` for density, specific heat, thermal
+/// Tool-facing SI material readings for the built-in table. Row layout is four
+/// groups of `(value, sigma, provenance)` for density, specific heat, thermal
 /// conductivity and emissivity. Provenance codes are 0 defined, 1 measured,
 /// 2 derived, 3 assumed, 4 unknown. Unknown values are NaN with infinite sigma.
 /// The existing 24-i32 gameplay row is unchanged. This export is read-only;
-/// the heat solver reads the same `Mat::physical` values directly.
+/// the heat solver reads the same `Mat::physical` values directly. Use the
+/// world-scoped variant for declarations.
 #[no_mangle]
 pub extern "C" fn hua_material_physics_rows(out: *mut f64, cap: i32) -> i32 {
     if out.is_null() || cap <= 0 {
@@ -212,27 +295,22 @@ pub extern "C" fn hua_material_physics_rows(out: *mut f64, cap: i32) -> i32 {
     }
     let n = ((cap as usize) / 12).min(blocks::BLOCK_COUNT);
     let rows = unsafe { slice::from_raw_parts_mut(out, n * 12) };
-    for i in 0..n {
-        let physical = MATS[i].physical;
-        let quantities = [
-            physical.density_kg_m3,
-            physical.specific_heat_j_kg_k,
-            physical.thermal_conductivity_w_m_k,
-            physical.emissivity,
-        ];
-        for (j, quantity) in quantities.iter().enumerate() {
-            let code = match quantity.prov() {
-                physics::Prov::Defined => 0.0,
-                physics::Prov::Measured { .. } => 1.0,
-                physics::Prov::Derived { .. } => 2.0,
-                physics::Prov::Assumed { .. } => 3.0,
-                physics::Prov::Unknown => 4.0,
-            };
-            rows[i * 12 + j * 3] = quantity.value();
-            rows[i * 12 + j * 3 + 1] = quantity.sigma();
-            rows[i * 12 + j * 3 + 2] = code;
-        }
+    write_physics_rows(&BUILTIN_MATS, rows);
+    n as i32
+}
+
+/// Copy a world's SI material readings, including declared rows. Declared
+/// rows therefore report `Unknown` (NaN value, infinite sigma, code 4), never
+/// an invented physical value.
+#[no_mangle]
+pub extern "C" fn hua_world_material_physics_rows(w: *const World, out: *mut f64, cap: i32) -> i32 {
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    if out.is_null() || cap <= 0 {
+        return 0;
     }
+    let n = ((cap as usize) / 12).min(w.mats.len());
+    let rows = unsafe { slice::from_raw_parts_mut(out, n * 12) };
+    write_physics_rows(&w.mats, rows);
     n as i32
 }
 
@@ -393,6 +471,71 @@ pub extern "C" fn hua_world_free(w: *mut World) {
     }
 }
 
+/// Validate and register one definition-language declaration in this world.
+/// Returns the new block id (>= the built-in count) on success. Negative
+/// values are errors: -1 null world/pointer, -2 invalid UTF-8, -3 invalid
+/// declaration, -4 duplicate name, -5 full byte-id table. No row is appended
+/// on any error. The source buffer is borrowed only for this call.
+#[no_mangle]
+pub extern "C" fn hua_declare_matter(w: *mut World, ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() {
+        return -1;
+    }
+    let w = match unsafe { w.as_mut() } {
+        Some(w) => w,
+        None => return -1,
+    };
+    let source = match std::str::from_utf8(unsafe { slice::from_raw_parts(ptr, len) }) {
+        Ok(source) => source,
+        Err(_) => return -2,
+    };
+    match w.declare_matter(source) {
+        Ok(id) => id as i32,
+        Err(declare::DeclareError::DuplicateName(_)) => -4,
+        Err(declare::DeclareError::TableFull) => -5,
+        Err(_) => -3,
+    }
+}
+
+/// Number of canonical declaration rows in this world. Declared rows occupy
+/// ids `BLOCK_COUNT..BLOCK_COUNT + count`; the built-in table is not included.
+#[no_mangle]
+pub extern "C" fn hua_world_declaration_count(w: *const World) -> i32 {
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    w.declarations.len() as i32
+}
+
+/// Copy one canonical declaration source into `ptr`, returning its UTF-8 byte
+/// length. A null/short buffer writes nothing and returns the required length;
+/// a negative return means an invalid world or declaration index. The source
+/// is the same canonical form used by HUA4 and `World::state_hash`, so a client
+/// can rebuild its display metadata without maintaining a second declaration
+/// parser or trusting author formatting.
+#[no_mangle]
+pub extern "C" fn hua_world_declaration_source(
+    w: *const World,
+    index: i32,
+    ptr: *mut u8,
+    cap: i32,
+) -> i32 {
+    let Some(w) = (unsafe { w.as_ref() }) else { return -1 };
+    if index < 0 || index as usize >= w.declarations.len() {
+        return -1;
+    }
+    let source = w.declarations[index as usize].canonical_source();
+    let len = source.len();
+    if len > i32::MAX as usize {
+        return -1;
+    }
+    if ptr.is_null() || cap <= 0 || (cap as usize) < len {
+        return len as i32;
+    }
+    unsafe {
+        slice::from_raw_parts_mut(ptr, len).copy_from_slice(source.as_bytes());
+    }
+    len as i32
+}
+
 #[no_mangle]
 pub extern "C" fn hua_world_set_player(w: *mut World, x: i32, z: i32) {
     if let Some(w) = unsafe { w.as_mut() } {
@@ -445,6 +588,32 @@ pub extern "C" fn hua_set_block(w: *mut World, x: i32, y: i32, z: i32, id: u16) 
 pub extern "C" fn hua_place_block(w: *mut World, x: i32, y: i32, z: i32, id: u16) -> u16 {
     match unsafe { w.as_mut() } {
         Some(w) => w.place_block(x, y, z, id),
+        None => 0,
+    }
+}
+
+/// Tool-facing V5 soil read: writes fertility then moisture into two bytes.
+/// Non-soil and non-resident cells read as zero, as `World::get_soil` does.
+#[no_mangle]
+pub extern "C" fn hua_get_soil(w: *mut World, x: i32, y: i32, z: i32, out: *mut u8) -> i32 {
+    let Some(w) = (unsafe { w.as_ref() }) else { return 0 };
+    if out.is_null() {
+        return 0;
+    }
+    let (fertility, moisture) = w.get_soil(x, y, z);
+    unsafe {
+        *out = fertility;
+        *out.add(1) = moisture;
+    }
+    1
+}
+
+/// Tool-facing V5 soil write. Returns 1 only for a resident DIRT/GRASS cell;
+/// it never reinterprets or writes the cell's `data` byte.
+#[no_mangle]
+pub extern "C" fn hua_set_soil(w: *mut World, x: i32, y: i32, z: i32, fertility: u8, moisture: u8) -> i32 {
+    match unsafe { w.as_mut() } {
+        Some(w) => i32::from(w.set_soil(x, y, z, fertility, moisture)),
         None => 0,
     }
 }
@@ -638,47 +807,31 @@ pub extern "C" fn hua_world_hash(w: *mut World) -> u64 {
         for i in 0..world::CHUNK_VOL {
             h ^= c.blocks[i] as u64;
             h = h.wrapping_mul(0x100000001b3);
+            h ^= c.soil_fertility[i] as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            h ^= c.soil_moisture[i] as u64;
+            h = h.wrapping_mul(0x100000001b3);
         }
     }
     h
 }
 
-/// Tool-facing full-state hash (DECISIONS D21): folds every resident chunk's
-/// blocks, skylight, glow, integer temperature, fractional heat residual,
-/// per-id data and hand-shaped bits,
-/// plus seed and tick. Resident-set dependent by design — like
-/// `hua_world_hash`, it only means something alongside the residency history
-/// that produced it, which is exactly what a transformation scroll records
-/// (stream calls per frame included). The game calls it only when exporting
-/// a scroll; `tools/replay-smoke.mjs` verifies against it.
+/// Tool-facing full-state hash (DECISIONS D21 and V3): folds every resident
+/// chunk's blocks, skylight, glow, integer temperature, fractional heat
+/// residual, per-id data, V5 soil fertility/moisture and hand-shaped bits, plus
+/// seed and tick; then folds the canonical declared material table when
+/// declarations exist. It remains
+/// resident-set dependent by design, like `hua_world_hash`, so a transformation
+/// scroll records the stream calls that produced the residency. The game calls
+/// it only when exporting a scroll; `tools/replay-smoke.mjs` verifies against
+/// it. The implementation lives on `World` so native save/load tests and this
+/// ABI export cannot drift apart.
 #[no_mangle]
 pub extern "C" fn hua_state_hash(w: *mut World) -> u64 {
-    let w = match unsafe { w.as_ref() } {
-        Some(w) => w,
-        None => return 0,
-    };
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let fold = |h: &mut u64, v: u64| {
-        *h = noise::mix64(*h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    };
-    fold(&mut h, w.seed ^ 0x5354_4154_45);
-    fold(&mut h, w.tick);
-    for c in w.chunks.iter().flatten() {
-        for i in 0..world::CHUNK_VOL {
-            fold(&mut h, c.blocks[i] as u64);
-            fold(&mut h, c.light[i] as u64);
-            fold(&mut h, c.glow[i] as u64);
-            fold(&mut h, (c.temp[i] as u16) as u64);
-            fold(&mut h, c.temp_residual[i].to_bits());
-            fold(&mut h, c.latent[i].to_bits());
-            fold(&mut h, c.fuel[i].to_bits());
-            fold(&mut h, c.data[i] as u64);
-        }
-        for word in c.shaped {
-            fold(&mut h, word);
-        }
+    match unsafe { w.as_ref() } {
+        Some(w) => w.state_hash(),
+        None => 0,
     }
-    h
 }
 
 /// The golden-scenario hash (ENGINE §4, DECISIONS D18): `seed` → hash over

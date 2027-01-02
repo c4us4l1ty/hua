@@ -89,7 +89,8 @@ fn hidx(x: i32, y: i32, z: i32) -> usize {
     (((y + 2) * HALO + (z + 2)) * HALO + (x + 2)) as usize
 }
 
-struct Halo {
+struct Halo<'a> {
+    mats: &'a [Mat],
     ids: Vec<u16>,
     /// Cells shaped by hand: matter set down, or space dug out.
     hand: Vec<bool>,
@@ -97,7 +98,7 @@ struct Halo {
     light: Vec<(u8, u8)>,
 }
 
-impl Halo {
+impl Halo<'_> {
     #[inline]
     fn id(&self, p: [i32; 3]) -> u16 {
         self.ids[hidx(p[0], p[1], p[2])]
@@ -105,7 +106,7 @@ impl Halo {
 
     #[inline]
     fn opaque(&self, p: [i32; 3]) -> bool {
-        MATS[self.id(p) as usize].opaque
+        crate::blocks::mat(self.mats, self.id(p)).opaque
     }
 }
 
@@ -120,7 +121,7 @@ struct Corner {
 
 /// Surface-net position and normal of the grid corner `p` (local coords 0..=16).
 /// Depends only on the voxels around the corner, so neighbouring chunks agree.
-fn corner(h: &Halo, p: [i32; 3]) -> Corner {
+fn corner(h: &Halo<'_>, p: [i32; 3]) -> Corner {
     let mut solid = [false; 8];
     let mut by_hand = false;
     for (n, s) in solid.iter_mut().enumerate() {
@@ -130,7 +131,7 @@ fn corner(h: &Halo, p: [i32; 3]) -> Corner {
             p[2] - 1 + ((n >> 2) & 1) as i32,
         ];
         let id = h.id(v);
-        *s = MATS[id as usize].opaque;
+        *s = crate::blocks::mat(h.mats, id).opaque;
         if *s && !is_natural(id) {
             return Corner { offset: [0.0; 3], normal: None, sun: [0; 2] };
         }
@@ -327,7 +328,7 @@ struct Sward<'a> {
     /// `layers[k]` holds the k-th tuft of each cell. They are written out in
     /// order, so drawing any leading share of them thins the grass evenly.
     layers: [Vec<u8>; TUFTS_PER_CELL],
-    halo: &'a Halo,
+    halo: &'a Halo<'a>,
     w: &'a World,
     base: [i32; 3],
 }
@@ -415,6 +416,7 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
     let base = [cx * CHUNK, cy * CHUNK, cz * CHUNK];
 
     let mut halo = Halo {
+        mats: &w.mats,
         ids: vec![AIR; (HALO * HALO * HALO) as usize],
         hand: vec![false; (HALO * HALO * HALO) as usize],
         light: vec![(0, 0); (HALO * HALO * HALO) as usize],
@@ -451,7 +453,7 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                 if id == AIR {
                     continue;
                 }
-                let m = mat(id);
+                let m = w.mat(id);
                 let (wx, wy, wz) = (base[0] + lx, base[1] + ly, base[2] + lz);
                 // Glisten, bit 3 of variant: a skin of dew on solid matter
                 // (D37). The fragment shader sheens sky-facing faces; the
@@ -604,7 +606,7 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                 let paint = if kind == HAND && id == GRASS && halo.opaque([lx, ly + 1, lz]) { DIRT } else { id };
                 for f in FACES.iter() {
                     let n = [lx + f.n[0], ly + f.n[1], lz + f.n[2]];
-                    if !draw_face(id, halo.id(n)) {
+                    if !w.draw_face(id, halo.id(n)) {
                         continue;
                     }
                     // Sod cut through by digging shows the soil under it.

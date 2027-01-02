@@ -5,7 +5,8 @@ import { Renderer, probeRendererName } from './renderer';
 import { Player, RayHit, FOOTSTEP, LANDED, SPLASH } from './player';
 import { InputManager } from './input';
 import { UI, Book, paintGlyphs } from './ui';
-import { MATTER } from './matter';
+import { Forge } from './forge';
+import { MatterTable } from './matter';
 import { Particles } from './particles';
 import { Sfx } from './audio';
 import { ScrollRecorder, encodeScroll, hashHex, OP_TOGGLE_FLY, OP_RESPAWN } from './scroll';
@@ -139,6 +140,12 @@ async function main(): Promise<void> {
     canSave = await idbPut(UNOPENED_KEY, saved).then(() => true, () => false);
   }
 
+  // Rebuild client presentation from the world that was actually restored.
+  // This happens before the renderer and Book are constructed, so a HUA4/HUA5 save
+  // brings its declared palette rows with it.
+  const matter = new MatterTable();
+  matter.sync(kernel);
+
   const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
   // The baseline chips (PERFORMANCE §0): Intel HD/UHD, Mali-G51-class, Adreno 5xx and budget 6xx, and
   // software rasterizers, recognised by renderer name. On them multisampling costs
@@ -151,18 +158,19 @@ async function main(): Promise<void> {
   const POTATO_GPU_RE = /SwiftShader|Mali|PowerVR|Adreno\s*(?:\(TM\)\s*)?(?:[1-5]\d\d|6[0-2]\d)|Intel(?:\(R\))?\s+(?:HD|UHD)/i;
   const potatoGpu = params.has('potato') || POTATO_GPU_RE.test(gpuName);
   const renderer = new Renderer(canvas, kernel, { antialias: !potatoGpu });
-  const ui = new UI();
-  const book = new Book($('book-list'), $('book-count'), $('book-asks'));
+  renderer.refreshMatter(matter.rows());
+  const ui = new UI(matter);
+  const book = new Book($('book-list'), $('book-count'), $('book-asks'), matter);
   ui.setUnlocked(book.unlockedIds());
   const particles = new Particles(kernel);
-  const sfx = new Sfx(kernel);
+  const sfx = new Sfx(kernel, matter);
   const colorOf = (id: number): [number, number, number] => {
-    const c = MATTER[id]?.color ?? [180, 180, 180];
+    const c = matter.at(id)?.color ?? [180, 180, 180];
     return [c[0] / 255, c[1] / 255, c[2] / 255];
   };
 
   const player = new Player(kernel);
-  const input = new InputManager(canvas);
+  const input = new InputManager(canvas, () => matter.palette);
   ui.onSelect = (i) => { input.currentSlot = i; };
   // `?fps` shows the numbers on devices with no keyboard to ask for them.
   if (new URLSearchParams(location.search).has('fps')) ui.toggleDebug();
@@ -266,6 +274,9 @@ async function main(): Promise<void> {
   // control op of the session, so it can be replayed headlessly to the same
   // state hash. Fed from the loop below; sealed by the Book's export.
   const scrollLog = new ScrollRecorder();
+  // A restored HUA4/HUA5 world already owns these rows. Carry their canonical sources
+  // into this visit's scroll so a later declared edit never becomes an unknown id.
+  for (const row of matter.declarations()) scrollLog.declaration(0, 0, row.id, row.source);
   // Periodic autosave (120 s, only when the world changed since the last save):
   // the hidden-tab and unload saves cover the common exits; this covers a crash.
   let dirtySinceSave = false;
@@ -273,6 +284,29 @@ async function main(): Promise<void> {
   let simBroken = false;
   let lastError = '';
   let debugAt = 0;
+
+  // The Forge is a thin client over the same validator used by the kernel ABI.
+  // Only a nonnegative id is recorded or shown; refusals leave the world and
+  // palette untouched (including duplicate/reserved names and a full table).
+  new Forge(
+    $('forge-source') as HTMLTextAreaElement,
+    $('btn-declare') as HTMLButtonElement,
+    $('forge-status'),
+    $('forge-declarations'),
+    (source) => {
+      const id = matter.declare(kernel, source);
+      if (id < 0) return id;
+      const row = matter.declarations().find((d) => d.id === id);
+      if (!row) throw new Error('kernel declaration missing from the client table');
+      scrollLog.declaration(simTicks, scrollFrame, id, row.source);
+      dirtySinceSave = true;
+      ui.refreshPalette();
+      renderer.refreshMatter(matter.rows());
+      ui.toast(`${row.name} declared as matter id ${id}`);
+      return id;
+    },
+    () => matter.declarations(),
+  );
 
   const doBreak = () => {
     const at = player.dig();
@@ -310,6 +344,8 @@ async function main(): Promise<void> {
     ui.toast(sfx.muted ? 'Sound off' : 'Sound on');
   };
   const panels = [$('book'), $('laws')];
+  // Authoring and reading declaration source are not a request to close Book.
+  $('forge').addEventListener('click', (event) => event.stopPropagation());
   const togglePanel = (panel: HTMLElement): void => {
     const open = !panel.classList.contains('show');
     for (const p of panels) p.classList.toggle('show', open && p === panel);
@@ -384,15 +420,15 @@ async function main(): Promise<void> {
       const [x, y, z, from, to, cause] = events.subarray(i, i + 6);
       const res = book.witness(from, to, cause);
       if (res.completed) {
-        ui.announce(Book.line(from, to, cause));
+        ui.announce(Book.line(from, to, cause, matter));
         sfx.discovery(from, to);
         ui.setUnlocked(book.unlockedIds());
         const unlock = res.completed.unlocks;
         ui.toast(unlock !== null
-          ? `The Book asks no more: ${res.completed.title} — ${MATTER[unlock].name} joins your hand.`
+          ? `The Book asks no more: ${res.completed.title} — ${matter.at(unlock)?.name ?? 'matter'} joins your hand.`
           : `The Book asks no more: ${res.completed.title}. The Book is satisfied — for now.`);
       } else if (res.fresh) {
-        ui.announce(Book.line(from, to, cause));
+        ui.announce(Book.line(from, to, cause, matter));
         sfx.discovery(from, to);
       }
       if (i < 36) particles.placePuff(x + 0.5, y + 0.5, z + 0.5, colorOf(to || from));

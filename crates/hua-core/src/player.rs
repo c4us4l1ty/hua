@@ -55,7 +55,7 @@ pub struct Player {
 }
 
 fn solid(w: &World, x: i32, y: i32, z: i32) -> bool {
-    MATS[w.get_block(x, y, z) as usize].solid
+    w.mat(w.get_block(x, y, z)).solid
 }
 
 fn cell(p: [f64; 3], dy: f64) -> [i32; 3] {
@@ -193,7 +193,7 @@ impl Player {
 
         // Swimming: liquid at feet or waist slows gravity, caps the sink rate,
         // and holding jump strokes upward anywhere in the water.
-        let wet = |dy: f64| MATS[block_at(w, cell(self.pos, dy)) as usize].liquid;
+        let wet = |dy: f64| w.mat(block_at(w, cell(self.pos, dy))).liquid;
         let in_water = wet(0.25) || wet(0.9);
 
         let jumping = held(JUMPING);
@@ -341,7 +341,7 @@ impl Player {
     pub fn dig(&mut self, w: &mut World) -> Option<([i32; 3], u16)> {
         let (at, _) = self.aim(w)?;
         let was = block_at(w, at);
-        if mat(was).hardness == u8::MAX {
+        if w.mat(was).hardness == u8::MAX {
             return None; // bedrock
         }
         Self::edit(w, at, AIR);
@@ -359,7 +359,7 @@ impl Player {
             && c[1] < p[1] + HEIGHT
             && c[2] + 1.0 > p[2] - HALF
             && c[2] < p[2] + HALF;
-        if overlaps || id as usize >= BLOCK_COUNT {
+        if overlaps || id as usize >= w.mats.len() || id as usize >= MAX_MATERIALS {
             return None;
         }
         Self::edit(w, at, id);
@@ -370,7 +370,7 @@ impl Player {
         // An inverter set against a face faces away from it: it reads the
         // block the hand aimed at and drives the far side, so it cannot hear
         // its own output. The level is settled by the sim on its next look.
-        if mat(id).kind == KIND_NOT && n != [0, 0, 0] {
+        if w.mat(id).kind == KIND_NOT && n != [0, 0, 0] {
             w.set_data(at[0], at[1], at[2], not_data(false, n));
             w.enqueue(at[0], at[1], at[2]);
         }

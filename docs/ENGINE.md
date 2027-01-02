@@ -40,19 +40,21 @@ models (the additional R1 guard in `ci/kernel-policy.sh`).
 - A chunk is flat arrays (no per-block objects): block id, light, integer temperature, a fractional
   heat residual, a per-id byte, and one bit per cell for matter the player shaped by hand.
 - A column is generated and lit the first time it is needed, and stays resident.
-- Block ids are `u16`; air is 0. The material table is a `static` array of `Mat` rows.
+- Block ids are `u16`; air is 0. Each world owns a `Vec<Mat>` material table, seeded from the immutable built-in rows; declared rows append to that world's copy, capped at 256 rows. Declaration names may not collide with other declarations or the reserved built-in names/palette aliases.
 
 ### 3.2 Material table
 
 One `Mat` per block id (see [`GENESIS.md`](GENESIS.md) §2 for the fields as built).
-`static MATS: [Mat; N]` in `blocks.rs`. A new block is a new row — never a new code
-path: the sim dispatches on the row's `kind`, and phase change, heat sources, spawn
-temperatures and liquid pacing/spread are all read from the row ([`DECISIONS.md`](DECISIONS.md)
-D19). Each row also has `physical`: four SI `Quantity` values with units, uncertainty and
-provenance. `hua_material_physics_rows` is a separate read-only export; the legacy 24-i32 gameplay
-row is unchanged. The heat solver uses the SI density, specific heat and conductivity for nonzero
-legacy-conductivity rows; zero-conductivity gas rows use the explicitly declared game-scale gas
-multiplier described in §7. Policy R7 fails the build if any field stops being read, so the table
+`blocks.rs` owns the immutable built-in rows; `World::mats` is the table the world actually reads.
+A new block is a new row — never a new code path: the sim dispatches on the row's `kind`, and phase
+change, heat sources, spawn temperatures and liquid pacing/spread are all read from the row
+([`DECISIONS.md`](DECISIONS.md) D19). Each row also has `physical`: SI `Quantity` values with units,
+uncertainty and provenance. `hua_material_physics_rows` is a separate read-only export for the
+built-in table; `hua_world_material_rows`, `hua_world_material_physics_rows` and
+`hua_world_block_flags` expose a world's complete table, including declarations. The legacy 24-i32
+gameplay row is unchanged. The heat solver uses the SI density, specific heat and conductivity for
+nonzero legacy-conductivity rows; zero-conductivity gas rows use the explicitly declared game-scale
+gas multiplier described in §7. Policy R7 fails the build if any field stops being read, so the table
 cannot silently rot back into decoration.
 
 ## 4. Determinism
@@ -73,7 +75,7 @@ account (D26) at `97b163fd1468c2e6`; re-bootstrapped for the valley's day/night 
 `b03fbe0812306db1` — the first law that moves the golden world by design rather than by accident:
 sun-warmed sky-facing faces changed their temperatures. |
 | Table and behaviour agree, and the sim is closed under its laws | Closure battery: `tools/closure-smoke.mjs` (`npm run check:closure`) generates spawn/phase/inert/source expectations from `hua_material_rows` and drives the real world; a seeded soak must reproduce its hash with ids, temperatures and events in bounds and no created bedrock ([`DECISIONS.md`](DECISIONS.md) D20). |
-| A played session replays to the same world | Proof-of-Transformation: `tools/replay-smoke.mjs` (`npm run check:replay`) records a scripted session through the real step/hand/stream/tick path, seals it as a HUS1 scroll (quantized steps with per-frame tick counts, tick+frame-stamped edits, per-frame stream calls+reach, fly/respawn ops) under `hua_state_hash` + `hua_player_state_hash`, and replays it headlessly in a fresh world demanding both hashes; a tampered step and a mutated kernel law must both diverge. The Book of Transformations exports the same scroll from live play ([`DECISIONS.md`](DECISIONS.md) D21). |
+| A played session replays to the same world | Proof-of-Transformation: `tools/replay-smoke.mjs` (`npm run check:replay`) records a scripted session through the real step/hand/stream/tick path, seals it as a HUS1 scroll (quantized steps with per-frame tick counts, tick+frame-stamped edits, per-frame stream calls+reach, fly/respawn ops) under `hua_state_hash` + `hua_player_state_hash`, and replays it headlessly in a fresh world demanding both hashes; a tampered step and a mutated kernel law must both diverge. The Book of Transformations exports the same scroll from live play. Built-in-only exports remain byte-compatible HUS1; declaration-bearing exports use HUS2 with canonical sources and ordered declaration/edit/op records, covered by a separate replay fixture ([`DECISIONS.md`](DECISIONS.md) D21, D58). |
 | Knowledge becomes new matter | The Book's asks: `tools/asks-smoke.mjs` (`npm run check:asks`) pins the progression rules in `web/src/asks.js` — the starter set, seven ask triples (from→to by cause) with their unlocks, once-only order-free completion, legacy-save migration by entry-proven completion, and starter ∪ unlockable = the hotbar palette exactly. The client dims locked slots; the kernel is untouched except the sand row's declared `melt 1100 → GLASS` ([`DECISIONS.md`](DECISIONS.md) D22) and the seventh ask (`it-condenses`, steam → water by cold, unlocks 汽 steam — D41). |
 | The rules above are grep-enforced | `ci/kernel-policy.sh`, rules R1–R7 (R7: no dead `Mat` field), run locally (`npm run check:policy`) and in CI ([`DECISIONS.md`](DECISIONS.md) D18, D19). |
 
@@ -112,8 +114,9 @@ As built (`world.rs`, `noise.rs`). Deterministic from the seed:
    view ([`DECISIONS.md`](DECISIONS.md) D15).
 3. **Columns:** bedrock, stone, dirt; turf, sand or gravel on top; bare rock where a drop
    exposes a face; caves kept underground; ore by depth; water to sea level 34.
-4. **Trees:** spruces on a jittered 4-block grid, thinned by moisture, broadleaf in low groves;
-   none on steep ground.
+4. **Composed arrival trees:** the seven spruces of D15 are the only adult trees stamped by
+   worldgen. Other adult wood is not generated; it must grow from a `SEED` through the simulation.
+   The far backdrop keeps its separate presentation-only forest (D14).
 
 A column is generated purely from `(seed, column)`.
 
@@ -133,9 +136,11 @@ As built; the layouts are documented at the top of `mesh.rs` (vertex 20 B, grass
   crossed planes nested inside the billboard, so it has extent from the side; turf grows tufts.
 - Solid indices list whole surfaces first, then cut-outs, so only the cut-out shader discards.
   Water, glass and vapour go in a second, blended buffer.
-- **The far field** is built once per world: a coarse heightfield with a flat tree standing for
-  each tree. Inside the walkable square it mirrors the voxels, column by column; beyond it is
-  backdrop (D14).
+- **The far field** is a build-time snapshot: a coarse heightfield with a flat tree standing for
+  each composed/worldgen tree. Inside the walkable square it mirrors those composed voxels, column
+  by column; beyond it is the independent procedural backdrop (D14). It does not synthesize new
+  far-tree instances for later growth. Grown trees are ordinary voxel state and appear in the
+  voxel mesh when their chunks stream; the distant procedural forest remains presentation-only.
 
 **Reserve lever:** greedy meshing (merge coplanar same-material faces) if per-face misses budget.
 
@@ -151,8 +156,29 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | **Heat** | `temp[]` + `temp_residual[]` | SI finite-volume face exchange using `rho*cp` heat capacity and harmonic face conductance, with a six-neighbour stability limit. Equal and opposite energy is exchanged; a fractional residual accumulates small exchanges while the public temperature remains integer kelvin. Fire and lava hold their declared source temperature. |
 | **Phase** | block id + temp | Water's vaporisation line is altitude-adjusted (DECISIONS D35): at the declared 1 400 m valley floor it is 368 K, exactly the steam condense pin — one saturation line; at sea level it remains 373 K. Ice and snow melt at 274; stone melts at 1500 and lava sets at 1150 (fusion line, pressure-independent). |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
-| **Growth** | seed/plant id + `data[]` stage | Given light + water + soil, advance a stage; at the last stage, spread a seed. |
+| **Growth** | seed/plant id + `data[]` stage; DIRT/GRASS `soil_fertility[]` + `soil_moisture[]` | Given effective light + water + fertile soil + viable temperature, advance `SEED → PLANT1 → PLANT2 → TALLGRASS`; the final gated stage grows `LOG`/`LEAVES`. Mature neighbours shade the light check; growth absorbs adjacent water or spends stored moisture; spread passes the same gate on grass. |
 | **Information** | `SIGNAL` / `GATE` / `LAMP` rows + `data[]` pulse level | A live source (fire, lava) feeds the pulse with level 15; a line thins by one cell; a gate opens where two pulses meet it; a lamp lights on one. Quiet/lit state is in `data[]`, saved and deterministic. |
+
+V5 soil values are declared game indices, not measurements: fertility is 0..255 (zero is sterile),
+and moisture is 0..255 growth-water units. DIRT and GRASS receive deterministic nonzero defaults;
+other rows have zero soil state. A growth stage needs light after a two-level shade penalty per
+adjacent mature plant (minimum effective light 8), fertility above zero, moisture or adjacent WATER,
+and a plant-cell temperature of 273..323 K. An actual stage advance removes one adjacent WATER and
+adds 16 moisture units before spending one, or spends one stored unit when no liquid neighbour exists.
+The plant's `data` byte remains only its growth counter.
+
+**V6 tree law.** Species and height are deterministic functions of the world seed and root
+coordinate; the spruce and broadleaf shape callbacks are shared with composed worldgen. After the
+same growth interval as the earlier stages, `TALLGRASS` commits a complete trunk-and-canopy plan.
+The plan is preflighted before the final water uptake: every cell must be resident, leaves fill air,
+and existing wood may be reused, but unrelated matter or another living plant is never overwritten.
+An unloaded or obstructed crown waits without spending that uptake; final-stage water removal and
+stored-moisture spend are explicitly tested. Thus a seed takes four gated
+growth intervals to become a tree, and a sterile or invalid plot never reaches the tree stage.
+Worldgen retains only D15's seven composed roots; the procedural forest beyond the walkable square
+is a drawing backdrop, not adult voxel generation. No new block id or growth-state field is needed:
+plant stage/counter and soil remain ordinary saved state, so HUA3/HUA4/HUA5 and HUS1/HUS2 decoding
+remain compatible (with the worldgen-baseline caveat recorded in D60).
 
 **Realism status — SI heat and standard-gravity movement are integrated; the first conservation
 account and the first Information primitives are wired; solar presentation remains explicitly
@@ -272,6 +298,12 @@ hua_player_step(p, w, keys, look_dx, look_dy, dt) -> *const i32  // landed, step
 hua_view_stream(v, w, x, z, reach) -> *const u32                 // next mesh to upload, or null
 hua_view_frame(v, p, width, height, tod, reach, grass, forest_permille) -> *const u32  // what to draw
 hua_tod(w) -> f64                                                  // the world's time of day — one clock
+hua_declare_matter(w, source_ptr, source_len) -> i32               // new id, or negative refusal
+hua_world_block_count(w) -> i32                                    // built-ins + this world's declarations
+hua_world_declaration_count(w) -> i32                              // declared rows only
+hua_world_declaration_source(w, index, out, cap) -> i32            // canonical UTF-8 byte length
+hua_get_soil(w, x, y, z, out) -> i32                               // fertility + moisture bytes
+hua_set_soil(w, x, y, z, fertility, moisture) -> i32               // resident DIRT/GRASS only
 ```
 
 A frame is one block of words: matrices, camera and light, then the chunks to draw, nearest first,
@@ -281,6 +313,18 @@ from wasm memory:
 ```
 gl.bufferData(gl.ARRAY_BUFFER, heap.u8, gl.STATIC_DRAW, offset, length)
 ```
+
+`hua_declare_matter` returns the new id on success; `-1` is a null world/pointer, `-2` invalid UTF-8,
+`-3` an invalid declaration, `-4` a duplicate or built-in-reserved name, and `-5` a full 256-row byte-id table. Errors are
+atomic. The legacy `hua_material_rows`/`hua_material_physics_rows` exports remain built-in-only for
+the closure and provenance tools; their `hua_world_*` counterparts include declared rows. V3 persists
+those declarations in HUA4 and includes their canonical table in `hua_state_hash` when declarations
+exist. V5 adds explicit soil arrays to the resident/golden hashes and uses HUA5 only for non-default
+soil; old HUA3/HUA4 saves remain loadable with deterministic default soil. Replay refuses an edit id
+outside the replay world's table. V4 adds the Book's Forge and HUS2 declaration carriage; HUS1 remains
+the built-in-only compatibility format. `tools/forge-smoke.mjs` runs the actual client
+`HuaKernel`/`MatterTable` modules against the real WASM validator and checks authoring, palette,
+refusal, canonical reads, placement, and HUA4/HUA5 restoration.
 
 A call that allocates may grow wasm memory and detach the old views, so a view is taken after the
 call that returns its pointer (`HuaKernel.heap` renews them).
@@ -294,7 +338,8 @@ As built; all GLSL is in `web/src/shaders.ts`.
   distance), the far field wherever no voxel column is drawn, the sky where nothing covered it,
   water/glass/vapour far to near, then particles. No screen pass.
 - **Textures:** painted at boot by `paint.rs` (ground grain, sprite sheet, cloud), mipmapped,
-  nearest-filtered up close.
+  nearest-filtered up close. Matter albedo is a separate 256×1 RGBA texture refreshed after a
+  declaration or restore, so declared material ids do not require a compile-time uniform array.
 - **Camera:** perspective; chunks and far tiles outside the frustum are skipped (`view.rs`).
 - Multisampled default framebuffer.
 
@@ -308,23 +353,41 @@ As built; all GLSL is in `web/src/shaders.ts`.
 ## 11. Persistence
 
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
-- Format `HUA3`, stored in IndexedDB (localStorage if that fails); the world is reconstructed by
-  regenerating from the seed and applying deltas, which keeps saves small and exact.
-- A modified chunk is diffed against the chunk the seed grows. A quarter or less changed: a sparse
-  record — a tag word where the coordinates would sit, the count, then `(index, cell)` pairs at
-  4 bytes each. More than that: the dense record, unchanged since HUA3, so saves written before
+- Format `HUA3` for ordinary built-in-only worlds, `HUA4` when declarations are present, and `HUA5`
+  when explicit soil state differs from deterministic generation, stored in IndexedDB (localStorage
+  if that fails). HUA4/HUA5 retain the HUA3 fields and chunk-count offset, then store a declaration
+  count, a u64 canonical declaration-section length, a u64 integrity digest, and length-delimited
+  canonical declaration source before the chunk records. HUA5 adds `SOIL_SPARSE` records containing
+  `(index, fertility, moisture)`; soil-only deltas need no cell record. Old HUA3/HUA4 saves still load;
+  loading them replaces any destination declaration table with the built-ins and regenerates default
+  soil. The world is reconstructed by regenerating from the seed and applying deltas, which keeps
+  saves small and exact. Declaration records, soil records and every cell id are validated before
+  the destination world is changed. V6 deliberately changes the pristine tree baseline: old
+  HUA3/HUA4/HUA5 readers still accept saves, but an old sparse delta is applied to the V6 baseline
+  and does not recreate procedural adults that V6 removed; dense records restore their stored cells.
+  New saves keep the existing format-selection rules—no HUA6 or HUS migration is required.
+- A modified chunk is diffed against the chunk the seed grows. A quarter or less changed (the old
+  documentation's threshold is now the implemented 1024-cell cutoff): a sparse record — a tag word
+  where the coordinates would sit, the count, then `(index, cell)` pairs at 4 bytes each. More than
+  that: the dense record, unchanged since HUA3, so saves written before
   sparse deltas load exactly as written. A chunk changed and changed back writes nothing.
 - The pristine chunk is regenerated once per modified chunk and then kept in memory (`pristine`):
   generation is seed-true, so it cannot go stale until a load reseeds the world, which clears it.
   The first save of a heavily built world pays the regeneration (190 ms at 810 chunks in a kernel
   probe); every save after diffs against memory (8 ms).
 - A cell is 16 bits: its id, its age or pressure, whether the laws were still at work on it (so
-  falling and burning resume), and whether hands shaped it.
+  falling and burning resume), and whether hands shaped it. V5 soil is **not** packed into this
+  cell: fertility and moisture have separate chunk arrays and HUA5 records, so plant growth, dew,
+  liquid pressure and information state never share a byte silently.
+- The conservation ledger is transient history, not a HUA save field. A successful load starts a
+  fresh account; a rejected load leaves the destination account untouched.
 - A save that does not read whole is refused and the world left as it was: cut short, of unknown
-  matter, or with its player or spawn outside the world. Setting matter of an unknown kind is
-  refused the same way. The page sets such a save aside before writing a new one, and says so at
-  boot when storage will not answer at all. Saves happen on demand (`E`), when the tab hides or
-  unloads, and automatically every 120 s if the world changed since the last one.
+  matter, with a bad declaration section/digest, or with its player or spawn outside the world.
+  Setting matter of an unknown kind is refused the same way. HUA4/HUA5 declaration source is canonical,
+  so formatting-only or semantic edits cannot silently change the persisted row. The page sets such
+  a save aside before writing a new one, and says so at boot when storage will not answer at all.
+  Saves happen on demand (`E`), when the tab hides or unloads, and automatically every 120 s if the
+  world changed since the last one.
 - A save is a reading of the state, not a dump of it — the same principle as odderon's kilobyte saves.
 
 ## 12. Tests (what proves the engine)

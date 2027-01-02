@@ -110,6 +110,47 @@ pub struct Event {
     pub cause: u8,
 }
 
+/// Bit-exact state of one resident cell. Floating-point fields are stored as
+/// bits so a snapshot/restore does not round, clamp, or canonicalize a NaN.
+/// Soil and shaped describe the location/provenance and are restored only by
+/// rollback; a law-driven move deliberately starts with a natural destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellState {
+    block: u16,
+    data: u8,
+    aux: u16,
+    temp: i16,
+    temp_residual: u64,
+    latent: u64,
+    fuel: u64,
+    soil_fertility: u8,
+    soil_moisture: u8,
+    shaped: bool,
+}
+
+type CellAt = (i32, i32, i32);
+
+/// The small amount of world bookkeeping touched by the two block writes in a
+/// sediment move. Cloning the complete worklist on every erosion would be
+/// needlessly expensive; set_block can only wake the written cell and its six
+/// neighbours, so those memberships are journaled instead.
+struct CellMoveRollback {
+    source_at: CellAt,
+    destination_at: CellAt,
+    source: CellState,
+    destination: CellState,
+    events_len: usize,
+    queued_touched: std::collections::BTreeSet<CellAt>,
+    queued_present: std::collections::BTreeSet<CellAt>,
+    source_hot: bool,
+    destination_hot: bool,
+    shade: Vec<u8>,
+    dirty: Vec<bool>,
+    stale: Vec<bool>,
+    relit: Vec<bool>,
+    modified: Vec<bool>,
+}
+
 /// What matter turns into when its plateau bill is paid, and why. Read
 /// entirely from the row (DECISIONS D19): `melt`/`boil` are the intake
 /// transitions, `freeze` the release one. Hysteresis lives in the rows:
@@ -251,6 +292,160 @@ impl World {
     fn resident(&self, x: i32, y: i32, z: i32) -> bool {
         use crate::world::CHUNK;
         self.chunk(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)).is_some()
+    }
+
+    /// Read every per-cell field that a whole-cell move must be able to put
+    /// back. This is deliberately a raw snapshot, not the rounded public
+    /// temperature or the save format (which intentionally omits transient
+    /// thermal state).
+    fn cell_state(&self, at: CellAt) -> Option<CellState> {
+        use crate::world::CHUNK;
+        let (x, y, z) = at;
+        let c = self.chunk(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK))?;
+        let i = crate::world::lidx(
+            x.rem_euclid(CHUNK) as usize,
+            y.rem_euclid(CHUNK) as usize,
+            z.rem_euclid(CHUNK) as usize,
+        );
+        Some(CellState {
+            block: c.blocks[i],
+            data: c.data[i],
+            aux: c.aux[i],
+            temp: c.temp[i],
+            temp_residual: c.temp_residual[i].to_bits(),
+            latent: c.latent[i].to_bits(),
+            fuel: c.fuel[i].to_bits(),
+            soil_fertility: c.soil_fertility[i],
+            soil_moisture: c.soil_moisture[i],
+            shaped: c.shaped[i / 64] >> (i % 64) & 1 == 1,
+        })
+    }
+
+    /// Keep the sparse hot index aligned with the raw integer temperature.
+    /// `set_block` resets the arrays but historically does not update this
+    /// index, so a move must do it explicitly at both endpoints.
+    fn update_cell_hot(&mut self, at: CellAt) {
+        let (x, y, z) = at;
+        let hot = (i32::from(self.get_temp(x, y, z)) - i32::from(AMBIENT_K)).abs() > HOT_BAND_K;
+        if hot {
+            self.hot.insert(at);
+        } else {
+            self.hot.remove(&at);
+        }
+    }
+
+    /// Restore a snapshot through the normal block/data/aux write paths, then
+    /// put back the raw fields those paths intentionally reset. Snapshots come
+    /// from resident cells and granular/air rows cannot have weather-only aux
+    /// restrictions, so a valid snapshot restores without changing its meaning.
+    fn restore_cell(&mut self, at: CellAt, state: CellState) -> bool {
+        use crate::world::CHUNK;
+        let (x, y, z) = at;
+        if !self.resident(x, y, z)
+            || state.block as usize >= self.mats.len()
+            || state.block as usize >= MAX_MATERIALS
+        {
+            return false;
+        }
+        let _ = self.set_block(x, y, z, state.block);
+        if self.get_block(x, y, z) != state.block {
+            return false;
+        }
+        self.set_data(x, y, z, state.data);
+        if !self.set_aux(x, y, z, state.aux) {
+            return false;
+        }
+        let Some(c) = self.chunk_mut(x.div_euclid(CHUNK), y.div_euclid(CHUNK), z.div_euclid(CHUNK)) else {
+            return false;
+        };
+        let i = crate::world::lidx(
+            x.rem_euclid(CHUNK) as usize,
+            y.rem_euclid(CHUNK) as usize,
+            z.rem_euclid(CHUNK) as usize,
+        );
+        c.temp[i] = state.temp;
+        c.temp_residual[i] = f64::from_bits(state.temp_residual);
+        c.latent[i] = f64::from_bits(state.latent);
+        c.fuel[i] = f64::from_bits(state.fuel);
+        c.soil_fertility[i] = state.soil_fertility;
+        c.soil_moisture[i] = state.soil_moisture;
+        if state.shaped {
+            c.shaped[i / 64] |= 1 << (i % 64);
+        } else {
+            c.shaped[i / 64] &= !(1 << (i % 64));
+        }
+        self.update_cell_hot(at);
+        true
+    }
+
+    /// Capture the non-cell state that the two writes in a sediment move can
+    /// touch. The full dirty vectors are small (one byte per chunk slot), while
+    /// the worklist itself can contain 200,000 entries and is journaled narrowly.
+    fn cell_move_rollback(
+        &self,
+        source_at: CellAt,
+        destination_at: CellAt,
+        source: CellState,
+        destination: CellState,
+    ) -> CellMoveRollback {
+        let mut queued_touched = std::collections::BTreeSet::new();
+        for at in [source_at, destination_at] {
+            queued_touched.insert(at);
+            queued_touched.extend(neighbors6(at.0, at.1, at.2));
+        }
+        let queued_present = queued_touched
+            .iter()
+            .copied()
+            .filter(|at| self.queued.contains(at))
+            .collect();
+        CellMoveRollback {
+            source_at,
+            destination_at,
+            source,
+            destination,
+            events_len: self.events.len(),
+            queued_touched,
+            queued_present,
+            source_hot: self.hot.contains(&source_at),
+            destination_hot: self.hot.contains(&destination_at),
+            shade: self.shade.clone(),
+            dirty: self.dirty.clone(),
+            stale: self.stale.clone(),
+            relit: self.relit.clone(),
+            modified: self.modified.clone(),
+        }
+    }
+
+    /// Undo both cell writes and every bookkeeping change made by them. The
+    /// boolean is a debug assertion for an impossible invalid-snapshot path;
+    /// the caller still returns `false` for the refused move either way.
+    fn rollback_cell_move(&mut self, rollback: CellMoveRollback) -> bool {
+        let source_restored = self.restore_cell(rollback.source_at, rollback.source);
+        let destination_restored = self.restore_cell(rollback.destination_at, rollback.destination);
+        self.events.truncate(rollback.events_len);
+        for at in &rollback.queued_touched {
+            if rollback.queued_present.contains(at) {
+                self.queued.insert(*at);
+            } else {
+                self.queued.remove(at);
+            }
+        }
+        if rollback.source_hot {
+            self.hot.insert(rollback.source_at);
+        } else {
+            self.hot.remove(&rollback.source_at);
+        }
+        if rollback.destination_hot {
+            self.hot.insert(rollback.destination_at);
+        } else {
+            self.hot.remove(&rollback.destination_at);
+        }
+        self.shade = rollback.shade;
+        self.dirty = rollback.dirty;
+        self.stale = rollback.stale;
+        self.relit = rollback.relit;
+        self.modified = rollback.modified;
+        source_restored && destination_restored
     }
 
     /// Note a cell's temperature without making it a source of heat flow.
@@ -1311,8 +1506,8 @@ impl World {
     /// Entrain one whole granular cell into the air immediately downstream of
     /// a strong water flow. The water stays in place for this step; its ordinary
     /// flow can then occupy the vacated bank on a later tick. The moved cell
-    /// keeps its data, auxiliary state and exact temperature, and ordinary
-    /// gravity deposits it when the flow no longer entrains it.
+    /// keeps its data, auxiliary state and raw thermal representation, and
+    /// ordinary gravity deposits it when the flow no longer entrains it.
     fn try_erode_sediment(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool {
         if id != WATER {
             return false;
@@ -1339,26 +1534,48 @@ impl World {
             if !self.resident(bx, y, bz) || self.get_block(bx, y, bz) != AIR {
                 continue;
             }
-            let data = self.get_data(nx, y, nz);
-            let aux = self.get_aux(nx, y, nz);
-            let exact = self.thermal((nx, y, nz)).map(|th| th.temp);
-            // Install the destination before removing the source. If an
-            // unexpected refused write occurs, restore the destination rather
-            // than leaving two owners for one granular cell.
+            let source_at = (nx, y, nz);
+            let destination_at = (bx, y, bz);
+            let Some(source_state) = self.cell_state(source_at) else {
+                continue;
+            };
+            let Some(destination_state) = self.cell_state(destination_at) else {
+                continue;
+            };
+            let rollback = self.cell_move_rollback(source_at, destination_at, source_state, destination_state);
+            // Install the destination before removing the source. Every
+            // unexpected refused write rolls back both cells, not just the
+            // destination, and emits no journal entries for the aborted move.
             let old_destination = self.transform(bx, y, bz, nid, cause::DEPOSIT);
             if old_destination != AIR || self.get_block(bx, y, bz) != nid {
+                let restored = self.rollback_cell_move(rollback);
+                debug_assert!(restored, "sediment destination rollback failed");
                 return false;
             }
             let old_source = self.transform(nx, y, nz, AIR, cause::ERODE);
             if old_source != nid || self.get_block(nx, y, nz) != AIR {
-                self.set_block(bx, y, bz, AIR);
+                let restored = self.rollback_cell_move(rollback);
+                debug_assert!(restored, "sediment source rollback failed");
                 return false;
             }
-            self.set_data(bx, y, bz, data);
-            self.set_aux(bx, y, bz, aux);
-            if let Some(exact) = exact {
-                self.store_heat((bx, y, bz), exact);
+            // A moving grain carries its raw payload, but not the hand-shaped
+            // provenance or soil index of its old location. In particular,
+            // copying temp + residual through store_heat would change a valid
+            // non-canonical (integer, residual) pair; restore the bits instead.
+            let (soil_fertility, soil_moisture) =
+                crate::world::default_soil(self.seed, bx, y, bz, nid);
+            let delivered = CellState {
+                shaped: false,
+                soil_fertility,
+                soil_moisture,
+                ..source_state
+            };
+            if !self.restore_cell(destination_at, delivered) {
+                let restored = self.rollback_cell_move(rollback);
+                debug_assert!(restored, "sediment delivery rollback failed");
+                return false;
             }
+            self.update_cell_hot(source_at);
             self.enqueue(x, y, z);
             self.enqueue(nx, y, nz);
             self.enqueue(bx, y, bz);
@@ -4581,6 +4798,141 @@ mod tests {
             .flatten()
             .map(|c| c.blocks.iter().filter(|&&block| block == id).count())
             .sum()
+    }
+
+    fn raw_cell_thermal(w: &World, x: i32, y: i32, z: i32) -> (i16, u64, u64, u64) {
+        let c = w
+            .chunk(
+                x.div_euclid(crate::world::CHUNK),
+                y.div_euclid(crate::world::CHUNK),
+                z.div_euclid(crate::world::CHUNK),
+            )
+            .expect("resident test cell");
+        let i = crate::world::lidx(
+            x.rem_euclid(crate::world::CHUNK) as usize,
+            y.rem_euclid(crate::world::CHUNK) as usize,
+            z.rem_euclid(crate::world::CHUNK) as usize,
+        );
+        (c.temp[i], c.temp_residual[i].to_bits(), c.latent[i].to_bits(), c.fuel[i].to_bits())
+    }
+
+    #[test]
+    fn v13_erosion_preserves_the_complete_raw_cell_payload() {
+        const Y: i32 = 80;
+        let mut w = sediment_fixture(13001);
+        {
+            let c = w.chunk_mut(0, Y / crate::world::CHUNK, 0).unwrap();
+            let i = crate::world::lidx(1, Y as usize % crate::world::CHUNK as usize, 0);
+            c.data[i] = 7;
+            c.aux[i] = 0x1234;
+            c.temp[i] = 333;
+            // This is a valid store_heat representation: the public integer
+            // stayed at 333 while the exact temperature accumulated to 333.6.
+            c.temp_residual[i] = 0.6;
+            c.latent[i] = 123.5;
+            c.fuel[i] = 456.25;
+            c.soil_fertility[i] = 91;
+            c.soil_moisture[i] = 17;
+            c.shaped[i / 64] |= 1 << (i % 64);
+        }
+        w.hot.insert((1, Y, 0));
+        let source_raw = raw_cell_thermal(&w, 1, Y, 0);
+        w.tick = 1;
+        w.process_liquid(0, Y, 0, WATER);
+        assert_eq!(w.get_block(1, Y, 0), AIR);
+        assert_eq!(w.get_block(2, Y, 0), SAND);
+        assert_eq!(w.get_data(2, Y, 0), 7);
+        assert_eq!(w.get_aux(2, Y, 0), 0x1234);
+        assert!(!w.shaped(1, Y, 0) && !w.shaped(2, Y, 0),
+            "law-driven movement does not carry hand-shaped provenance");
+        assert_eq!(w.get_soil(1, Y, 0), (0, 0));
+        assert_eq!(w.get_soil(2, Y, 0), (0, 0), "soil remains a location property");
+        assert_eq!(raw_cell_thermal(&w, 2, Y, 0), source_raw,
+            "the raw temperature/residual pair and transient enthalpy must move together");
+        assert!(!w.hot.contains(&(1, Y, 0)), "the eroded source is no longer hot");
+        assert!(w.hot.contains(&(2, Y, 0)), "the deposited cell retains its heat index");
+    }
+
+    #[test]
+    fn v13_move_rollback_restores_cells_events_and_wake_bookkeeping() {
+        const Y: i32 = 80;
+        let mut w = sediment_fixture(13005);
+        let source_at = (1, Y, 0);
+        let destination_at = (2, Y, 0);
+        {
+            let c = w.chunk_mut(0, Y / crate::world::CHUNK, 0).unwrap();
+            let source = crate::world::lidx(1, Y as usize % crate::world::CHUNK as usize, 0);
+            let destination = crate::world::lidx(2, Y as usize % crate::world::CHUNK as usize, 0);
+            c.data[source] = 7;
+            c.aux[source] = 0x1234;
+            c.temp[source] = 333;
+            c.temp_residual[source] = 0.6;
+            c.latent[source] = 123.5;
+            c.fuel[source] = 456.25;
+            c.soil_fertility[source] = 91;
+            c.soil_moisture[source] = 17;
+            c.shaped[source / 64] |= 1 << (source % 64);
+            c.data[destination] = 9;
+            c.aux[destination] = 0x4321;
+            c.temp[destination] = 301;
+            c.temp_residual[destination] = -0.25;
+            c.latent[destination] = 88.5;
+            c.fuel[destination] = 99.75;
+            c.shaped[destination / 64] |= 1 << (destination % 64);
+        }
+        w.hot.insert(source_at);
+        w.hot.insert(destination_at);
+        let source = w.cell_state(source_at).unwrap();
+        let destination = w.cell_state(destination_at).unwrap();
+        let state_before = w.state_hash();
+        let rollback = w.cell_move_rollback(source_at, destination_at, source, destination);
+        let queued_before = w.queued.clone();
+        let hot_before = w.hot.clone();
+        let events_before = w.events.len();
+        let shade_before = w.shade.clone();
+        let dirty_before = w.dirty.clone();
+        let stale_before = w.stale.clone();
+        let relit_before = w.relit.clone();
+        let modified_before = w.modified.clone();
+
+        // Simulate the two writes and their derived side effects. The rollback
+        // helper is tested directly because validated resident writes cannot
+        // be forced to fail without a production-only fault-injection hook.
+        w.transform(destination_at.0, destination_at.1, destination_at.2, SAND, cause::DEPOSIT);
+        w.transform(source_at.0, source_at.1, source_at.2, AIR, cause::ERODE);
+        w.set_data(destination_at.0, destination_at.1, destination_at.2, 99);
+        w.hot.remove(&source_at);
+        w.hot.remove(&destination_at);
+        assert!(w.rollback_cell_move(rollback));
+        assert_eq!(w.cell_state(source_at), Some(source));
+        assert_eq!(w.cell_state(destination_at), Some(destination));
+        assert_eq!(w.state_hash(), state_before);
+        assert_eq!(w.queued, queued_before);
+        assert_eq!(w.hot, hot_before);
+        assert_eq!(w.events.len(), events_before);
+        assert_eq!(w.shade, shade_before);
+        assert_eq!(w.dirty, dirty_before);
+        assert_eq!(w.stale, stale_before);
+        assert_eq!(w.relit, relit_before);
+        assert_eq!(w.modified, modified_before);
+    }
+
+    #[test]
+    fn declared_solids_keep_zero_gravity_and_sediment_defaults() {
+        const Y: i32 = 80;
+        let mut w = sediment_fixture(13004);
+        let id = w.declare_matter("name = declared-slab\nkind = solid\n").unwrap();
+        assert!(!w.mat(id).gravity);
+        assert!(!w.granular_row(id));
+        w.set_block(1, Y, 0, id);
+        w.set_block(1, Y - 1, 0, AIR);
+        w.set_block(2, Y, 0, AIR);
+        w.set_data(0, Y, 0, 0);
+        w.tick = 1;
+        assert!(!w.try_erode_sediment(0, Y, 0, WATER));
+        w.process_cell(1, Y, 0);
+        assert_eq!(w.get_block(1, Y, 0), id, "a declared solid must not inherit gravity");
+        assert_eq!(w.get_block(1, Y - 1, 0), AIR);
     }
 
     #[test]

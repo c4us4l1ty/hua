@@ -1120,3 +1120,83 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
   thermodynamic cycle. The weather representation was not separately user-approved. No real-browser,
   device, or real legacy-file audit is claimed; native and real-WASM smoke tests cover the law, ABI
   and persistence paths.
+
+### 2027-01-02 (V13 — erosion and deposition, increment 28)
+- **The increment:** strong flowing water entrains one whole sand, gravel or ash cell into a resident
+  downstream air cell. The law uses the existing solid/gravity/non-plant row properties, excludes
+  bedrock and unbreakable rows, and applies an Assumed shear threshold of 3. Destination-first writes
+  and rollback prevent duplicate ownership; data, auxiliary state and exact temperature travel with
+  the cell. Weak flow or no downstream air stops transport, with ordinary gravity providing settling.
+- **Persistence, ABI and client:** no new sediment field or save header is needed; transported cells
+  use ordinary persistent block records. ERODE=15 and DEPOSIT=16 are disclosed in the Book, asks
+  cause documentation and laws panel. The transport is a declared whole-cell approximation, not a
+  continuum sediment solver.
+- **Gate:** `npm run gate`, `npm run typecheck` and `npm run build` all EXIT 0. Native **149/149**,
+  policy R1–R7, closure **99**, real-WASM vapour smoke **46 checks**, SELECT/PROGRAM, replay including
+  legacy seals, Forge, asks, ledger, performance and native==WASM golden all pass. Tests cover
+  conservation, shear cutoff, bedrock exclusion, repeated bounded transport, gravity settling/deposition,
+  state preservation and save/load.
+- **Hashes and measurements:** golden **`b7d24f8315b18f3b`**, ledger **`df893d89527a6fb8`**, and
+  replay state/player **`10f8592a7d856875`/`f63ccaaf8260ac6f`** are unchanged. Seeded soak
+  **`b73fd23354932397` → `4657b4983eeb7a97`** with **762** witnessed transformations because V13 is
+  live in that fixture. Final tick ×600 measured **110.8 ms**. Rebuilt ignored WASM artifact:
+  **486,324 bytes**, SHA-256 **`224f1903bf48692de2aa711f1ddf974d86b6d9373f6a1ae2ba77021b071729fb`**;
+  `dist/hua_core.wasm` matches.
+- **Honest meter:** no real-browser visual, device, or real-legacy-file audit is claimed. The law is
+  deterministic and tested in native and real WASM, but remains a coarse whole-cell approximation.
+
+### 2027-01-02 (V14 — sourced rocks & earth audit, increment 29)
+- **The increment:** the provenance audit finished with quantity-level decisions rather than a blanket
+  relabelling. STONE keeps its pinned granite readings; DIRT conductivity is measured from the CGJ
+  dry-soil range in section 2.3.1. SAND's three values are derived across-type summaries of the 43
+  dry samples in Campanale et al. Table 1: density 1468 ± 175 kg m^-3, cp 796 ± 65 J kg^-1 K^-1,
+  and conductivity 0.245 ± 0.043 W m^-1 K^-1. The source rows are archived in `tools/sand-source.csv`
+  and recomputed by `node tools/sand-summary.mjs`; cp is `(rho*c)/rho` per sample before the summary.
+- **Demotions and compatibility:** DIRT density/cp and all GRAVEL bulk values return to their original
+  `Assumed` calibrations. The Procedia crushed-aggregate tables are not loose gravel, the E3S candidate
+  is consolidated rock, and the Sensors table's rendered columns are incomplete. COBBLE and GLASS stay
+  `Assumed`; obsidian remains absent. The read-only source ABI adds 384-byte slots with 192-byte
+  dataset/revision fields, while the numeric 12-f64 material ABI, block ids, saves, HUS and gameplay
+  transitions remain unchanged.
+- **Gate:** `npm run gate`, `npm run typecheck` and `npm run build` all EXIT 0. Native **150/150**,
+  policy R1–R7, closure **99**, real-WASM physics/source ABI, kernel/tree/SELECT/PROGRAM/vapour,
+  replay including legacy seals, Forge, asks, ledger, performance and native==WASM golden all pass.
+- **Hashes and measurements:** golden moves intentionally from the V13 committed **`b7d24f8315b18f3b`**
+  to **`f510bc3406deb5b4`** because the material heat capacities/conductivity changed; native and WASM
+  agree. Ledger digest **`ab7ffa9fda6065b6`** covers **1,013,584** faces, **2,050** OPEN terms and **0**
+  refusals. Seeded soak remains **`4657b4983eeb7a97`** with **762** witnessed transformations; replay
+  state/player remain **`10f8592a7d856875`/`f63ccaaf8260ac6f`**. Final tick ×600 measured **144.0 ms**.
+  Rebuilt ignored WASM artifact: **488,325 bytes**, SHA-256
+  **`793da2b214f22f9e79a555bf0108faf90dd906fb8dd86c6da61c625dbd7df52a`**; `dist/hua_core.wasm` matches.
+- **Honest meter:** the sand SDs are across-type variability, not instrument uncertainty; all rows are
+  dry material-class approximations. No real-browser, device or real-legacy-file audit is claimed. The
+  V13 slope-carving/delta-deposition scenario remains unproven, and obsidian still needs a separate
+  block-id/save/UI/gameplay decision.
+
+### 2027-01-02 (V15 — sourced ice & atmosphere audit, increment 30)
+- **The increment:** AIR keeps the ISA-1976 density convention and its declared cp/conductivity
+  assumptions; CoolProp dry-Air readings are recorded as candidates, not mixed into the ISA ABI.
+  ICE-Ih density and cp are derived from IAPWS R10-06(2009) at 273.15 K / 0.101325 MPa, with
+  explicit conservative model-uncertainty bands. ICE conductivity is the NIST/Harvey 2.16 ± 0.108
+  W m^-1 K^-1 reading, using Wood 2016's cited 5% accuracy estimate. The native and real-WASM ABI
+  checks assert those values, provenance codes and pinned source fields.
+- **Deliberate non-promotions:** LOG, PLANKS, LEAVES and SNOW retain their numeric Assumed
+  calibrations because the candidate sources do not pin a unique species, moisture, fibre direction,
+  generic leaf state, or snow density/texture. The combustion table remains Assumed-class with its
+  declared σ20% convention. ICE/SNOW emissivity and the shared water/ice fusion value remain
+  Assumed; vaporisation remains Unknown. The phase thresholds and shared fusion value are unchanged.
+- **Gate:** `npm run gate`, `npm run typecheck` and `npm run build` all EXIT 0. Native **158/158**,
+  policy R1–R7, closure **99**, real-WASM physics/source ABI, kernel/tree/SELECT/PROGRAM/vapour,
+  replay including legacy seals, Forge, asks, ledger, performance and native==WASM golden all pass.
+- **Hashes and measurements:** golden moves intentionally from **`f510bc3406deb5b4`** to
+  **`9ca985d7d7b1b840`** because the sourced ICE density/cp/conductivity change the heat scenario;
+  native and WASM agree. Ledger digest moves from **`ab7ffa9fda6065b6`** to
+  **`ae120dc275d205d6`**, covering **1,013,584** faces, **2,050** OPEN terms and **0** refusals.
+  Seeded soak remains **`4657b4983eeb7a97`** with **762** witnessed transformations; replay state/player
+  remain **`10f8592a7d856875`/`f63ccaaf8260ac6f`**. Final tick ×600 measured **132.7 ms**. Rebuilt
+  ignored WASM artifact: **502,642 bytes**, SHA-256
+  **`2cf08c84478a925f33fb45ca70a485a4385b805d211414a0eb89dc3cd2a2bdca`**; `dist/hua_core.wasm` matches.
+- **Honest meter:** ICE is a scalar near-freezing Ih reference, not a temperature-dependent voxel
+  model; its density/cp sigmas are declared model bands, not instrument measurements. No real-browser,
+  device or real-legacy-file audit is claimed. The V13 slope-carving/delta-deposition scenario remains
+  unproven, and obsidian still needs a separate block-id/save/UI/gameplay decision.

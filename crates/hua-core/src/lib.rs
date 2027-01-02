@@ -163,13 +163,17 @@ fn write_material_rows(mats: &[blocks::Mat], out: &mut [i32]) {
     }
 }
 
-fn physics_row(physical: blocks::PhysicalMat) -> [f64; 12] {
-    let quantities = [
+fn physics_quantities(physical: &blocks::PhysicalMat) -> [physics::Quantity; 4] {
+    [
         physical.density_kg_m3,
         physical.specific_heat_j_kg_k,
         physical.thermal_conductivity_w_m_k,
         physical.emissivity,
-    ];
+    ]
+}
+
+fn physics_row(physical: blocks::PhysicalMat) -> [f64; 12] {
+    let quantities = physics_quantities(&physical);
     let mut row = [0.0; 12];
     for (j, quantity) in quantities.iter().enumerate() {
         let code = match quantity.prov() {
@@ -189,6 +193,141 @@ fn physics_row(physical: blocks::PhysicalMat) -> [f64; 12] {
 fn write_physics_rows(mats: &[blocks::Mat], out: &mut [f64]) {
     for (i, m) in mats.iter().enumerate().take(out.len() / 12) {
         out[i * 12..(i + 1) * 12].copy_from_slice(&physics_row(m.physical));
+    }
+}
+
+const PHYSICS_SOURCE_FIELD_BYTES: usize = 192;
+const PHYSICS_SOURCE_SLOT_BYTES: usize = PHYSICS_SOURCE_FIELD_BYTES * 2;
+
+/// Number of bytes in one built-in material/quantity source slot. Each slot is
+/// a zero-padded dataset field followed by a zero-padded revision field. Slots
+/// are ordered by material id, then density/cp/conductivity/emissivity.
+#[no_mangle]
+pub extern "C" fn hua_material_physics_source_stride() -> i32 {
+    PHYSICS_SOURCE_SLOT_BYTES as i32
+}
+
+/// Write source slots for any material slice. The buffer length, rather than
+/// an ABI-specific row count, determines how many complete slots are available.
+/// Existing partial-write behavior is intentional: slots before an oversize
+/// source remain written, the offending slot is zeroed, and later slots are
+/// untouched.
+fn write_physics_sources(mats: &[blocks::Mat], bytes: &mut [u8]) -> i32 {
+    let n = (bytes.len() / PHYSICS_SOURCE_SLOT_BYTES).min(mats.len() * 4);
+    let bytes = &mut bytes[..n * PHYSICS_SOURCE_SLOT_BYTES];
+    for slot in 0..n {
+        let row = slot / 4;
+        let quantities = physics_quantities(&mats[row].physical);
+        let quantity = quantities[slot % 4];
+        // Provenance describes the claim; source metadata is orthogonal. In
+        // particular, a sourced Defined quantity must not be dropped merely
+        // because it is not a measurement or a derived value.
+        let source = quantity.source();
+        let dst = &mut bytes[slot * PHYSICS_SOURCE_SLOT_BYTES..(slot + 1) * PHYSICS_SOURCE_SLOT_BYTES];
+        dst.fill(0);
+        if let Some(source) = source {
+            if source.dataset.len() > PHYSICS_SOURCE_FIELD_BYTES
+                || source.revision.len() > PHYSICS_SOURCE_FIELD_BYTES
+            {
+                return -1;
+            }
+            dst[..source.dataset.len()].copy_from_slice(source.dataset.as_bytes());
+            let revision = PHYSICS_SOURCE_FIELD_BYTES;
+            dst[revision..revision + source.revision.len()].copy_from_slice(source.revision.as_bytes());
+        }
+    }
+    n as i32
+}
+
+/// Read-only pinned source metadata for the built-in material table. Returns
+/// the number of quantity slots written, zero for an invalid buffer, or -1 if
+/// a source does not fit the fixed-width fields. Assumed, Unknown and Defined
+/// quantities have empty slots unless they explicitly carry a Source.
+#[no_mangle]
+pub extern "C" fn hua_material_physics_sources(out: *mut u8, cap: i32) -> i32 {
+    if out.is_null() || cap <= 0 {
+        return 0;
+    }
+    let n = ((cap as usize) / PHYSICS_SOURCE_SLOT_BYTES).min(blocks::BLOCK_COUNT * 4);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out, n * PHYSICS_SOURCE_SLOT_BYTES) };
+    write_physics_sources(&BUILTIN_MATS, bytes)
+}
+
+#[cfg(test)]
+mod physics_source_tests {
+    use super::*;
+
+    fn row_with_density(dataset: &'static str, revision: &'static str) -> blocks::Mat {
+        let mut row = blocks::BUILTIN_MATS[0];
+        row.physical = blocks::PhysicalMat::unknown();
+        row.physical.density_kg_m3 = physics::Quantity::defined_with_source(
+            1.0,
+            "kg m^-3",
+            Some(physics::Source { dataset, revision }),
+        )
+        .unwrap();
+        row
+    }
+
+    #[test]
+    fn source_writer_honours_defined_sources_and_exact_width() {
+        let row = row_with_density("defined-dataset", "rev-1");
+        let mats = [row];
+        let mut short = vec![0xaa; PHYSICS_SOURCE_SLOT_BYTES - 1];
+        assert_eq!(write_physics_sources(&mats, &mut short), 0);
+        assert!(short.iter().all(|&byte| byte == 0xaa));
+
+        let mut exact = vec![0xaa; PHYSICS_SOURCE_SLOT_BYTES];
+        assert_eq!(write_physics_sources(&mats, &mut exact), 1);
+        let dataset = b"defined-dataset";
+        assert_eq!(&exact[..dataset.len()], dataset);
+        assert!(exact[dataset.len()..PHYSICS_SOURCE_FIELD_BYTES].iter().all(|&byte| byte == 0));
+        assert_eq!(&exact[PHYSICS_SOURCE_FIELD_BYTES..PHYSICS_SOURCE_FIELD_BYTES + 5], b"rev-1");
+        assert!(exact[PHYSICS_SOURCE_FIELD_BYTES + 5..].iter().all(|&byte| byte == 0));
+
+        let mut unsourced = row;
+        unsourced.physical.density_kg_m3 = physics::Quantity::defined(2.0, "kg m^-3").unwrap();
+        let mut empty = vec![0xaa; PHYSICS_SOURCE_SLOT_BYTES];
+        assert_eq!(write_physics_sources(&[unsourced], &mut empty), 1);
+        assert!(empty.iter().all(|&byte| byte == 0));
+
+        let dataset: &'static str = Box::leak("d".repeat(PHYSICS_SOURCE_FIELD_BYTES).into_boxed_str());
+        let revision: &'static str = Box::leak("r".repeat(PHYSICS_SOURCE_FIELD_BYTES).into_boxed_str());
+        let full_row = row_with_density(dataset, revision);
+        let mut full_fields = vec![0xaa; PHYSICS_SOURCE_SLOT_BYTES];
+        assert_eq!(write_physics_sources(&[full_row], &mut full_fields), 1);
+        assert_eq!(&full_fields[..PHYSICS_SOURCE_FIELD_BYTES], dataset.as_bytes());
+        assert_eq!(&full_fields[PHYSICS_SOURCE_FIELD_BYTES..], revision.as_bytes());
+    }
+
+    #[test]
+    fn source_writer_preserves_partial_write_contract_on_oversize_source() {
+        let oversized: &'static str =
+            Box::leak("x".repeat(PHYSICS_SOURCE_FIELD_BYTES + 1).into_boxed_str());
+        let good = row_with_density("good", "r1");
+        let bad = row_with_density(oversized, "r2");
+        let mats = [good, bad];
+        let mut bytes = vec![0xaa; PHYSICS_SOURCE_SLOT_BYTES * 8];
+        assert_eq!(write_physics_sources(&mats, &mut bytes), -1);
+        assert_eq!(&bytes[..4], b"good");
+        assert!(bytes[PHYSICS_SOURCE_SLOT_BYTES * 4..PHYSICS_SOURCE_SLOT_BYTES * 5]
+            .iter()
+            .all(|&byte| byte == 0));
+        assert!(bytes[PHYSICS_SOURCE_SLOT_BYTES * 5..]
+            .iter()
+            .all(|&byte| byte == 0xaa));
+    }
+
+    #[test]
+    fn source_abi_refuses_invalid_or_short_buffers_without_writing() {
+        assert_eq!(hua_material_physics_sources(std::ptr::null_mut(), PHYSICS_SOURCE_SLOT_BYTES as i32), 0);
+        let mut byte = 0xaa;
+        assert_eq!(hua_material_physics_sources(&mut byte, 0), 0);
+        assert_eq!(hua_material_physics_sources(&mut byte, -1), 0);
+        assert_eq!(byte, 0xaa);
+        let mut short = [0xaa; PHYSICS_SOURCE_SLOT_BYTES - 1];
+        assert_eq!(hua_material_physics_sources(short.as_mut_ptr(), short.len() as i32), 0);
+        assert!(short.iter().all(|&byte| byte == 0xaa));
     }
 }
 

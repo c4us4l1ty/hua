@@ -1,0 +1,44 @@
+sample,location,density_kg_m3,thermal_conductivity_w_m_k,volumetric_heat_capacity_mj_m3_k
+1,Sottomarina (Italy),1413.4,0.242,1.11
+2,Dubai desert (UAE),1604.5,0.267,1.22
+3,La Digue (Seychelles),1585.2,0.267,1.28
+4,Tahaa (French Polynesia),1213.4,0.192,0.95
+5,Moorea (French Polynesia),1412.8,0.218,1.26
+6,Raivavae (French Polynesia),1049.9,0.172,0.88
+7,Cayo Levisa (Cuba),1358.0,0.200,1.09
+8,Maupiti (French Polynesia),1435.0,0.211,1.19
+9,Lifou (New Caledonia),1440.4,0.224,1.17
+10,Rangiroa (French Polynesia),1087.1,0.196,0.99
+11,Perenthian Island (Malaysia),1401.4,0.225,1.15
+12,Big island green beach (Hawaii),1945.7,0.320,1.40
+13,Big Island (Hawaii),1377.7,0.208,1.20
+14,Maui (Hawaii),1603.5,0.269,1.32
+15,Kauai (Hawaii),1532.6,0.243,1.30
+16,Big Island (Hawaii),1442.2,0.236,1.09
+17,Oahu (Hawaii),1220.3,0.201,1.11
+18,Maui (Hawaii),1548.1,0.255,1.29
+19,Kauai (Hawaii),1512.5,0.236,1.23
+20,Long Island (Bahamas),1212.0,0.184,1.09
+21,Mauritius,1693.8,0.265,1.37
+22,Praslin (Seychelles),1528.8,0.251,1.17
+23,Ischia (Italia),1577.6,0.264,1.02
+24,Desert (China),1652.3,0.290,1.11
+25,Medjumbe island (Mozambique),1058.5,0.172,0.86
+26,Samoa,1520.4,0.237,1.28
+27,Black beach (Samoa),1400.7,0.205,0.87
+28,Palau,1424.3,0.218,1.19
+29,Zanzibar (Tanzania),1568.7,0.276,1.15
+30,Tonga,1384.2,0.207,1.18
+31,Bolivia,1445.2,0.233,1.15
+32,Bahamas,1655.3,0.275,1.41
+33,Nosy Iranja (Madagascar),1400.3,0.224,1.12
+34,Zanzibar (Tanzania),1598.3,0.282,1.25
+35,New Zealand,1506.7,0.253,1.17
+36,Nosy Be (Madagascar),1448.7,0.225,1.19
+37,Bolivia,1417.4,0.256,1.09
+38,Tonga,1473.4,0.222,1.23
+39,Pinnacle desert (Australia),1529.6,0.316,1.12
+40,Desert (Australia),1630.3,0.322,1.19
+41,Desert (Australia),1583.2,0.335,1.21
+42,Beach (Australia),1653.7,0.337,1.16
+43,Australia,1592.4,0.310,1.23

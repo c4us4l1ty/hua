@@ -841,6 +841,24 @@ mod tests {
     }
 
     #[test]
+    fn v15_fuel_enthalpies_remain_declared_assumptions() {
+        // These are the existing σ20% game calibrations, not a silent
+        // relabelling of the species-specific leaf or wood literature values.
+        assert_eq!(FIRE_FUEL_J, 6.0e5);
+        assert_eq!(COMBUSTION_J_PER_KG[crate::blocks::LOG as usize], 1.8e7);
+        assert_eq!(COMBUSTION_J_PER_KG[crate::blocks::PLANKS as usize], 1.8e7);
+        for id in [
+            crate::blocks::LEAVES,
+            crate::blocks::TALLGRASS,
+            crate::blocks::PLANT1,
+            crate::blocks::PLANT2,
+        ] {
+            assert_eq!(COMBUSTION_J_PER_KG[id as usize], 1.7e7, "fuel row {id}");
+        }
+        assert_eq!(COMBUSTION_J_PER_KG[crate::blocks::SEED as usize], 1.9e7);
+    }
+
+    #[test]
     fn the_fuel_store_scales_with_density_and_enthalpy() {
         use crate::blocks::{LEAVES, LOG, PLANT1, PLANT2, PLANKS, SEED, STONE, TALLGRASS};
         let anchor = FIRE_FUEL_J;

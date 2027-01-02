@@ -32,7 +32,10 @@ impl Source {
 pub enum Prov {
     /// An exact SI definition or an explicitly declared convention.
     Defined,
-    /// A published measurement with one-sigma uncertainty.
+    /// A published measurement with a declared uncertainty. D54 uses half a
+    /// published range when no replicate SD is available; a reported or
+    /// computed sample SD is used for replicate or across-type summaries. The
+    /// register distinguishes that variability from instrument uncertainty.
     Measured { sigma: f64 },
     /// A value computed by a named law or model.
     Derived { method: &'static str },
@@ -72,8 +75,11 @@ impl Prov {
 ///
 /// `sigma` is in the same unit as `value`. Defined and exactly derived model
 /// values use zero; measured and assumed values must have a positive sigma;
-/// unknown values use NaN and infinite sigma. Fields are private so constructors
-/// enforce those rules.
+/// unknown values use NaN and infinite sigma. For D54 range-based claims the
+/// declared sigma is half the published range, not a fitted one-sigma estimate;
+/// replicate or across-type summaries instead use a reported or computed sample
+/// SD, explicitly labelled as variability rather than instrument uncertainty.
+/// Fields are private so constructors enforce those rules.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quantity {
     value: f64,
@@ -236,6 +242,29 @@ impl Quantity {
             prov: Prov::Derived { method },
             sigma,
             source: None,
+        }
+    }
+
+    /// Const constructor for a derived static value with an explicit pinned
+    /// input dataset and revision. The method remains available for the exact
+    /// computation and state point; the source makes the input auditable.
+    pub const fn derived_sourced_static(
+        value: f64,
+        unit: &'static str,
+        sigma: f64,
+        method: &'static str,
+        source: Source,
+    ) -> Quantity {
+        assert!(value > f64::NEG_INFINITY && value < f64::INFINITY);
+        assert!(unit.len() > 0 && method.len() > 0);
+        assert!(source.dataset.len() > 0 && source.revision.len() > 0);
+        assert!(sigma >= 0.0 && sigma < f64::INFINITY);
+        Quantity {
+            value,
+            unit,
+            prov: Prov::Derived { method },
+            sigma,
+            source: Some(source),
         }
     }
 

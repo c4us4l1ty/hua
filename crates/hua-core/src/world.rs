@@ -69,6 +69,11 @@ pub const WEATHER_AUX_MASK: u16 = 0xc000;
 pub const WEATHER_CLOUD: u8 = 1;
 pub const WEATHER_RAIN: u8 = 2;
 
+// V13 sediment transport is a declared game calibration, not a measured
+// shear law. Water below this pressure index can entrain one whole granular
+// cell; weaker flow leaves the cell in place to settle under ordinary gravity.
+pub const SEDIMENT_SHEAR_THRESHOLD: u8 = 3;
+
 /// Decode the only two valid V12 weather values. Other auxiliary values on a
 /// steam cell are not weather and are rejected by the save boundary.
 #[inline]

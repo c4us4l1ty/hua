@@ -36,9 +36,13 @@ energy-conserving face exchange through `α = k / (ρ·cp)` and `rho*cp` capacit
 DECISIONS D39 the water row is derived from a cited equation of state at a declared state
 point (density/cp/k via CoolProp 8.2.0, default `Water` EOS; the vaporisation enthalpy at the
 valley's altitude-adjusted T_sat), with fusion and liquid-surface emissivity honestly retained
-as `Assumed`; no row claims measurement until a source revision is pinned. A zero legacy
-conductivity on a gas row selects the explicitly declared game-scale gas multiplier; it does not
-erase the physical SI reading.
+as `Assumed`; every measurement or derivation claim carries a pinned source revision. D54/V14
+promotes selected dry material-class readings and derives dataset summaries under that rule;
+ambiguous rows remain `Assumed`. V15 keeps AIR on the ISA convention and promotes only the
+state-matched ICE-Ih bulk readings; generic wood, leaf, snow and fuel values remain explicitly
+`Assumed` or `Unknown` rather than receiving a species- or state-specific claim.
+A zero legacy conductivity on a gas row selects the explicitly declared game-scale gas multiplier;
+it does not erase the physical SI reading.
 
 Gameplay and physical fields as built in `crates/hua-core/src/blocks.rs` (policy R7 keeps every
 `Mat` field read):
@@ -64,14 +68,20 @@ The physical fields are one row per material, not a second hidden table:
 
 | SI field under `physical` | Unit | Current provenance |
 | --- | --- | --- |
-| `density_kg_m3` | kg m⁻³ | bulk values are `Assumed`; air density is `Derived` from ISA |
-| `specific_heat_j_kg_k` | J kg⁻¹ K⁻¹ | `Assumed` bulk calibration with a declared basis |
-| `thermal_conductivity_w_m_k` | W m⁻¹ K⁻¹ | `Assumed` bulk calibration with a declared basis |
+| `density_kg_m3` | kg m⁻³ | selected bulk readings are `Measured`, sand's dataset summary is `Derived`; other bulk values are `Assumed`; air density is `Derived` from ISA |
+| `specific_heat_j_kg_k` | J kg⁻¹ K⁻¹ | selected dry bulk readings are `Measured`, sand's dataset summary is `Derived`; other bulk values are `Assumed` with a declared basis |
+| `thermal_conductivity_w_m_k` | W m⁻¹ K⁻¹ | selected dry bulk readings are `Measured`, sand's dataset summary is `Derived`; other bulk values are `Assumed` with a declared basis |
 | `emissivity` | dimensionless 0..1 | `Assumed` for surfaces; `Unknown` for air, fire and steam |
 
-The current bulk uncertainties are declared calibration bounds (10% for density/cp/conductivity and
-0.05 for emissivity), not fitted measurement errors. `hua_material_physics_rows` exposes value,
-sigma and provenance code; the original 24-i32 gameplay row is unchanged.
+Unpromoted bulk uncertainties are declared calibration bounds (10% for density/cp/conductivity and
+0.05 for emissivity), not fitted measurement errors. D54 range-based measurements declare sigma as
+half the published range; replicate or across-type summaries use reported or computed means and sample SDs,
+explicitly labelled as variability rather than instrument uncertainty. `Measured` under D54 is a
+published reading with pinned metadata, not necessarily a project-performed measurement.
+`hua_material_physics_rows` exposes value, sigma and provenance code; `hua_material_physics_sources`
+separately exposes pinned dataset/revision fields for knowledge claims. The original 24-i32 gameplay
+row and 12-f64 numeric physics row are unchanged. See `PHYSICS-SOURCES.md` for the V14/V15 register,
+including the retained `Assumed` bulk rows, the sourced ICE-Ih readings, and the open obsidian-row gap.
 
 Rows 27–29 (`SIGNAL`, `LAMP`, `GATE`) are the first declared control primitives, not minerals or
 living matter; their bulk fields are explicitly labelled `game-control-primitive-*-approximation`.
@@ -95,7 +105,7 @@ Each rule is a function of a block and its 6 (or 26) neighbours.
 | **Fire spread** | Fire adjacent to flammable | Propagates with probability ∝ fuel. |
 | **Fire death** | Fire with no fuel, or adjacent to water | Extinguishes; may leave smoke/ember. |
 | **Information** | Adjacent pulse source, line, gate or lamp | A pulse feeds 15 at a source, thins one cell; a gate opens at two; a lamp lights on one. |
-| **Cooling** | Hot block adjacent to cold/space | Loses heat; lava → stone/obsidian. |
+| **Cooling** | Hot block adjacent to cold/space | Loses heat; lava → stone. Obsidian remains an unimplemented separate decision. |
 | **Growth** | Seed on fertile DIRT/GRASS, with water or stored moisture, effective light and 273–323 K, after N ticks | Grows a plant; absorbs adjacent WATER or spends soil moisture; may spread a seed through the same gate. Bare stone is sterile. |
 
 **The design principle:** you do not create a forest. You create a condition under which forests

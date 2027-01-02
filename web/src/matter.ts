@@ -83,6 +83,8 @@ export const CAUSES: { glyph: string; text: string }[] = [
   { glyph: '气', text: 'by evaporation' },
   { glyph: '气', text: 'by saturation into a cloud' },
   { glyph: '水', text: 'by rain impact' },
+  { glyph: '沙', text: 'by flowing-water erosion' },
+  { glyph: '沉', text: 'by sediment deposition' },
 ];
 
 /** What the player can bring into being, in palette order. */

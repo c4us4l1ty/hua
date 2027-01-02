@@ -158,6 +158,7 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | **Phase** | block id + temp | Water's vaporisation line is altitude-adjusted (DECISIONS D35): at the declared 1 400 m valley floor it is 368 K, exactly the steam condense pin — one saturation line; at sea level it remains 373 K. Ice and snow melt at 274; stone melts at 1500 and lava sets at 1150 (fusion line, pressure-independent). |
 | **Vapour (V11)** | sparse aligned 8 m cells → exact `u64` water grams | A due, warm liquid row with a declared vapour transition and an `AIR` cell above may transfer one whole voxel into the field. Snapshot advection moves packets +x every 64 ticks and +y every 32 ticks; invalid or unresident destinations leave the packet in place. |
 | **Clouds & rain (V12)** | marked `STEAM` cells + `aux[]` packet phase; cloud countdown in `data[]` | At the steam saturation line, one whole packet condenses into a cloud. After a declared hold it falls one resident air cell per tick; impact leaves one liquid `WATER` voxel, wets soil's separate growth index, or quenches fire. |
+| **Erosion & deposition (V13)** | existing granular block ids; no new sediment field | Strong flowing water entrains one whole sand/gravel/ash cell into a resident downstream air cell, preserving its data, auxiliary state and exact temperature. Weaker flow leaves it in place; ordinary gravity settles it. Bedrock is excluded. |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage; DIRT/GRASS `soil_fertility[]` + `soil_moisture[]` | Given effective light + water + fertile soil + viable temperature, advance `SEED → PLANT1 → PLANT2 → TALLGRASS`; the final gated stage grows `LOG`/`LEAVES`. Mature neighbours shade the light check; growth absorbs adjacent water or spends stored moisture; spread passes the same gate on grass. |
 | **Information** | information rows + `data[]` pulse/result state; `aux[]` directed faces and SELECT/PROGRAM layouts | A live source (fire, lava) feeds the pulse with level 15; a line thins by one cell; a gate opens where two pulses meet it; a lamp lights on one. V9 SELECT chooses A or B by its control face and drives only its output face. V10 PROGRAM evaluates its declaration's eight-entry data table over control/A/B and drives only its output face. State is saved and deterministic. |
@@ -184,6 +185,18 @@ into empty resident air; on impact it becomes one ordinary water voxel. Soil moi
 liquid `WATER` + coarse vapour grams + cloud/rain packets; ordinary steam and soil moisture are outside
 that account. HUA6/HUA7 persist the existing auxiliary records, with malformed or legacy-layout weather
 markers refused atomically. The older dew-film law remains separate.
+
+**V13 sediment scope and provenance.** Erosion is a deterministic whole-cell game law, not a
+continuum shear or sediment-transport solver. `SEDIMENT_SHEAR_THRESHOLD = 3` is an **Assumed**
+calibration: water with a lower flow-pressure index and remaining spread can move one granular row
+into the air immediately beyond it. The row test is `KIND_SOLID && gravity && !plant && hardness <
+255`, covering sand, gravel and ash without giving declared rows hidden behavior; bedrock and other
+unbreakable rows cannot be entrained. Destination and source writes are whole existing block records,
+so HUA saves need no new format and transported cells are conserved. Data, auxiliary state and exact
+thermal state travel with the cell. When flow is too weak or no downstream air remains, no further
+transport occurs and ordinary gravity provides the deposit/settling path. ERODE=15 and DEPOSIT=16
+are disclosed in the Book and laws panel. This is a coarse approximation, not a claim of measured
+erosion physics; no real-browser/device audit is claimed.
 
 V5 soil values are declared game indices, not measurements: fertility is 0..255 (zero is sterile),
 and moisture is 0..255 growth-water units. DIRT and GRASS receive deterministic nonzero defaults;
@@ -217,8 +230,24 @@ water row is no longer an approximation: its density, specific heat, conductivit
 vaporisation enthalpy are **derived** from a cited equation of state (CoolProp 8.2.0, default
 `Water`, values read 2027-01-01; the vaporisation enthalpy evaluated at the valley's
 altitude-adjusted T_sat), pinned on the physics ABI smoke and guarded by a native test. Fusion
-and liquid-surface emissivity remain declared Assumed-class by construction; no row anywhere
-claims measurement until a source revision is pinned.
+and liquid-surface emissivity remain declared Assumed-class by construction. D53/D54 established
+the source-revision rule and approved pinned secondary sources; D54 promoted granite only. V14
+promotes additional quantities only from a published range, a reported uncertainty, or a computed
+computed means and sample SDs from published replicate or across-type readings; all other quantities stay Assumed or
+Unknown rather than receiving an invented sigma. The final V14 audit keeps granite and dirt
+conductivity `Measured`, marks the three sand across-type summaries `Derived`, and restores dirt
+density/cp and all gravel bulk values to their original `Assumed` calibrations. Cobble and glass
+remain explicitly `Assumed` because their candidate sources do not match the rows closely enough.
+Sand uses the 43-row Table 1 dataset in [`PHYSICS-SOURCES.md`](PHYSICS-SOURCES.md): cp is derived
+per sample as volumetric heat capacity divided by density, and the reported sample SDs describe
+between-sample variability, not instrument uncertainty. Range-only claims retain D54's half-range
+convention. V15 retains the ISA-derived AIR density and its declared cp/conductivity assumptions,
+promotes only the state-matched ICE-Ih density/cp EOS readings and NIST conductivity reading, and
+leaves generic wood, leaf, snow and fuel values explicitly `Assumed` or `Unknown` where no unique
+state match exists. The shared water/ice fusion value and phase thresholds are not retuned by V15.
+`hua_material_physics_sources` exposes zero-padded dataset/revision fields alongside
+the unchanged 12-f64 numeric ABI. Obsidian has no block row in this checkout and remains an explicit
+open item, not a relabelling of stone or glass.
 
 The heat solver uses SI `rho*cp` capacity and conductivity in an energy-conserving face law. Its
 `HEAT_TIME_SCALE` and voxel size are declared game calibrations, not a claim that one tick is a real

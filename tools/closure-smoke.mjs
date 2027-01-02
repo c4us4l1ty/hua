@@ -257,9 +257,11 @@ function soak() {
       witnessed++;
       const x = v[i * 6], y = v[i * 6 + 1], z = v[i * 6 + 2];
       const from = v[i * 6 + 3], to = v[i * 6 + 4], cause = v[i * 6 + 5];
-      // V7 adds DECAY/REPRODUCE/THIN causes 9..11; the soak fixture still
-      // deliberately exercises the original 32 material rows.
-      if (from < 0 || from >= 32 || to < 0 || to >= 32 || cause < 1 || cause > 11 || y < 0 || y >= 96) evBad++;
+      // V7 adds DECAY/REPRODUCE/THIN causes 9..11, V11 adds
+      // EVAPORATE=12, and V12 adds CONDENSE=13/RAIN=14. The soak fixture
+      // deliberately exercises the original 32 material rows; atmospheric
+      // mass is not a new block id.
+      if (from < 0 || from >= 32 || to < 0 || to >= 32 || cause < 1 || cause > 14 || y < 0 || y >= 96) evBad++;
     }
   };
   const scan = () => {

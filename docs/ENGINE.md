@@ -20,7 +20,7 @@ Status: **plan.** The technical layer under [`GENESIS.md`](GENESIS.md) and
 L0 math · rng · noise · blocks · material table
  └─ L1 world · chunk store · clock · save/load
      └─ L2 worldgen · mesher · far field · paintings · sounds
-         └─ L3 simulation (heat · fire · flow · gravity · growth)
+         └─ L3 simulation (heat · fire · flow · gravity · growth · vapour)
              └─ L4 play: player · view (streaming, culling, sky) · particles
                  └─ L5 ABI (C-ABI exports)
 web/ (TS) is a separate tree; it imports only the ABI.
@@ -38,8 +38,8 @@ models (the additional R1 guard in `ci/kernel-policy.sh`).
 
 - **256 × 256** blocks, **96** tall: 16 × 16 columns of 6 chunks of 16³ (`world.rs`).
 - A chunk is flat arrays (no per-block objects): block id, light, integer temperature, a fractional
-  heat residual, a per-id byte, a `u16` auxiliary word (organic ages, directed faces and
-  SELECT/PROGRAM layouts), and one bit per cell for matter the player shaped by hand.
+  heat residual, a per-id byte, a `u16` auxiliary word (organic ages, directed faces,
+  SELECT/PROGRAM layouts and V12 cloud/rain markers), and one bit per cell for matter the player shaped by hand.
 - A column is generated and lit the first time it is needed, and stays resident.
 - Block ids are `u16`; air is 0. Each world owns a `Vec<Mat>` material table, seeded from the immutable built-in rows; declared rows append to that world's copy, capped at 256 rows. Declaration names may not collide with other declarations or the reserved built-in names/palette aliases.
 
@@ -156,9 +156,34 @@ of a cell and its neighbours; none is scripted and none knows about a player.
 | **Flow** | water, lava | Move down; else spread sideways up to N cells. Lava is slower and hotter. |
 | **Heat** | `temp[]` + `temp_residual[]` | SI finite-volume face exchange using `rho*cp` heat capacity and harmonic face conductance, with a six-neighbour stability limit. Equal and opposite energy is exchanged; a fractional residual accumulates small exchanges while the public temperature remains integer kelvin. Fire and lava hold their declared source temperature. |
 | **Phase** | block id + temp | Water's vaporisation line is altitude-adjusted (DECISIONS D35): at the declared 1 400 m valley floor it is 368 K, exactly the steam condense pin — one saturation line; at sea level it remains 373 K. Ice and snow melt at 274; stone melts at 1500 and lava sets at 1150 (fusion line, pressure-independent). |
+| **Vapour (V11)** | sparse aligned 8 m cells → exact `u64` water grams | A due, warm liquid row with a declared vapour transition and an `AIR` cell above may transfer one whole voxel into the field. Snapshot advection moves packets +x every 64 ticks and +y every 32 ticks; invalid or unresident destinations leave the packet in place. |
+| **Clouds & rain (V12)** | marked `STEAM` cells + `aux[]` packet phase; cloud countdown in `data[]` | At the steam saturation line, one whole packet condenses into a cloud. After a declared hold it falls one resident air cell per tick; impact leaves one liquid `WATER` voxel, wets soil's separate growth index, or quenches fire. |
 | **Fire** | FIRE id + `data[]` age | Ignite flammable neighbours; consume fuel; emit heat + light; die without fuel or in water. |
 | **Growth** | seed/plant id + `data[]` stage; DIRT/GRASS `soil_fertility[]` + `soil_moisture[]` | Given effective light + water + fertile soil + viable temperature, advance `SEED → PLANT1 → PLANT2 → TALLGRASS`; the final gated stage grows `LOG`/`LEAVES`. Mature neighbours shade the light check; growth absorbs adjacent water or spends stored moisture; spread passes the same gate on grass. |
 | **Information** | information rows + `data[]` pulse/result state; `aux[]` directed faces and SELECT/PROGRAM layouts | A live source (fire, lava) feeds the pulse with level 15; a line thins by one cell; a gate opens where two pulses meet it; a lamp lights on one. V9 SELECT chooses A or B by its control face and drives only its output face. V10 PROGRAM evaluates its declaration's eight-entry data table over control/A/B and drives only its output face. State is saved and deterministic. |
+
+**V11 atmospheric scope and provenance.** Evaporation is a declared whole-voxel approximation, not a
+continuum weather solver. It runs every 240 ticks for a liquid row whose `boil_to` is `STEAM`, whose
+SI density and vaporisation enthalpy are finite and positive, and whose temperature is at least
+`AMBIENT_K + 20 K` but below the row's altitude-adjusted boiling line. The cell above must be `AIR`.
+The row supplies density and latent heat (water's values remain **Derived** under D39); the 8 m cell
+size, +x wind, rise, periods, 20 K warm threshold and humidity full-scale are **Assumed game
+calibrations**. The humidity readout is `min(1000, grams * 1000 / 100000)` permille, a bounded game
+index, **not** relative humidity from an equation of state. The latent bill is booked OPEN under
+`evaporation`; the atmosphere is not pretended to be a closed thermal system. The field is capped at
+1,024 cells and 10^12 g, uses checked additions, and never uses wall time or ambient randomness.
+Dry/covered water does not evaporate. **V12 clouds and precipitation** reuse the steam card and its
+auxiliary word rather than adding material ids: `CLOUD_AUX`/`RAIN_AUX` mark exactly one whole
+water-voxel packet, and cloud `data[]` holds the declared 24-tick countdown. Condensation runs every
+240 ticks before advection/evaporation, requires both the declared humidity full-scale and a resident
+air cell at or below the steam row's saturation temperature, and creates at most one cloud packet per
+coarse key per pass. Only whole packets are removed; any remainder stays in the field rather than
+being split into invented water. Rain moves only
+into empty resident air; on impact it becomes one ordinary water voxel. Soil moisture is a separate
+0..255 gameplay index, not another copy of physical mass. The declared water account is resident
+liquid `WATER` + coarse vapour grams + cloud/rain packets; ordinary steam and soil moisture are outside
+that account. HUA6/HUA7 persist the existing auxiliary records, with malformed or legacy-layout weather
+markers refused atomically. The older dew-film law remains separate.
 
 V5 soil values are declared game indices, not measurements: fertility is 0..255 (zero is sterile),
 and moisture is 0..255 growth-water units. DIRT and GRASS receive deterministic nonzero defaults;
@@ -217,8 +242,8 @@ remains the declared gas model and is booked with all the enthalpy it erases.
 The conservation account moves exactly what the heat solver moves: every face exchange books `+q` and
 `-q` on closed ENERGY books, with entropy production `q·(1/T_to − 1/T_from) ≥ 0`; combustion is a closed CHEMICAL→ENERGY transfer (D32 — the same joule booked on both books with opposite signs, so a burn leaves `net_j + chemical_j == 0`). Lava while it holds `source_k`, the gas model's 1 K drop and the final numerical clamps are booked as OPEN with their cause names, as is the flame's warm-up of a neighbour and the flame's light and flicker (`radiated light`). The day's exchange is booked too (D36): `sun absorbed (declared clear-sky flux)` and `clear-sky radiation (declared exchange)`, one named aggregate per side per tick — the sun's supply and the sky's heat capacity are not the world's, so both terms ride OPEN. The day's dew is booked the same way (D37): `atmospheric moisture (declared)` — every gram condensed onto an open face, signed both ways, one named aggregate per tick; the golden world measurably films 1–3 pre-dawn cells (peak 144 g), so the term is live in the gate's sealed scenario. This is an account, not a referee: refusals are counted, never silently swallowed, and
 it never blocks a transition. `tools/ledger-smoke.mjs` (in `npm run gate` and CI) runs the golden
-scenario on native and wasm: digest `592893b3fdc1a8f5`, 951,907 faces (four substeps of heat per tick, all booked),
-2,050 named OPEN terms, 0 refusals, closed-book net +897.6 MJ balanced by chemical -897.6 MJ (`net + chemical` exactly 0 in both targets).
+scenario on native and wasm: digest `df893d89527a6fb8`, 1,013,379 faces (four substeps of heat per tick, all booked),
+2,050 named OPEN terms, 0 refusals, closed-book net +897.6 MJ balanced by chemical -897.6 MJ (`net + chemical` exactly 0 in both targets). The V11/V12 atmospheric laws leave this golden receipt unchanged because its scenario has no eligible vapour transfer or condensation.
 
 **Fire owes a finite debt, and the books now see where it is paid from (D29 + D32, per-fuel since D38).** A flame is a
 store of joules (`Chunk.fuel`): its ignition charges `combustion_store_j(kindled_id)` — the D29
@@ -299,7 +324,7 @@ feedback. The generic two-mask setter refuses PROGRAM as it does SELECT; the exp
 is `hua_get_program_faces`/`hua_set_program_faces`. Malformed wiring closes all faces and clears a
 stale output rather than becoming an undirected process.
 
-The canonical declaration source, including `table`, is persisted in HUA4/HUA5/HUA6 declaration
+The canonical declaration source, including `table`, is persisted in HUA4/HUA5/HUA6/HUA7 declaration
 sections and folded into `hua_state_hash`; the per-cell wiring and output use HUA6 auxiliary state.
 An unmarked legacy declaration layout cannot acquire PROGRAM retroactively. The table therefore
 changes both the sealed state and the computed function without changing the wiring. HUS2 carries the
@@ -348,6 +373,9 @@ hua_world_declaration_count(w) -> i32                              // declared r
 hua_world_declaration_source(w, index, out, cap) -> i32            // canonical UTF-8 byte length
 hua_get_soil(w, x, y, z, out) -> i32                               // fertility + moisture bytes
 hua_set_soil(w, x, y, z, fertility, moisture) -> i32               // resident DIRT/GRASS only
+hua_vapour_read(w, x, y, z, out, cap) -> i32                       // [mass_g, humidity_permille] u64
+hua_vapour_total(w) -> u64                                        // exact sparse-field grams
+hua_vapour_config(out, cap) -> i32                                // declared wind/rise/period vector
 hua_get_info_faces(w, x, y, z, out) -> i32                         // input/output masks (2 bytes)
 hua_set_info_faces(w, x, y, z, input, output) -> i32               // ordinary information rows only
 hua_get_select_faces(w, x, y, z, out) -> i32                       // SELECT: 12 i32 control/A/B/output
@@ -387,7 +415,15 @@ old layout. PROGRAM has separate, strict `*_program_faces` functions: non-PROGRA
 and TypeScript exposes `getProgramFaces`/`setProgramFaces` returning ordinary nested arrays rather
 than views into wasm memory. `tools/program-smoke.mjs` runs those functions against the real WASM
 ABI for all eight rows of two different tables on identical wiring, an asymmetric control/A/B table,
-custom faces, HOLD, malformed writes, unknown opcodes and HUA6/state-hash restoration. `tools/forge-smoke.mjs` runs the actual client
+custom faces, HOLD, malformed writes, unknown opcodes and HUA6/state-hash restoration. V11 adds
+`hua_vapour_stride`/`hua_vapour_config_stride` and the read/config/total calls above; TypeScript
+wraps them as `vapour`, `vapourTotal` and `vapourConfig`, with exact `bigint` masses and no wasm-memory
+views escaping a call. `tools/vapour-smoke.mjs` drives the real ABI through evaporation, transport,
+HUA7 reload and malformed-record refusal. V12 adds read-only `hua_weather_stride`/`hua_weather_read`
+(`[phase, packets, cloud_ticks_left, raw_aux]`), `hua_weather_total`, `hua_weather_config`, and the
+combined `hua_water_account`; TypeScript wraps these as `weather`, `weatherTotal`, `weatherConfig`
+and `waterAccount`. `tools/vapour-smoke.mjs` covers their real-WASM behavior through cloud formation,
+rain, persistence and fire quenching. `tools/forge-smoke.mjs` runs the actual client
 `HuaKernel`/`MatterTable` modules against the real WASM validator and checks authoring, palette,
 refusal, canonical reads, placement, and HUA4/HUA5 restoration.
 
@@ -420,13 +456,18 @@ As built; all GLSL is in `web/src/shaders.ts`.
 - Save = `seed` + `tick` + player state + the deltas of every modified chunk (not the whole world).
 - Format `HUA3` for ordinary built-in-only worlds, `HUA4` when declarations are present, `HUA5`
   when explicit soil state differs from deterministic generation, and `HUA6` when nonzero V7–V10
-  auxiliary state must be persisted, stored in IndexedDB (localStorage if that fails). HUA4/HUA5/HUA6
+  auxiliary state must be persisted, and HUA7 when the sparse V11 vapour field is nonempty; saves are
+  stored in IndexedDB (localStorage if that fails). HUA4/HUA5/HUA6/HUA7
   retain the HUA3 fields and chunk-count offset, then store a declaration count, a u64 canonical
   declaration-section length, a u64 integrity digest, and length-delimited canonical declaration
   source before the chunk records. HUA5 adds `SOIL_SPARSE` records containing
   `(index, fertility, moisture)`; HUA6 adds `AUXP` records containing `(index, auxiliary u16)` for
-  organic ages, directed face masks, dispersed-seed marks, and SELECT/PROGRAM four-face layouts. Soil- or aux-only deltas need no cell
-  record. Old HUA3 saves still load with the built-in table; old HUA4/HUA5/HUA6 saves load their
+  organic ages, directed face masks, dispersed-seed marks, and SELECT/PROGRAM four-face layouts.
+  HUA7 additionally writes `VAPR` records `(aligned x, aligned y, aligned z, u64 grams)`; loading
+  rejects zero mass, unaligned/out-of-world keys, duplicates, excess cells or excess total mass before
+  committing anything. Empty vapour state keeps the preceding format, so old HUA3–HUA6 bytes and
+  hashes remain compatible. Soil- or aux-only deltas need no cell record. Old HUA3 saves still load
+  with the built-in table; old HUA4/HUA5/HUA6 saves load their
   validated declaration table. Loading regenerates default soil before applying any explicit
   HUA5/HUA6 soil records. The world is reconstructed by regenerating from the seed and applying deltas, which keeps
   saves small and exact. Declaration records, soil records and every cell id are validated before
@@ -482,7 +523,8 @@ As built; all GLSL is in `web/src/shaders.ts`.
 | Fire spreads and dies | a controlled box of wood; assert burnout. |
 | Water finds its level | a controlled basin; assert equal level. |
 | Phase change | heat water to steam; cool lava to stone. |
-| Save/load round-trip | `hua_world_hash` before == after; HUA6 also checks SELECT/PROGRAM layout/output equality and PROGRAM table/hash equality. |
+| Save/load round-trip | `hua_world_hash` before == after; HUA6 also checks SELECT/PROGRAM layout/output equality and PROGRAM table/hash equality; HUA7 checks exact vapour packets, post-load transport and malformed-record atomicity; V12 also checks cloud/rain phase, packet count and final-record weather validation. |
 | SELECT/MUX conditional composition | `tools/select-smoke.mjs` drives the real WASM ABI through all eight control/A/B rows, custom faces, malformed/data-write atomicity and HUA6 reload; native tests also cover declared custom-face routing, dense legacy migration, malformed-layout reload, legacy id refusal and refused ABI data writes. |
 | PROGRAM data-table execution | `tools/program-smoke.mjs` (`npm run check:program`, in gate and CI) drives all eight rows of AND and OR on identical wiring, an asymmetric control/A/B table, custom faces, HOLD, strict ABI refusal and HUA6/state-hash round trips; native tests cover parsing, fail-closed execution and persistence. |
+| Evaporation and coarse vapour | `tools/vapour-smoke.mjs` (`npm run check:vapour`, in gate and CI) drives the real WASM ABI through a committed-day pool, exact mass transfer, downwind rise, OPEN booking, HUA7 round trip and malformed-record refusal; native tests pin cold/covered refusal, bounded writes and deterministic post-load transport. |
 | Legacy scroll compatibility | `tools/replay-smoke.mjs` pins HUS1 bytes and id-35 refusal, reproduces the pre-V9 HUS2 zero/frame seals, and checks marked current-layout and legacy-name imports. |

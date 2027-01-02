@@ -77,6 +77,12 @@ export const CAUSES: { glyph: string; text: string }[] = [
   { glyph: '灭', text: 'quenched' },
   { glyph: '长', text: 'by growth' },
   { glyph: '散', text: 'dispersed' },
+  { glyph: '灭', text: 'by decay' },
+  { glyph: '散', text: 'by reproduction' },
+  { glyph: '消', text: 'by thinning' },
+  { glyph: '气', text: 'by evaporation' },
+  { glyph: '气', text: 'by saturation into a cloud' },
+  { glyph: '水', text: 'by rain impact' },
 ];
 
 /** What the player can bring into being, in palette order. */

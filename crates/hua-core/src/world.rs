@@ -37,6 +37,85 @@ pub const START_TOD: f64 = 0.32;
 /// its own tick counter — time as an argument, never a query (R2).
 pub const DAY_LENGTH_TICKS: u64 = 2880;
 
+// V11/V12 atmospheric model. These are declared game calibrations, not measured
+// weather: the field is a coarse 8 m overlay, and evaporation transfers one
+// whole voxel of water at a time. The water row still supplies density and
+// latent heat; the wind, periods and saturation index are explicitly Assumed.
+pub const VAPOUR_CELL: i32 = 8;
+pub const VAPOUR_WIND: [i32; 3] = [1, 0, 0]; // +x, one coarse cell per period
+pub const VAPOUR_RISE: [i32; 3] = [0, 1, 0];
+pub const VAPOUR_ADVECT_TICKS: u64 = 64;
+pub const VAPOUR_RISE_TICKS: u64 = 32;
+pub const EVAPORATION_PERIOD_TICKS: u64 = 240;
+pub const EVAPORATION_MIN_WARM_K: i16 = 20;
+/// A declared humidity index denominator, not a physical saturation pressure.
+pub const VAPOUR_SATURATION_G: u64 = 100_000;
+/// Bounded sparse state: advection never allocates an unbounded weather map.
+pub const MAX_VAPOUR_CELLS: usize = 1024;
+pub const MAX_VAPOUR_TOTAL_G: u64 = 1_000_000_000_000;
+pub type VapourKey = (i32, i32, i32);
+
+// V12 clouds and rain reuse the steam card and its auxiliary word. A marked
+// steam cell carries exactly one whole water-voxel packet; unmarked steam keeps
+// the legacy V11 law. The two values are deliberately not material ids: the
+// legacy 35-row declaration boundary and HUA7 layout remain unchanged.
+pub const CONDENSATION_PERIOD_TICKS: u64 = 240;
+pub const CLOUD_HOLD_TICKS: u8 = 24;
+/// Growth-water index added on soil impact; not a physical mass unit.
+pub const RAIN_SOIL_MOISTURE: u8 = 32;
+pub const CLOUD_AUX: u16 = 0x8001;
+pub const RAIN_AUX: u16 = 0x4001;
+pub const WEATHER_AUX_MASK: u16 = 0xc000;
+pub const WEATHER_CLOUD: u8 = 1;
+pub const WEATHER_RAIN: u8 = 2;
+
+/// Decode the only two valid V12 weather values. Other auxiliary values on a
+/// steam cell are not weather and are rejected by the save boundary.
+#[inline]
+pub fn weather_phase(aux: u16) -> u8 {
+    match aux {
+        CLOUD_AUX => WEATHER_CLOUD,
+        RAIN_AUX => WEATHER_RAIN,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub fn valid_weather_aux(aux: u16) -> bool {
+    weather_phase(aux) != 0 || aux & WEATHER_AUX_MASK == 0
+}
+
+/// Map a voxel to its coarse atmospheric cell. The origin is aligned to
+/// `VAPOUR_CELL`; negative coordinates use Euclidean division just like chunks.
+pub fn vapour_key(x: i32, y: i32, z: i32) -> Option<VapourKey> {
+    if y < 0 || y >= WORLD_H {
+        return None;
+    }
+    let key = (
+        x.div_euclid(VAPOUR_CELL) * VAPOUR_CELL,
+        y.div_euclid(VAPOUR_CELL) * VAPOUR_CELL,
+        z.div_euclid(VAPOUR_CELL) * VAPOUR_CELL,
+    );
+    valid_vapour_key(key).then_some(key)
+}
+
+/// Whether a key is aligned and inside the finite world. Advection uses this
+/// directly because its destination is already a coarse key.
+pub fn valid_vapour_key(key: VapourKey) -> bool {
+    let (x, y, z) = key;
+    let min_x = -(WCX * CHUNK / 2);
+    let min_z = -(WCZ * CHUNK / 2);
+    x >= min_x
+        && x < WCX * CHUNK / 2
+        && z >= min_z
+        && z < WCZ * CHUNK / 2
+        && y >= 0
+        && y < WORLD_H
+        && x % VAPOUR_CELL == 0
+        && y % VAPOUR_CELL == 0
+        && z % VAPOUR_CELL == 0
+}
+
 /// The scene's time of day from the world's tick counter. Deterministic by
 /// construction; the client reads this instead of keeping its own clock.
 pub fn scene_tod(tick: u64) -> f64 {
@@ -188,6 +267,11 @@ pub struct World {
     pub pending_info: Vec<(i32, i32, i32, u8)>,
     /// Cells whose temperature is above ambient.
     pub hot: std::collections::BTreeSet<(i32, i32, i32)>,
+    /// V11 sparse coarse vapour field, in grams of water. Keys are aligned
+    /// `VapourKey` origins; the field is atmospheric state, not extra blocks.
+    /// It is persisted only when nonempty, so legacy state hashes and saves
+    /// remain unchanged until evaporation actually occurs.
+    pub vapour: std::collections::BTreeMap<VapourKey, u64>,
     /// Transformations witnessed near the player, waiting for the client.
     pub events: Vec<Event>,
     /// The conservation account: every joule the laws moved, and every term they
@@ -266,6 +350,30 @@ impl World {
         *crate::blocks::mat(&self.mats, id)
     }
 
+    /// Exact whole-voxel mass in grams from a row's declared SI density. The
+    /// same packet rule is used by evaporation, cloud and rain accounting.
+    pub fn voxel_mass_g(&self, id: u16) -> Option<u64> {
+        let density = self.mat(id).physical.density_kg_m3.value();
+        if !density.is_finite() || density <= 0.0 {
+            return None;
+        }
+        let volume = METRES_PER_VOXEL * METRES_PER_VOXEL * METRES_PER_VOXEL;
+        let mass_g = (density * 1000.0 * volume + 0.5) as u64;
+        (mass_g > 0 && mass_g <= MAX_VAPOUR_TOTAL_G).then_some(mass_g)
+    }
+
+    /// Declared V11/V12 water account in grams: every resident liquid WATER
+    /// voxel, every coarse-vapour gram, and every whole cloud/rain packet.
+    /// Soil moisture is a gameplay index and ordinary steam is outside this
+    /// account; neither is silently assigned a mass here.
+    pub fn water_account_g(&self) -> u64 {
+        let Some(packet) = self.voxel_mass_g(WATER) else { return 0 };
+        let liquid = self.chunks.iter().flatten().fold(0u64, |total, c| {
+            total + c.blocks.iter().filter(|&&id| id == WATER).count() as u64
+        });
+        liquid * packet + self.vapour_total_g() + self.weather_total_packets() * packet
+    }
+
     /// Return the validated V10 table belonging to a declared PROGRAM row.
     /// The table is declaration state, not a per-cell byte or a hidden `Mat`
     /// field. Legacy replay tables cannot acquire PROGRAM retroactively.
@@ -310,6 +418,39 @@ impl World {
         self.chunk(cx, cy, cz).map_or(0, |c| c.aux[i])
     }
 
+    /// V12 weather phase at a voxel. Only marked steam cells are weather;
+    /// ordinary steam, information rows and organic rows keep their old meaning.
+    #[inline]
+    pub fn weather_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        if self.get_block(x, y, z) != STEAM {
+            return 0;
+        }
+        weather_phase(self.get_aux(x, y, z))
+    }
+
+    /// Whether every marked steam cell has a valid V12 weather value. This is
+    /// also a save-time guard against emitting a file the loader must refuse.
+    pub fn weather_state_valid(&self) -> bool {
+        self.chunks.iter().flatten().all(|c| {
+            c.blocks.iter().zip(&c.aux).all(|(id, aux)| {
+                *id != STEAM || aux & WEATHER_AUX_MASK == 0 || valid_weather_aux(*aux)
+            })
+        })
+    }
+
+    /// Number of whole water-voxel packets held by cloud/rain cells. This is a
+    /// bounded grid scan for tools and tests, not a simulation worklist.
+    pub fn weather_total_packets(&self) -> u64 {
+        self.chunks.iter().flatten().fold(0u64, |total, c| {
+            total
+                + c.blocks
+                    .iter()
+                    .zip(&c.aux)
+                    .filter(|(id, aux)| **id == STEAM && weather_phase(**aux) != 0)
+                    .count() as u64
+        })
+    }
+
     /// Write auxiliary state without touching the cell's declared `data` byte.
     /// The caller remains responsible for waking affected processors.
     pub fn set_aux(&mut self, x: i32, y: i32, z: i32, value: u16) -> bool {
@@ -321,12 +462,21 @@ impl World {
         let cz = z.div_euclid(CHUNK);
         let i = lidx(x.rem_euclid(CHUNK) as usize, y.rem_euclid(CHUNK) as usize, z.rem_euclid(CHUNK) as usize);
         let Some(c) = self.chunk_mut(cx, cy, cz) else { return false };
-        if c.aux[i] == value {
+        let old = c.aux[i];
+        if c.blocks[i] == STEAM && value & WEATHER_AUX_MASK != 0 && !valid_weather_aux(value) {
+            return false;
+        }
+        if old == value {
             return true;
         }
+        let weather = c.blocks[i] == STEAM
+            && (weather_phase(old) != 0 || weather_phase(value) != 0);
         c.aux[i] = value;
         if let Some(s) = slot_of(cx, cy, cz) {
             self.modified[s] = true;
+        }
+        if weather {
+            self.mark_dirty(cx, cy, cz);
         }
         true
     }
@@ -556,6 +706,88 @@ impl World {
         true
     }
 
+    /// Vapour mass in the coarse cell containing a voxel, in grams.
+    pub fn vapour_at(&self, x: i32, y: i32, z: i32) -> u64 {
+        vapour_key(x, y, z)
+            .and_then(|key| self.vapour.get(&key).copied())
+            .unwrap_or(0)
+    }
+
+    /// Total water mass carried by the atmospheric field. The insertion and
+    /// load paths enforce `MAX_VAPOUR_TOTAL_G`, so this sum cannot overflow.
+    pub fn vapour_total_g(&self) -> u64 {
+        self.vapour.values().fold(0u64, |total, mass| total + mass)
+    }
+
+    /// A bounded, declared humidity index in permille. This is deliberately
+    /// not a claim to be relative humidity from a pressure/temperature EOS.
+    pub fn vapour_humidity_permille(&self, x: i32, y: i32, z: i32) -> u32 {
+        let mass = self.vapour_at(x, y, z);
+        ((mass.saturating_mul(1000) / VAPOUR_SATURATION_G).min(1000)) as u32
+    }
+
+    pub(crate) fn vapour_can_add(&self, key: VapourKey, mass_g: u64) -> bool {
+        if mass_g == 0 || !valid_vapour_key(key) {
+            return false;
+        }
+        let new_cell = !self.vapour.contains_key(&key);
+        if new_cell && self.vapour.len() >= MAX_VAPOUR_CELLS {
+            return false;
+        }
+        if self.vapour.get(&key).copied().unwrap_or(0).checked_add(mass_g).is_none() {
+            return false;
+        }
+        self.vapour_total_g()
+            .checked_add(mass_g)
+            .is_some_and(|total| total <= MAX_VAPOUR_TOTAL_G)
+    }
+
+    /// Add mass without ever creating water from an empty field. The caller
+    /// performs the corresponding block removal in the same law.
+    pub(crate) fn vapour_add(&mut self, key: VapourKey, mass_g: u64) -> bool {
+        if !self.vapour_can_add(key, mass_g) {
+            return false;
+        }
+        let cell = self.vapour.get(&key).copied().unwrap_or(0) + mass_g;
+        self.vapour.insert(key, cell);
+        true
+    }
+
+    /// Roll back a field insertion if the corresponding block write refuses.
+    pub(crate) fn vapour_remove(&mut self, key: VapourKey, mass_g: u64) -> bool {
+        let Some(current) = self.vapour.get(&key).copied() else {
+            return false;
+        };
+        let Some(next) = current.checked_sub(mass_g) else {
+            return false;
+        };
+        if next == 0 {
+            self.vapour.remove(&key);
+        } else {
+            self.vapour.insert(key, next);
+        }
+        true
+    }
+
+    /// Domain-separated atmospheric fold. Empty V11 state adds no bits, which
+    /// preserves every pre-V11 resident-state hash.
+    pub(crate) fn fold_vapour(&self, h: &mut u64) {
+        if self.vapour.is_empty() {
+            return;
+        }
+        let fold = |h: &mut u64, value: u64| {
+            *h = mix64(*h ^ value.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        };
+        fold(h, 0x5641_504f_5241_5450); // "VAPOURT"
+        fold(h, self.vapour.len() as u64);
+        for (&(x, y, z), &mass) in &self.vapour {
+            fold(h, x as i64 as u64);
+            fold(h, y as i64 as u64);
+            fold(h, z as i64 as u64);
+            fold(h, mass);
+        }
+    }
+
     #[inline]
     pub fn draw_face(&self, self_id: u16, neighbor_id: u16) -> bool {
         crate::blocks::draw_face(&self.mats, self_id, neighbor_id)
@@ -612,6 +844,7 @@ impl World {
                 fold(&mut h, word);
             }
         }
+        self.fold_vapour(&mut h);
         if !self.declarations.is_empty() {
             fold(&mut h, 0x4445_434c_4152_4554); // "DECLARET"
             fold(&mut h, self.declarations.len() as u64);
@@ -661,6 +894,7 @@ impl World {
             organic_epochs: std::array::from_fn(|_| std::collections::BTreeSet::new()),
             pending_info: Vec::new(),
             hot: std::collections::BTreeSet::new(),
+            vapour: std::collections::BTreeMap::new(),
             events: Vec::new(),
             ledger: crate::ledger::Ledger::ZERO,
         };

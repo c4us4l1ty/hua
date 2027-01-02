@@ -144,7 +144,11 @@ void main() {
          + vec3(0.0, (uv.y - 0.36) * 1.65 * (1.0 + 0.12 * flick), 0.0);
     }
   } else if (kind == 8) {
-    vec2 off = (uv - 0.5) * 1.8;
+    // V12 uses the existing puff card: a broad cloud, a narrow rain streak,
+    // or ordinary steam. No additional pass or binary sprite is involved.
+    vec2 size = (variant & 64) != 0 ? vec2(0.65, 1.8)
+      : ((variant & 128) != 0 ? vec2(2.15, 1.55) : vec2(1.8));
+    vec2 off = (uv - 0.5) * size;
     p += u_right * off.x + u_up * off.y;
     p.y += 0.15 * sin(u_time * 1.4 + float(variant));
   } else if (kind == 5 && a_normal.y > 0.5) {
@@ -243,7 +247,16 @@ void main() {
   int m = v_mat;
   if (k == 8) {
     float a = texture(u_sprites, (vec2(2.0, 1.0) + vec2(v_uv.x, 1.0 - v_uv.y)) * 0.25).a;
-    outColor = vec4(v_top + v_add.rgb, a * 0.85);
+    if ((v_variant & 64) != 0) {
+      // A moving streak inside the same card makes rain readable without a
+      // new screen pass or texture. The phase comes from the kernel variant.
+      float streak = abs(sin(v_uv.y * 9.0 - u_time * 5.0 + float(v_variant) * 0.03));
+      outColor = vec4(v_top * vec3(0.72, 0.84, 1.0) + v_add.rgb, a * (0.35 + 0.55 * streak));
+    } else if ((v_variant & 128) != 0) {
+      outColor = vec4(v_top * 1.08 + v_add.rgb, a * 0.92);
+    } else {
+      outColor = vec4(v_top + v_add.rgb, a * 0.85);
+    }
     return;
   }
   if (k == 5 && v_normal.y > 0.5) {

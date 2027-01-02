@@ -149,10 +149,18 @@ export class Book {
     if (!fromMat || !toMat || !causeMat) {
       return el('div', 'line', el('span', 'gloss', 'an unknown transformation'));
     }
+    // Evaporation removes a liquid voxel but does not create a STEAM block:
+    // its destination is the coarse atmospheric field, not the void block.
+    // Saturation likewise names the cloud packet rather than ordinary steam.
+    const target = cause === 12
+      ? { glyph: '气', name: 'coarse vapour' }
+      : cause === 13
+        ? { glyph: '气', name: 'cloud' }
+        : toMat;
     return el(
       'div', 'line',
-      glyph(fromMat.glyph), el('span', 'by', glyph(causeMat.glyph), el('i', 'arrow')), glyph(toMat.glyph),
-      el('span', 'gloss', `${fromMat.name} became ${toMat.name}, ${causeMat.text}`),
+      glyph(fromMat.glyph), el('span', 'by', glyph(causeMat.glyph), el('i', 'arrow')), glyph(target.glyph),
+      el('span', 'gloss', `${fromMat.name} became ${target.name}, ${causeMat.text}`),
     );
   }
 

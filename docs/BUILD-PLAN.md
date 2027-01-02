@@ -1057,10 +1057,66 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
 - **Gate:** `npm run gate` and `npm run build` both EXIT 0. Native **137/137**, real-WASM PROGRAM
   smoke **51 checks**, policy R1–R7, closure **99**, SELECT, replay including PROGRAM HUS2
   carriage/tamper/refusal, Forge, asks, ledger, performance and native==WASM golden all pass. Golden **`b7d24f8315b18f3b`**, ledger
-  **`df893d89527a6fb8`**, soak **`ac87e8c1e5a8689a`**, and established replay state/player
+  **`df893d89527a6fb8`**, then-current soak **`ac87e8c1e5a8689a`**, and established replay state/player
   **`10f8592a7d856875`/`f63ccaaf8260ac6f`** are unchanged. Final-gate tick ×600 measured **117.0 ms**.
   Rebuilt ignored WASM artifact: **426,792 bytes**, SHA-256
   **`cdd789eb88bc50b15f6cda1dd834843e71b3708de152613051d548878e144f52`**; glyph set **60**.
 - **Honest meter:** the table is deliberately bounded data, not a general programming language.
   No real-browser visual or device audit is claimed; the new ABI and persistence paths are covered
   by native and real-WASM smoke tests.
+
+### 2027-01-02 (V11 — evaporation and coarse vapour, increment 26)
+- **The increment:** warm, sky-facing liquid water with a declared vapour transition and finite SI
+  properties transfers one whole voxel into a sparse 8 m field. The field stores exact `u64` grams,
+  advects from a snapshot with declared +x wind and upward rise, and is bounded by cell and total-mass
+  caps. Cold/covered water and invalid writes do nothing. Water's density and latent heat retain their
+  D39 Derived provenance; the wind, rise, periods, warm threshold and humidity index are Assumed game
+  calibrations. The humidity number is not an EOS relative humidity. Latent heat is booked OPEN as
+  `evaporation`; no closed-atmosphere claim is made.
+- **Persistence and client:** HUA7 adds validated sparse `VAPR` records and preserves HUA3–HUA6 and
+  empty-field behavior. New WASM read/total/config exports and TypeScript wrappers expose exact mass
+  and the declared configuration. The Book's `EVAPORATE=12`/`气` cause describes the coarse atmospheric
+  destination, and the laws panel discloses the approximation. At that increment, clouds, rain and
+  a rendered weather layer were left for V12; the bounded cloud/rain cycle is recorded below.
+- **Gate:** `npm run gate` and `npm run build` both EXIT 0. Native **141/141**, policy R1–R7, closure
+  **99**, real-WASM V11 smoke **26 checks**, SELECT/PROGRAM, replay including legacy seals, Forge,
+  asks, ledger, performance and native==WASM golden all pass. The committed-day pool loses mass with
+  exact field accounting; cold/covered refusal, bounds, malformed HUA7 atomicity and deterministic
+  post-load transport are covered.
+- **Intentional hashes:** seeded soak **`ac87e8c1e5a8689a` → `b94d93fa31713c14`** because the new law
+  is live in that fixture; isolated vapour fixture state **`da4277ccc2440025` → `c10c41f9dcc590fc`**
+  when its packet is added. Established golden **`b7d24f8315b18f3b`**, ledger
+  **`df893d89527a6fb8`**, and replay state/player **`10f8592a7d856875`/`f63ccaaf8260ac6f`** are
+  unchanged. Final tick ×600 measured **106.9 ms**. Rebuilt ignored WASM artifact: **456,335 bytes**,
+  SHA-256 **`d09eef1520f89d12ee975e90d00af290d9cea3e5ee237013aaaeff133c12e548`**.
+- **Honest meter:** this is a deterministic coarse gas model, not a weather forecast or a closed
+  thermodynamic cycle. No real-browser visual or device audit is claimed; native and real-WASM smoke
+  tests cover the law, ABI and persistence paths.
+
+### 2027-01-02 (V12 — bounded clouds and rain, increment 27)
+- **The increment:** saturated coarse vapour condenses into at most one whole water-voxel cloud packet
+  per key per 240-tick pass. Only whole packets are removed; any remainder stays in the field. `STEAM` cells carry
+  `CLOUD_AUX`/`RAIN_AUX` markers rather than new material ids; clouds hold for 24 ticks, rain falls
+  one resident empty cell per tick, and impact makes liquid water, wets the separate soil index by
+  32, or quenches fire. Falling/impact thermal state is preserved instead of resetting to the steam
+  spawn temperature; condensation books OPEN `condensation` latent heat.
+- **Persistence, ABI and client:** HUA6/HUA7 retain the existing auxiliary representation, with
+  final-record validation and atomic refusal of malformed or legacy-layout weather. Read-only weather
+  and combined water-account exports are wrapped in TypeScript. The existing puff card now distinguishes
+  cloud, rain and ordinary steam and draws a moving rain streak; transformation/cause disclosures include
+  `CONDENSE=13` and `RAIN=14` alongside V11's `EVAPORATE=12`.
+- **Gate:** `npm run gate` and `npm run build` both EXIT 0. Native **146/146**, policy R1–R7, closure
+  **99**, real-WASM vapour/weather smoke **46 checks**, SELECT/PROGRAM, replay including legacy seals,
+  Forge, asks, ledger, performance and native==WASM golden all pass. The tests cover whole-packet
+  conservation, cloud hold/fall, fire quenching, soil wetting, save/load, malformed-record atomicity,
+  remainder preservation and ABI strides/configuration.
+- **Hashes and measurements:** golden **`b7d24f8315b18f3b`**, ledger **`df893d89527a6fb8`**, and
+  replay state/player **`10f8592a7d856875`/`f63ccaaf8260ac6f`** are unchanged. Seeded soak
+  **`b94d93fa31713c14` → `b73fd23354932397`** with **716** witnessed transformations; the isolated
+  vapour fixture remains **`da4277ccc2440025` → `c10c41f9dcc590fc`**. Final tick ×600 measured
+  **111.8 ms**. Rebuilt ignored WASM artifact: **483,679 bytes**, SHA-256
+  **`60662ea44e544b7d56100817cd90306f27d2f5526da16a3f09d57a68a2af1e02`**.
+- **Honest meter:** this is a deterministic coarse water cycle, not a weather forecast or a closed
+  thermodynamic cycle. The weather representation was not separately user-approved. No real-browser,
+  device, or real legacy-file audit is claimed; native and real-WASM smoke tests cover the law, ABI
+  and persistence paths.

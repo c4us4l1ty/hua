@@ -20,7 +20,8 @@
 //   0 i16 x, 2 i16 y, 4 i16 z     chunk-local position, 1/1024 block
 //   6 u8 kind | corner << 4
 //   7 u8 variant                  per-cell randomness; leaves: bit 0 = broadleaf;
-//                                bit 3 = film of dew (D37; plant rows excluded)
+//                                bit 3 = film of dew (D37; plant rows excluded);
+//                                steam: bit 6 = rain, bit 7 = cloud (V12)
 //   8 i8 nx, 9 i8 ny, 10 i8 nz    unit normal × 127
 //  11 u8 material id
 //  12 u8 skylight, 13 u8 ambient occlusion, 14 u8 fire/lava glow, 15 u8 alpha
@@ -486,7 +487,17 @@ pub fn mesh_chunk(w: &World, cx: i32, cy: i32, cz: i32) -> Vec<u8> {
                         Some((LEAF, (variant & !1) | *kind as u8, normal, 255 - depth.min(18) * 7, false))
                     }
                     FIRE => Some((FLAME, variant, [0.0, 1.0, 0.0], 255, false)),
-                    STEAM => Some((PUFF, variant, [0.0, 1.0, 0.0], 255, true)),
+                    STEAM => {
+                        // Weather owns the two high variant bits. Clearing them
+                        // for ordinary steam keeps random hash variation from
+                        // being interpreted as rain by the existing shader.
+                        let weather = match w.weather_at(wx, wy, wz) {
+                            crate::world::WEATHER_RAIN => 0x40,
+                            crate::world::WEATHER_CLOUD => 0x80,
+                            _ => 0,
+                        };
+                        Some((PUFF, (variant & 0x3f) | weather, [0.0, 1.0, 0.0], 255, true))
+                    }
                     _ => None,
                 };
                 if let Some((kind, variant, normal, ao, translucent)) = card {

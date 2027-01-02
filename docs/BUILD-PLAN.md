@@ -1022,3 +1022,7 @@ code, provenance-labelled, with no helicity dependency (R1/zero-dep kept). The F
 - Increment 21 (P3.6 sourcing attempt, D53): granite relabel to Measured tried and refused by the
   no-measurement guard (a source revision must be pinned). Reverted. No values or hashes changed.
   Gate after revert: `npm run gate` EXIT 0; native 87/87; golden `5c2f3b7dfaad16b5` unchanged.
+- Increment 22 (P3.6 batch 1, D54): granite bulk density, specific heat and conductivity relabelled
+  `Measured` from a pinned secondary source (matmake, citing Cardarelli 2018 and CRC 97th), values
+  unchanged. Guard narrowed to STONE with a pinned source; R1 exemption widened to `Source`. Gate:
+  `npm run gate` EXIT 0; golden `5c2f3b7dfaad16b5`, ledger `e54a8d894ee92d78` unchanged.

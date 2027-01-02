@@ -3,7 +3,7 @@
 // A block type is one row, never a module. Every behaviour (burning, flowing, falling,
 // melting, glowing) is a *property* read from this table, so a new block is a new row.
 
-use crate::physics::Quantity;
+use crate::physics::{Quantity, Source};
 
 /// Number of block ids. Ids are `0..BLOCK_COUNT`.
 pub const BLOCK_COUNT: usize = 35;
@@ -280,6 +280,28 @@ const fn water_physical() -> PhysicalMat {
     }
 }
 
+/// Granite bulk properties, sourced (P3.6, D54). The values are the ones the row
+/// has always used; each lies inside the cited range, and the uncertainty is
+/// half that range. Emissivity has no source and stays assumed.
+const GRANITE_SOURCE: Source = Source {
+    dataset: "matmake-granite-properties (citing Cardarelli 2018; CRC Handbook 97th ed.)",
+    revision: "fetched-2027-01-01",
+};
+
+const fn granite_physical() -> PhysicalMat {
+    PhysicalMat {
+        // Density 2640..2760 kg m^-3.
+        density_kg_m3: Quantity::measured_static(2700.0, "kg m^-3", 60.0, GRANITE_SOURCE),
+        // Specific heat 775..837 J kg^-1 K^-1.
+        specific_heat_j_kg_k: Quantity::measured_static(790.0, "J kg^-1 K^-1", 31.0, GRANITE_SOURCE),
+        // Thermal conductivity 1.2..4.2 W m^-1 K^-1.
+        thermal_conductivity_w_m_k: Quantity::measured_static(2.5, "W m^-1 K^-1", 1.5, GRANITE_SOURCE),
+        emissivity: Quantity::assumed_static(0.90, "dimensionless", 0.05, "granite-emissivity-game-approximation"),
+        latent_fusion_j_kg: Quantity::unknown("J kg^-1"),
+        latent_vaporisation_j_kg: Quantity::unknown("J kg^-1"),
+    }
+}
+
 const fn assumed_physical(
     density: f64,
     cp: f64,
@@ -415,7 +437,7 @@ pub static MATS: [Mat; BLOCK_COUNT] = [
         .with_physical(air_physical()),
     // stone — melts to lava at 1500 K
     m(true, true, false, false, KIND_SOLID, 0, 0, 90, 60, 128, 1500, LAVA, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
-        .with_physical(assumed_physical(2700.0, 790.0, 2.5, 0.90, "granite-bulk-game-approximation").with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
+        .with_physical(granite_physical().with_latent(LATENT_BASALT_FUSION, LATENT_UNKNOWN)),
     // dirt
     m(true, true, false, false, KIND_SOLID, 0, 0, 40, 40, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false)
         .with_physical(assumed_physical(1600.0, 800.0, 0.30, 0.90, "dry-soil-bulk-game-approximation")),
@@ -712,10 +734,12 @@ mod tests {
                 row.physical.latent_vaporisation_j_kg,
             ];
             for q in quantities {
-                assert!(
-                    !matches!(q.prov(), Prov::Measured { .. }),
-                    "row {id} claims a measurement with no pinned source"
-                );
+                if matches!(q.prov(), Prov::Measured { .. }) {
+                    // D54: a measurement claim needs a pinned source, and only
+                    // the granite row has one so far.
+                    assert_eq!(id, STONE as usize, "row {id} claims a measurement with no pinned source");
+                    assert!(q.source().is_some_and(|s| !s.dataset.is_empty() && !s.revision.is_empty()));
+                }
             }
         }
         assert!(matches!(MATS[AIR as usize].physical.emissivity.prov(), Prov::Unknown));
